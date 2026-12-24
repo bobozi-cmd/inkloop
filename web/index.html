@@ -47,8 +47,9 @@
 </section>
 <aside id="panel" hidden>
   <div class="detail">
-    <div class="row"><div class="inline"><span id="kind" hidden></span><span id="ref"></span><span id="status"></span></div><div class="inline"><button id="editNode" aria-label="编辑节点" title="编辑节点"><svg><use href="#edit"/></svg></button><button id="collapse" aria-label="收起详情" title="收起详情"><svg><use href="#close"/></svg></button></div></div>
+    <div class="row"><div class="inline"><span id="kind" hidden></span><span id="ref"></span><span id="status"></span></div><div class="inline"><button id="editNode" aria-label="编辑节点" title="编辑节点"><svg><use href="#edit"/></svg></button><button id="deleteNode" class="remove" aria-label="删除节点" title="删除节点"><svg><use href="#trash"/></svg></button><button id="collapse" aria-label="收起详情" title="收起详情"><svg><use href="#close"/></svg></button></div></div>
     <div id="context" hidden></div><h2 id="name"></h2><p id="body"></p>
+    <div id="nextStage" hidden><button id="addStage" type="button"></button></div>
   </div>
   <div class="tabbar"><button id="openTab" aria-pressed="true">讨论 <span id="count"></span></button><button id="resolvedTab" aria-pressed="false">已解决 <span id="resolvedCount"></span></button></div>
   <div id="stream">
@@ -65,7 +66,7 @@
 <dialog id="nodeDialog" aria-labelledby="nodeHeading">
   <form id="nodeForm">
     <h2 id="nodeHeading">新建需求</h2>
-    <div id="flowPreview"><span class="stageLabel request">需求</span> → <span class="stageLabel design">设计</span> → <span class="stageLabel implementation">实现</span></div>
+    <div id="flowPreview"></div>
     <label for="nodeTitle">标题</label>
     <input id="nodeTitle" required maxlength="160" autofocus placeholder="你希望新增或改进什么？">
     <label for="nodeBody">说明（选填）</label>
@@ -84,7 +85,9 @@
 </dialog>
 <dialog id="help"><div class="row"><h2>CLI 指南</h2><button id="close" aria-label="关闭">×</button></div>
 <p>在项目目录运行。评论保存在本机，AI 需主动读取任务。</p>
-<label>独立创建需求、设计和实现节点</label><code>./inkloop requirement "需求标题" --body "需求说明"</code>
+<label>新建独立需求节点</label><code>./inkloop requirement "需求标题" --body "需求说明"</code>
+<label>为需求逐步添加设计或实现阶段</label><code>./inkloop stage N-05 design --body "设计方案"</code>
+<label>删除或恢复节点与评论</label><code>./inkloop delete N-05</code>
 <label>查看所有节点和讨论</label><code>./inkloop show</code>
 <label>让 Agent 获取结构化信息</label><code>./inkloop show --json</code>
 <label>回复一条评论（替换为实际编号）</label><code>./inkloop reply C-01 "已按意见修改"</code>

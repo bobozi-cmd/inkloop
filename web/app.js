@@ -1,6 +1,8 @@
 const $ = sel => document.querySelector(sel);
 const labels = {todo:"待开始", active:"进行中", done:"已完成", blocked:"受阻"};
 const kinds = {request:"需求",design:"设计",implementation:"实现"};
+const stageOrder = ["request","design","implementation"];
+const stageDefaults = {design:"设计方案",implementation:"功能实现"};
 const hints = {design:"记录方案、取舍和验收条件…",implementation:"记录代码改动和验证结果…"};
 const drafts = new Map();
 const field = $("#composer textarea");
@@ -213,6 +215,7 @@ function render() {
     if (!chains.has(n.requirement_id)) chains.set(n.requirement_id,[]);
     chains.get(n.requirement_id).push(n);
   }
+  for (const group of chains.values()) group.sort((a,b) => stageOrder.indexOf(a.kind)-stageOrder.indexOf(b.kind));
   const flows = [...chains.values()].reverse().filter(group => group.some(matches)).flat();
   const shown = [...flows,...ordinary.filter(matches)];
   const current = shown.find(n => n.id === selected) ||
@@ -237,6 +240,20 @@ function render() {
   const source = nodes.find(n => n.id === current.requirement_id);
   $("#context").hidden = !source || source === current;
   $("#context").textContent = source ? "需求 · "+source.title : "";
+  const group = current.requirement_id ? chains.get(current.requirement_id) || [] : [];
+  const designNode = group.find(n => n.kind === "design");
+  const implNode = group.find(n => n.kind === "implementation");
+  let nextStage = null;
+  if (current.requirement_id) {
+    if (!designNode) nextStage = {requirement:current.requirement_id,kind:"design",parent:current.requirement_id};
+    else if (!implNode) nextStage = {requirement:current.requirement_id,kind:"implementation",parent:designNode.id};
+  }
+  $("#nextStage").hidden = !nextStage;
+  if (nextStage) {
+    const btn = $("#addStage");
+    btn.textContent = "+ 添加"+kinds[nextStage.kind];
+    btn.onclick = () => openNodeDialog({type:"stage",...nextStage});
+  }
   $("#status").replaceChildren(pill(current.status));
   const open = current.comments.filter(c => !c.resolved).length;
   $("#count").textContent = open;
@@ -278,7 +295,8 @@ function message(item, isAI=false) {
     operation(item,item.resolved ? "重新打开" : "标记已解决",item.resolved ? "reopen" : "resolve",
               () => change(item,item.resolved ? "reopen" : "resolve")),
     operation(item,"删除","trash",() => {
-      deleting = item;
+      deleting = {type:"comment",item};
+      $("#deleteTitle").textContent = "删除这条评论？";
       $("#deleteText").textContent = item.id+" 和它的所有回复都会从任务中移除。需要恢复时可运行 ./inkloop restore "+item.id+"。";
       $("#confirmDelete").showModal();
     })
@@ -402,44 +420,119 @@ async function change(item,action,body) {
   if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
 }
 const dialog = $("#nodeDialog");
-let editingNode = null;
-function openNodeDialog(node) {
+let dialogMode = null;
+function openNodeDialog(mode) {
   if (!task || saving || !leaveEditor()) return;
-  editingNode = node;
-  $("#nodeHeading").textContent = node ? "编辑"+(kinds[node.kind] || "节点") : "新建需求";
-  $("#flowPreview").hidden = !!node;
-  $("#nodeTitle").value = node?.title || "";
-  $("#nodeBody").value = node?.body || "";
-  $("#nodeBody").maxLength = node ? Math.max(8000,node.body.length) : 8000;
-  $("#nodeBody").placeholder = hints[node?.kind] || "描述使用场景、目标或验收条件…";
-  $("#nodeState").hidden = !node;
-  $("#nodeStatus").value = node?.status || "todo";
-  $("#submitNode").textContent = node ? "保存修改" : "创建需求";
+  dialogMode = mode;
+  const preview = $("#flowPreview");
+  preview.replaceChildren();
+  if (mode.type === "edit") {
+    const node = mode.node;
+    $("#nodeHeading").textContent = "编辑"+(kinds[node.kind] || "节点");
+    preview.hidden = true;
+    $("#nodeTitle").value = node.title;
+    $("#nodeBody").value = node.body;
+    $("#nodeBody").maxLength = Math.max(8000,node.body.length);
+    $("#nodeBody").placeholder = hints[node.kind] || "描述使用场景、目标或验收条件…";
+    $("#nodeState").hidden = false;
+    $("#nodeStatus").value = node.status;
+    $("#submitNode").textContent = "保存修改";
+  } else if (mode.type === "stage") {
+    $("#nodeHeading").textContent = "添加"+kinds[mode.kind];
+    preview.hidden = false;
+    preview.append(el("span","stageLabel "+mode.kind,kinds[mode.kind]),"接续 "+mode.parent);
+    $("#nodeTitle").value = stageDefaults[mode.kind];
+    $("#nodeBody").value = "";
+    $("#nodeBody").maxLength = 8000;
+    $("#nodeBody").placeholder = hints[mode.kind];
+    $("#nodeState").hidden = true;
+    $("#submitNode").textContent = "添加"+kinds[mode.kind];
+  } else {
+    $("#nodeHeading").textContent = "新建需求";
+    preview.hidden = false;
+    preview.append(el("span","stageLabel request","需求"),"仅创建需求节点，后续可按需逐步添加设计与实现");
+    $("#nodeTitle").value = "";
+    $("#nodeBody").value = "";
+    $("#nodeBody").maxLength = 8000;
+    $("#nodeBody").placeholder = "描述使用场景、目标或验收条件…";
+    $("#nodeState").hidden = true;
+    $("#submitNode").textContent = "创建需求";
+  }
   $("#formError").textContent = "";
   dialog.showModal();
 }
-$("#newReq").onclick = () => openNodeDialog(null);
-$("#editNode").onclick = () => openNodeDialog(task.nodes.find(n => n.id === selected));
+$("#newReq").onclick = () => openNodeDialog({type:"create"});
+$("#editNode").onclick = () => {
+  const node = task.nodes.find(n => n.id === selected);
+  if (node) openNodeDialog({type:"edit",node});
+};
+$("#deleteNode").onclick = () => {
+  if (!task || saving || !leaveEditor()) return;
+  const node = task.nodes.find(n => n.id === selected);
+  if (!node) return;
+  const downstream = node.requirement_id && node.kind !== "implementation"
+    ? task.nodes.filter(n => n.requirement_id === node.requirement_id &&
+        stageOrder.indexOf(n.kind) > stageOrder.indexOf(node.kind))
+      .sort((a,b) => stageOrder.indexOf(a.kind)-stageOrder.indexOf(b.kind))
+    : [];
+  deleting = {type:"node",node};
+  $("#deleteTitle").textContent = "删除这个节点？";
+  $("#deleteText").textContent = downstream.length
+    ? node.id+" 以及下游节点 "+downstream.map(n => n.id).join("、")+" 和它们的评论都会从任务中移除。需要恢复时可运行 ./inkloop restore "+node.id+"。"
+    : node.id+"（"+node.title+"）及其评论都会从任务中移除。需要恢复时可运行 ./inkloop restore "+node.id+"。";
+  $("#confirmDelete").showModal();
+};
+async function deleteNode(node) {
+  if (saving) return;
+  saving = true;
+  syncButton();
+  $("#error").textContent = "";
+  try {
+    const response = await fetch("/api/nodes/delete",{
+      method:"POST",headers:{"Content-Type":"application/json","X-Inkloop":task.token},
+      body:JSON.stringify({id:node.id,revision:node.revision})
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(result.error || "请稍后重试");
+    for (const id of result.deleted || [node.id]) drafts.delete(id);
+    if ((result.deleted || [node.id]).includes(selected)) choose(null);
+    manual = false;
+    previous = null;
+    await loading;
+  } catch (error) {
+    $("#error").textContent = "未确认删除。"+error.message;
+    return;
+  } finally {
+    saving = false;
+    syncButton();
+  }
+  await load();
+}
 $("#cancelNode").onclick = () => dialog.close();
 dialog.oncancel = e => {if (saving) e.preventDefault();};
 shortcuts($("#nodeBody"),$("#nodeForm"));
 $("#nodeForm").onsubmit = async e => {
   e.preventDefault();
-  if (saving) return;
+  if (saving || !dialogMode) return;
   const values = {title:$("#nodeTitle").value.trim(),body:$("#nodeBody").value};
   if (!values.title) {
     $("#formError").textContent="请填写标题";
     $("#nodeTitle").focus();
     return;
   }
-  if (editingNode) {
-    Object.assign(values,{id:editingNode.id,revision:editingNode.revision,status:$("#nodeStatus").value});
+  let url = "/api/requirements";
+  if (dialogMode.type === "edit") {
+    url = "/api/nodes/update";
+    Object.assign(values,{id:dialogMode.node.id,revision:dialogMode.node.revision,status:$("#nodeStatus").value});
+  } else if (dialogMode.type === "stage") {
+    url = "/api/requirements/stage";
+    Object.assign(values,{requirement:dialogMode.requirement,kind:dialogMode.kind});
   }
   const form = e.currentTarget;
   saving = true;
   for (const input of form.elements) input.disabled = true;
   try {
-    const response = await fetch(editingNode ? "/api/nodes/update" : "/api/requirements",{
+    const response = await fetch(url,{
       method:"POST",headers:{"Content-Type":"application/json","X-Inkloop":task.token},
       body:JSON.stringify(values)
     });
@@ -447,13 +540,13 @@ $("#nodeForm").onsubmit = async e => {
     if (!response.ok) throw Error(result.error || "保存失败，请稍后再试");
     await loading;
     dialog.close();
-    const id = editingNode ? result.id : result.request;
-    if (!editingNode || editingNode.status !== values.status) {
+    const id = result.id;
+    if (dialogMode.type !== "edit" || dialogMode.node.status !== values.status) {
       $("#filter").value = $("#filter").dataset.last = "all";
       manual = false;
     }
     choose(id);
-    collapsed = phone.matches && !editingNode;
+    collapsed = phone.matches && dialogMode.type !== "edit";
     previous = null;
   } catch (error) {
     $("#formError").textContent = error.message;
@@ -485,7 +578,12 @@ for (const button of [$("#openTab"),$("#resolvedTab")]) button.onclick = () => {
 $("#guide").onclick = () => $("#help").showModal();
 $("#close").onclick = () => $("#help").close();
 $("#cancelDelete").onclick = () => $("#confirmDelete").close();
-$("#deleteNow").onclick = () => {$("#confirmDelete").close();change(deleting,"delete");};
+$("#deleteNow").onclick = () => {
+  $("#confirmDelete").close();
+  if (!deleting) return;
+  if (deleting.type === "node") deleteNode(deleting.node);
+  else change(deleting.item,"delete");
+};
 field.oninput = syncButton;
 shortcuts(field,$("#composer"));
 $("#composer").onsubmit = e => {

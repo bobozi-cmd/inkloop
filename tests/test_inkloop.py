@@ -50,7 +50,7 @@ class RoundTrip(unittest.TestCase):
         db = sqlite3.connect(path)
         self.addCleanup(db.close)
         db.executescript("""
-          DROP TABLE requirement;
+          DROP INDEX node_stage_active;
           ALTER TABLE node RENAME TO node_v2;
           CREATE TABLE node (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
                              status TEXT NOT NULL);
@@ -107,31 +107,62 @@ class RoundTrip(unittest.TestCase):
         self.cli("requirement", "  ", fail=True)
         self.cli("requirement", "太长", "--body", "x" * 8001, fail=True)
         first = json.loads(self.cli("requirement", "第一条需求", "--body", "第一条说明", "--json"))
-        self.assertEqual(first, {"request": "N-03", "design": "N-04", "implementation": "N-05"})
-        self.cli("requirement", "第二条需求")
-        self.cli("update", "N-04", "--body", "设计正文", "--status", "active")
+        self.assertEqual(first, {"id": "N-03", "kind": "request", "requirement_id": "N-03"})
+        # Only creates the request node; design and implementation are added step by step.
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(len(view["nodes"]), 3)
+        self.cli("stage", "N-03", "implementation", fail=True)  # must add design first
+        design = json.loads(self.cli("stage", "N-03", "design", "--body", "设计正文", "--status", "active", "--json"))
+        self.assertEqual(design, {"id": "N-04", "kind": "design", "requirement_id": "N-03", "parent_id": "N-03"})
+        self.cli("stage", "N-03", "design", fail=True)  # duplicate design rejected
+        impl = json.loads(self.cli("stage", "N-04", "implementation", "--json"))
+        self.assertEqual(impl, {"id": "N-05", "kind": "implementation", "requirement_id": "N-03", "parent_id": "N-04"})
+        self.assertEqual(self.cli("requirement", "第二条需求"), "N-06")
         self.cli("comment", "N-05", "验证了吗？")
         view = json.loads(self.cli("show", "--json"))
         nodes = view["nodes"]
-        self.assertEqual(len(nodes), 8)
-        self.assertEqual([n["kind"] for n in nodes[2:]], ["request", "design", "implementation"] * 2)
-        self.assertEqual([n["parent_id"] for n in nodes[2:]], [None,"N-03","N-04",None,"N-06","N-07"])
-        self.assertEqual([n["requirement_id"] for n in nodes], [None]*2 + ["N-03"]*3 + ["N-06"]*3)
+        self.assertEqual(len(nodes), 6)
+        self.assertEqual([n["kind"] for n in nodes[2:]], ["request", "design", "implementation", "request"])
+        self.assertEqual([n["parent_id"] for n in nodes[2:]], [None, "N-03", "N-04", None])
+        self.assertEqual([n["requirement_id"] for n in nodes], [None, None, "N-03", "N-03", "N-03", "N-06"])
         self.assertEqual(nodes[1]["comments"][0]["body"], "原讨论")
         self.assertEqual(nodes[2]["body"], "第一条说明")
         self.assertEqual(nodes[3]["body"], "设计正文")
         self.assertEqual(nodes[3]["status"], "active")
         self.assertEqual(nodes[4]["comments"][0]["body"], "验证了吗？")
-        self.assertEqual(nodes[6]["body"], "")
+        self.assertEqual(nodes[5]["body"], "")
         self.assertIn("实现 ← N-04", self.cli("show"))
 
-    def test_atomic_creation(self):
-        db = sqlite3.connect(self.project / ".inkloop/task.db")
-        self.addCleanup(db.close)
-        db.execute("""CREATE TRIGGER stop_chain BEFORE INSERT ON requirement
-                      BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
-        self.cli("requirement", "事务回滚", fail=True)
-        self.assertEqual(db.execute("SELECT count(*) FROM node").fetchone()[0], 2)
+    def test_delete_and_restore_nodes(self):
+        self.cli("requirement", "待删除需求")  # N-03
+        self.cli("stage", "N-03", "design")   # N-04
+        self.cli("stage", "N-03", "implementation")  # N-05
+        self.cli("comment", "N-05", "实现评论")
+        # Deleting design cascades to downstream implementation and hides its pending comments.
+        self.assertEqual(self.cli("delete", "N-04"), "N-04 N-05")
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual([n["id"] for n in view["nodes"]], ["N-01", "N-02", "N-03"])
+        self.assertEqual(view["pending"], [])
+        self.cli("comment", "N-04", "不应写入", fail=True)
+        self.cli("update", "N-04", "--status", "done", fail=True)
+        self.cli("reply", "C-01", "不应写入", fail=True)
+        # Can restore design then implementation, or create a fresh design after deletion.
+        self.cli("restore", "N-05", fail=True)  # design N-04 is still deleted
+        self.assertEqual(self.cli("restore", "N-04"), "N-04")
+        self.assertEqual(self.cli("restore", "N-05"), "N-05")
+        self.assertEqual(json.loads(self.cli("show", "--json"))["pending"], ["C-01"])
+        # Delete design again, add a fresh design (N-06), then old N-04 restore is rejected.
+        self.cli("delete", "N-04")
+        self.assertEqual(self.cli("stage", "N-03", "design", "--title", "新设计"), "N-06")
+        self.cli("restore", "N-04", fail=True)
+        # Deleting request cascades to its active stages.
+        self.assertEqual(self.cli("delete", "N-03"), "N-03 N-06")
+        self.assertEqual([n["id"] for n in json.loads(self.cli("show", "--json"))["nodes"]], ["N-01", "N-02"])
+        self.assertEqual(self.cli("restore", "N-03"), "N-03")
+        # Ordinary nodes can also be deleted and restored.
+        self.assertEqual(self.cli("delete", "N-02"), "N-02")
+        self.assertEqual([n["id"] for n in json.loads(self.cli("show", "--json"))["nodes"]], ["N-01", "N-03"])
+        self.assertEqual(self.cli("restore", "N-02"), "N-02")
 
     def test_v1_migration(self):
         self.cli("comment", "N-01", "保留评论")
@@ -139,13 +170,21 @@ class RoundTrip(unittest.TestCase):
         db = sqlite3.connect(self.project / ".inkloop/task.db")
         self.addCleanup(db.close)
         db.executescript("""
-          DROP TABLE requirement;
-          ALTER TABLE node DROP COLUMN revision;
+          PRAGMA legacy_alter_table=ON;
+          DROP INDEX node_stage_active;
+          ALTER TABLE node RENAME TO node_v2;
+          CREATE TABLE node (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+                             status TEXT NOT NULL);
+          INSERT INTO node SELECT id,title,body,status FROM node_v2;
+          DROP TABLE node_v2;
+          PRAGMA legacy_alter_table=OFF;
           PRAGMA user_version=1;
         """)
         self.cli("requirement", "新增独立需求")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["comments"][0]["replies"][0]["body"], "保留回复")
+        self.assertEqual(len(view["nodes"]), 3)
+        self.assertEqual(view["nodes"][2]["kind"], "request")
         self.assertEqual(view["nodes"][2]["parent_id"], None)
         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -177,16 +216,32 @@ class RoundTrip(unittest.TestCase):
         create = "/api/requirements"
         self.assertEqual(request(create, b"{}")[0], 403)
         self.assertEqual(request(create, b'{"title":" "} ', **headers)[0], 400)
-        status, ids = request(create, json.dumps({"title":"导出报告","body":"保留原始结果"}), **headers)
+        status, body = request(create, json.dumps({"title":"导出报告","body":"保留原始结果"}), **headers)
         self.assertEqual(status, 201)
-        self.assertEqual(json.loads(ids)["request"], "N-03")
+        self.assertEqual(json.loads(body)["id"], "N-03")
+        stage = "/api/requirements/stage"
+        self.assertEqual(request(stage, b"{}")[0], 403)
+        self.assertEqual(request(stage, json.dumps({"requirement":"N-03","kind":"implementation"}), **headers)[0], 400)
+        status, body = request(stage, json.dumps({"requirement":"N-03","kind":"design","title":"设计方案","body":"生成 CSV"}), **headers)
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(body)["id"], "N-04")
+        status, body = request(stage, json.dumps({"requirement":"N-03","kind":"implementation","title":"功能实现"}), **headers)
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(body)["parent_id"], "N-04")
         update = "/api/nodes/update"
-        payload = json.dumps({"id":"N-04","body":"生成 CSV","revision":0,"status":"active"})
+        payload = json.dumps({"id":"N-04","body":"生成 CSV v2","revision":0,"status":"active"})
         self.assertEqual(request(update, payload)[0], 403)
         self.assertEqual(request(update, payload, **headers)[0], 200)
         self.assertEqual(request(update, payload, **headers)[0], 409)
-        self.assertIn("生成 CSV", self.cli("show"))
+        self.assertIn("生成 CSV v2", self.cli("show"))
         self.assertEqual(read()["nodes"][4]["parent_id"], "N-04")
+        delete = "/api/nodes/delete"
+        self.assertEqual(request(delete, json.dumps({"id":"N-04","revision":1}))[0], 403)
+        self.assertEqual(request(delete, json.dumps({"id":"N-04","revision":0}), **headers)[0], 409)
+        status, body = request(delete, json.dumps({"id":"N-04","revision":1}), **headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["deleted"], ["N-04", "N-05"])
+        self.assertEqual([n["id"] for n in read()["nodes"]], ["N-01", "N-02", "N-03"])
         path = "/api/comments"
         self.assertEqual(request(path, b"{}")[0], 403)
         for body in [b"[]", b"{", b'{"node":"N-01","body":" "}']:

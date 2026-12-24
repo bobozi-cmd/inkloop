@@ -1,321 +1,316 @@
-import { fetchTask, postJson } from "./api.js";
-import { initCanvas, layout, resetViewport } from "./canvas.js";
-import { initDialogs } from "./dialogs.js";
-import { $, el, isBound, kinds, leaveEditor, nodeButton, renderPanel, shortcuts, stageOrder, syncButton } from "./panel.js";
-import { initViewer } from "./viewer.js";
+import { ApiClient } from "./api.js";
+import { CanvasView } from "./canvas.js";
+import { DialogManager } from "./dialogs.js";
+import { MarkdownRenderer } from "./markdown.js";
+import { $, KIND_LABELS, NodePanelView, el, shortcuts } from "./panel.js";
+import { TaskStore } from "./store.js";
+import { FileViewerDialog, TextEditorDialog } from "./viewer.js";
 
-const field = $("#composer textarea");
-const panel = $("#panel");
-const phone = matchMedia("(max-width:620px)");
-const drafts = new Map();
+export class InkloopApp {
+  constructor() {
+    this.phone = matchMedia("(max-width:620px)");
+    this.panelEl = $("#panel");
+    this.composerField = $("#composer textarea");
 
-const state = {
-  task: null,
-  selected: location.hash.slice(1),
-  previous: null,
-  loading: null,
-  collapsed: phone.matches && !location.hash.slice(1),
-  resolved: false,
-  editing: null,
-  saving: false,
-};
-
-function choose(id) {
-  if (state.selected === id) return;
-  if (state.selected) drafts.set(state.selected, field.value);
-  state.selected = id;
-  if (id) history.replaceState(null, "", "#" + id);
-  field.value = drafts.get(id) || "";
-  $("#error").textContent = "";
-  state.resolved = false;
-  $("#stream").scrollTop = 0;
-  $(".detail").scrollTop = 0;
-  syncButton(state, field);
-}
-
-async function load() {
-  if (state.loading) return state.loading;
-  state.loading = (async () => {
-    try {
-      const raw = await fetchTask();
-      if (raw !== state.previous) {
-        const next = JSON.parse(raw);
-        if (state.editing || state.saving || dialogs.isModalBlocking() || viewer.isEditorOpen()) {
-          if (state.task) state.task.token = next.token;
-        } else {
-          state.task = next;
-          render();
-          state.previous = raw;
-        }
-      }
-      $("#live").textContent = "本地在线";
-      $("#live").className = "on";
-    } catch {
-      $("#live").textContent = "重新连接中";
-      $("#live").className = "";
-    }
-  })();
-  await state.loading;
-  state.loading = null;
-}
-
-async function changeComment(item, action, body) {
-  if (state.saving) return;
-  state.saving = true;
-  syncButton(state, field);
-  $("#error").textContent = "";
-  const node = state.selected;
-  try {
-    await postJson(
-      "/api/comments" + (action ? "/" + action : ""),
-      state.task.token,
-      item ? { id: item.id, revision: item.revision, body } : { node, body }
-    );
-    if (action === "edit") {
-      state.editing.close();
-      if (body.trim() !== item.body) state.resolved = false;
-    }
-    if (!item) {
-      if (field.value === body) field.value = "";
-      drafts.delete(node);
-      state.resolved = false;
-    }
-    state.previous = null;
-    await state.loading;
-  } catch (error) {
-    $("#error").textContent = "未确认保存。" + error.message;
-    if (state.editing) $("#error").textContent += " 请先复制修改内容，再取消编辑以读取最新版。";
-    return;
-  } finally {
-    state.saving = false;
-    syncButton(state, field);
-  }
-  await load();
-  if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
-}
-
-async function mutateNode(url, payload, errPrefix = "操作失败。") {
-  if (state.saving) return null;
-  state.saving = true;
-  syncButton(state, field);
-  $("#error").textContent = "";
-  try {
-    const result = await postJson(url, state.task.token, payload);
-    resetViewport();
-    state.previous = null;
-    await state.loading;
-    return result;
-  } catch (error) {
-    $("#error").textContent = errPrefix + error.message;
-    return null;
-  } finally {
-    state.saving = false;
-    syncButton(state, field);
-  }
-}
-
-async function deleteNode(node) {
-  const result = await mutateNode("/api/nodes/delete", { id: node.id, revision: node.revision }, "未确认删除。");
-  if (!result) return;
-  for (const id of result.deleted || [node.id]) drafts.delete(id);
-  if ((result.deleted || [node.id]).includes(state.selected)) choose(null);
-  await load();
-}
-
-async function toggleBind(node, bind) {
-  const result = await mutateNode(
-    bind ? "/api/nodes/bind" : "/api/nodes/unbind",
-    { id: node.id, revision: node.revision },
-    bind ? "纳入任务失败。" : "移出任务失败。"
-  );
-  if (result) await load();
-}
-
-async function reopenNode(node) {
-  const result = await mutateNode(
-    "/api/nodes/update",
-    { id: node.id, revision: node.revision, status: "todo" },
-    "重新打开失败。"
-  );
-  if (result) await load();
-}
-
-const viewer = initViewer(state);
-
-const dialogs = initDialogs(state, {
-  load,
-  deleteNode,
-  changeComment,
-  openArtifact: viewer.openArtifact,
-  onNodeSaved(id, modeType, resetFilter) {
-    if (resetFilter) {
-      $("#filter").value = $("#filter").dataset.last = "all";
-      resetViewport();
-    }
-    choose(id);
-    state.collapsed = phone.matches && modeType !== "edit";
-    state.previous = null;
-  },
-  onRejected() {
-    resetViewport();
-    state.previous = null;
-  },
-});
-
-const panelCallbacks = {
-  load,
-  changeComment,
-  toggleBind,
-  reopenNode,
-  openRejectDialog: dialogs.openRejectDialog,
-  openDeleteComment: dialogs.openDeleteComment,
-  openArtifact: viewer.openArtifact,
-  openMarkdownDocument: viewer.openMarkdownDocument,
-  openTextEditor: viewer.openTextEditor,
-  openNodeReader(node) {
-    viewer.openMarkdownDocument({
-      title: node.title,
-      subtitle: node.id + (kinds[node.kind] ? " · " + kinds[node.kind] : ""),
-      badge: kinds[node.kind] || "节点",
-      markdown: node.body,
-      onEdit: () => dialogs.openNodeDialog({ type: "edit", node }),
+    const initialId = location.hash.slice(1);
+    this.api = new ApiClient();
+    this.store = new TaskStore({
+      selectedId: initialId,
+      collapsed: this.phone.matches && !initialId,
     });
-  },
-  syncButton: () => syncButton(state, field),
-};
+    this.markdown = new MarkdownRenderer();
+    this.viewer = new FileViewerDialog(this.store, this.api, this.markdown);
+    this.textEditor = new TextEditorDialog(this.store, this.markdown, item => this.viewer.openArtifact(item));
+    this.canvas = new CanvasView(() => this.store.task);
 
-function render() {
-  const nodes = state.task.nodes;
-  const groups = new Map();
-  for (const n of nodes) {
-    const key = n.requirement_id || n.id;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(n);
-  }
-  for (const group of groups.values()) {
-    group.sort((a, b) => {
-      const diff = stageOrder.indexOf(a.kind) - stageOrder.indexOf(b.kind);
-      if (diff) return diff;
-      const rej = (a.status === "rejected" ? 1 : 0) - (b.status === "rejected" ? 1 : 0);
-      return rej || a.id.localeCompare(b.id);
+    this.dialogs = new DialogManager({
+      store: this.store,
+      api: this.api,
+      markdown: this.markdown,
+      viewer: this.viewer,
+      actions: {
+        load: () => this.load(),
+        leaveEditor: () => this.panel.leaveEditor(),
+        deleteNode: node => this.deleteNode(node),
+        changeComment: (item, action, body) => this.changeComment(item, action, body),
+        onNodeSaved: (id, modeType, resetFilter) => {
+          if (resetFilter) {
+            this.store.filter = "all";
+            $("#filter").value = $("#filter").dataset.last = "all";
+            this.canvas.resetViewport();
+          }
+          this.choose(id);
+          this.store.collapsed = this.phone.matches && modeType !== "edit";
+          this.store.invalidateCache();
+        },
+        onRejected: () => {
+          this.canvas.resetViewport();
+          this.store.invalidateCache();
+        },
+      },
     });
-  }
-  const boundGroups = [...groups.values()].filter(g => isBound(g) && g[0].status !== "rejected");
-  const done = boundGroups.filter(g => {
-    const impl = g.find(n => n.kind === "implementation" && n.status !== "rejected");
-    return (impl || g[0]).status === "done";
-  }).length;
-  $("#newReq").disabled = $("#taskArtifacts").disabled = false;
-  $("#taskTotal").textContent = (state.task.artifacts || []).length || "";
-  dialogs.renderArtifacts();
-  $("#title").textContent = state.task.title;
-  $("#goal").textContent = state.task.goal;
-  $("#fraction").textContent = done + " / " + boundGroups.length + " 完成";
-  $("#bar").max = boundGroups.length || 1;
-  $("#bar").value = done;
 
-  const filter = $("#filter").value;
-  const matches = n =>
-    filter === "all" || n.status === filter || (filter === "pending" && n.comments.some(c => c.pending));
-  const unbound = [...groups.values()].filter(g => !isBound(g)).reverse().filter(g => g.some(matches)).flat();
-  const bound = [...groups.values()].filter(g => isBound(g)).filter(g => g.some(matches)).flat();
-  const shown = [...unbound, ...bound];
-  const current =
-    shown.find(n => n.id === state.selected) ||
-    shown.find(n => matches(n) && n.status === "active") ||
-    shown.find(matches);
-  choose(current?.id);
-  panel.hidden = !current || state.collapsed;
-  $("#reveal").hidden = !current || !state.collapsed;
+    this.panel = new NodePanelView({
+      store: this.store,
+      markdown: this.markdown,
+      viewer: this.viewer,
+      textEditor: this.textEditor,
+      actions: {
+        load: () => this.load(),
+        changeComment: (item, action, body) => this.changeComment(item, action, body),
+        toggleBind: (node, bind) => this.toggleBind(node, bind),
+        reopenNode: node => this.reopenNode(node),
+        openReject: node => this.dialogs.openReject(node),
+        openDeleteComment: item => this.dialogs.openDeleteComment(item),
+        openNodeReader: node =>
+          this.viewer.openMarkdownDocument({
+            title: node.title,
+            subtitle: node.id + (KIND_LABELS[node.kind] ? " · " + KIND_LABELS[node.kind] : ""),
+            badge: KIND_LABELS[node.kind] || "节点",
+            markdown: node.body,
+            onEdit: () => this.dialogs.openNode({ type: "edit", node }),
+          }),
+      },
+    });
 
-  const list = $("#nodes");
-  list.replaceChildren(
-    ...shown.map(n =>
-      nodeButton(n, matches(n), isBound(groups.get(n.requirement_id || n.id)), state, id => {
-        if (state.saving || !leaveEditor(state)) return;
-        choose(id);
-        state.collapsed = false;
-        render();
-        $("#nodes [aria-pressed=true]").focus({ preventScroll: true });
-      })
-    )
-  );
-  if (!current) {
-    const hint = el("div", "", nodes.length ? "没有符合条件的节点" : "点击顶部「新建需求」开始。");
-    hint.id = "noMatch";
-    list.append(hint);
+    this._bindGlobalEvents();
   }
-  layout(state.task);
-  if (!current) return;
-  const rootId = current.requirement_id || current.id;
-  renderPanel(current, groups.get(rootId) || [current], state, panelCallbacks);
-}
 
-initCanvas(() => state.task);
-
-$("#filter").onchange = e => {
-  if (!state.task || state.saving || !leaveEditor(state)) {
-    e.target.value = e.target.dataset.last || "all";
-    return;
-  }
-  e.target.dataset.last = e.target.value;
-  const active = state.task.nodes.find(n => n.id === state.selected);
-  if (
-    active &&
-    e.target.value !== "all" &&
-    active.status !== e.target.value &&
-    !(e.target.value === "pending" && active.comments.some(c => c.pending))
-  ) {
-    choose(null);
-  }
-  resetViewport();
-  render();
-};
-
-$("#collapse").onclick = () => {
-  if (!state.saving && leaveEditor(state)) {
-    state.collapsed = true;
-    render();
-  }
-};
-$("#reveal").onclick = () => {
-  state.collapsed = false;
-  render();
-};
-for (const button of [$("#openTab"), $("#resolvedTab")]) {
-  button.onclick = () => {
-    if (state.saving || !leaveEditor(state)) return;
-    state.resolved = button === $("#resolvedTab");
-    render();
+  choose(id) {
+    if (!this.store.selectNode(id, this.composerField.value)) return;
+    if (id) history.replaceState(null, "", "#" + id);
+    this.composerField.value = this.store.getDraft(id);
+    $("#error").textContent = "";
     $("#stream").scrollTop = 0;
-  };
-}
-field.oninput = () => syncButton(state, field);
-shortcuts(field, $("#composer"));
-$("#expandComposer").onclick = () => {
-  if (state.saving || state.editing || !state.selected) return;
-  viewer.openTextEditor({
-    title: "发表评论 · " + state.selected,
-    value: field.value,
-    placeholder: "写下你的评论（支持 Markdown 语法）…",
-    maxLength: 8000,
-    submitLabel: "发送评论",
-    onApply(val) {
-      field.value = val;
-      syncButton(state, field);
-      field.focus();
-    },
-    onSubmit(val) {
-      field.value = val;
-      syncButton(state, field);
-      if (!state.saving && !state.editing && val.trim()) changeComment(null, "", val);
-    },
-  });
-};
-$("#composer").onsubmit = e => {
-  e.preventDefault();
-  if (!state.saving && !state.editing && field.value.trim()) changeComment(null, "", field.value);
-};
+    $(".detail").scrollTop = 0;
+    this.panel.syncComposer();
+  }
 
-load();
-setInterval(load, 2500);
+  async load() {
+    if (this.store.loading) return this.store.loading;
+    this.store.loading = (async () => {
+      try {
+        const raw = await this.api.fetchTask();
+        if (raw !== this.store.previousRaw) {
+          const next = JSON.parse(raw);
+          this.api.setToken(next.token);
+          if (this.store.editing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen()) {
+            if (this.store.task) this.store.task.token = next.token;
+          } else {
+            this.store.setTask(next, raw);
+            this.render();
+          }
+        }
+        $("#live").textContent = "本地在线";
+        $("#live").className = "on";
+      } catch {
+        $("#live").textContent = "重新连接中";
+        $("#live").className = "";
+      }
+    })();
+    await this.store.loading;
+    this.store.loading = null;
+  }
+
+  async changeComment(item, action, body) {
+    if (this.store.saving) return;
+    this.store.saving = true;
+    this.panel.syncComposer();
+    $("#error").textContent = "";
+    const node = this.store.selectedId;
+    try {
+      await this.api.post(
+        "/api/comments" + (action ? "/" + action : ""),
+        item ? { id: item.id, revision: item.revision, body } : { node, body }
+      );
+      if (action === "edit") {
+        this.store.editing.close();
+        if (body.trim() !== item.body) this.store.resolvedTab = false;
+      }
+      if (!item) {
+        if (this.composerField.value === body) this.composerField.value = "";
+        this.store.clearDraft(node);
+        this.store.resolvedTab = false;
+      }
+      this.store.invalidateCache();
+      await this.store.loading;
+    } catch (error) {
+      $("#error").textContent = "未确认保存。" + error.message;
+      if (this.store.editing) $("#error").textContent += " 请先复制修改内容，再取消编辑以读取最新版。";
+      return;
+    } finally {
+      this.store.saving = false;
+      this.panel.syncComposer();
+    }
+    await this.load();
+    if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
+  }
+
+  async mutateNode(url, payload, errPrefix = "操作失败。") {
+    if (this.store.saving) return null;
+    this.store.saving = true;
+    this.panel.syncComposer();
+    $("#error").textContent = "";
+    try {
+      const result = await this.api.post(url, payload);
+      this.canvas.resetViewport();
+      this.store.invalidateCache();
+      await this.store.loading;
+      return result;
+    } catch (error) {
+      $("#error").textContent = errPrefix + error.message;
+      return null;
+    } finally {
+      this.store.saving = false;
+      this.panel.syncComposer();
+    }
+  }
+
+  async deleteNode(node) {
+    const result = await this.mutateNode("/api/nodes/delete", { id: node.id, revision: node.revision }, "未确认删除。");
+    if (!result) return;
+    for (const id of result.deleted || [node.id]) this.store.clearDraft(id);
+    if ((result.deleted || [node.id]).includes(this.store.selectedId)) this.choose("");
+    await this.load();
+  }
+
+  async toggleBind(node, bind) {
+    const result = await this.mutateNode(
+      bind ? "/api/nodes/bind" : "/api/nodes/unbind",
+      { id: node.id, revision: node.revision },
+      bind ? "纳入任务失败。" : "移出任务失败。"
+    );
+    if (result) await this.load();
+  }
+
+  async reopenNode(node) {
+    const result = await this.mutateNode(
+      "/api/nodes/update",
+      { id: node.id, revision: node.revision, status: "todo" },
+      "重新打开失败。"
+    );
+    if (result) await this.load();
+  }
+
+  render() {
+    const task = this.store.task;
+    if (!task) return;
+    const groups = this.store.getGroups();
+    const progress = this.store.getBoundProgress(groups);
+
+    $("#newReq").disabled = $("#taskArtifacts").disabled = false;
+    $("#taskTotal").textContent = (task.artifacts || []).length || "";
+    this.dialogs.renderArtifacts();
+    $("#title").textContent = task.title;
+    $("#goal").textContent = task.goal;
+    $("#fraction").textContent = progress.done + " / " + progress.total + " 完成";
+    $("#bar").max = progress.total || 1;
+    $("#bar").value = progress.done;
+
+    const shown = this.store.getShownNodes(groups);
+    const current = this.store.resolveCurrentNode(shown);
+    this.choose(current?.id || "");
+    this.panelEl.hidden = !current || this.store.collapsed;
+    $("#reveal").hidden = !current || !this.store.collapsed;
+
+    const list = $("#nodes");
+    list.replaceChildren(
+      ...shown.map(node =>
+        this.panel.createNodeCard(
+          node,
+          this.store.matchesFilter(node),
+          TaskStore.isGroupBound(groups.get(node.requirement_id || node.id)),
+          id => {
+            if (this.store.saving || !this.panel.leaveEditor()) return;
+            this.choose(id);
+            this.store.collapsed = false;
+            this.render();
+            $("#nodes [aria-pressed=true]").focus({ preventScroll: true });
+          }
+        )
+      )
+    );
+    if (!current) {
+      const hint = el("div", "", task.nodes.length ? "没有符合条件的节点" : "点击顶部「新建需求」开始。");
+      hint.id = "noMatch";
+      list.append(hint);
+    }
+    this.canvas.layout(task);
+    if (!current) return;
+    const rootId = current.requirement_id || current.id;
+    this.panel.render(current, groups.get(rootId) || [current]);
+  }
+
+  _bindGlobalEvents() {
+    $("#filter").onchange = e => {
+      if (!this.store.task || this.store.saving || !this.panel.leaveEditor()) {
+        e.target.value = e.target.dataset.last || "all";
+        return;
+      }
+      e.target.dataset.last = e.target.value;
+      this.store.filter = e.target.value;
+      const active = this.store.getSelectedNode();
+      if (active && !this.store.matchesFilter(active)) this.choose("");
+      this.canvas.resetViewport();
+      this.render();
+    };
+
+    $("#collapse").onclick = () => {
+      if (!this.store.saving && this.panel.leaveEditor()) {
+        this.store.collapsed = true;
+        this.render();
+      }
+    };
+    $("#reveal").onclick = () => {
+      this.store.collapsed = false;
+      this.render();
+    };
+
+    for (const button of [$("#openTab"), $("#resolvedTab")]) {
+      button.onclick = () => {
+        if (this.store.saving || !this.panel.leaveEditor()) return;
+        this.store.resolvedTab = button === $("#resolvedTab");
+        this.render();
+        $("#stream").scrollTop = 0;
+      };
+    }
+
+    this.composerField.oninput = () => this.panel.syncComposer();
+    shortcuts(this.composerField, $("#composer"));
+    $("#expandComposer").onclick = () => {
+      if (this.store.saving || this.store.editing || !this.store.selectedId) return;
+      this.textEditor.open({
+        title: "发表评论 · " + this.store.selectedId,
+        value: this.composerField.value,
+        placeholder: "写下你的评论（支持 Markdown 语法）…",
+        maxLength: 8000,
+        submitLabel: "发送评论",
+        onApply: val => {
+          this.composerField.value = val;
+          this.panel.syncComposer();
+          this.composerField.focus();
+        },
+        onSubmit: val => {
+          this.composerField.value = val;
+          this.panel.syncComposer();
+          if (!this.store.saving && !this.store.editing && val.trim()) this.changeComment(null, "", val);
+        },
+      });
+    };
+
+    $("#composer").onsubmit = e => {
+      e.preventDefault();
+      if (!this.store.saving && !this.store.editing && this.composerField.value.trim()) {
+        this.changeComment(null, "", this.composerField.value);
+      }
+    };
+  }
+
+  start() {
+    this.load();
+    setInterval(() => this.load(), 2500);
+  }
+}
+
+const app = new InkloopApp();
+app.start();

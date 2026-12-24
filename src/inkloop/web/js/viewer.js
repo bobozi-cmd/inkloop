@@ -1,6 +1,3 @@
-import { fetchArtifactMeta, fetchArtifactText } from "./api.js";
-import { renderMarkdownInto } from "./markdown.js";
-
 const $ = sel => document.querySelector(sel);
 
 function el(tag, cls, text) {
@@ -88,38 +85,39 @@ const KIND_LABELS = {
   url: "链接",
 };
 
-export function initViewer(state) {
-  const dialog = $("#viewerDialog");
-  const titleEl = $("#viewerTitle");
-  const badgeEl = $("#viewerBadge");
-  const subEl = $("#viewerSub");
-  const actionsEl = $("#viewerActions");
-  const bodyEl = $("#viewerBody");
-  const footEl = $("#viewerFoot");
-  const fullscreenBtn = $("#viewerFullscreen");
-  const closeBtn = $("#viewerClose");
+function setDialogFullscreen(targetDialog, btn, full) {
+  targetDialog.classList.toggle("fullscreen", full);
+  btn.title = full ? "还原窗口" : "全屏放大";
+  btn.setAttribute("aria-label", full ? "还原窗口" : "全屏放大");
+  btn.replaceChildren(icon(full ? "shrink" : "expand"));
+}
 
-  const editorDialog = $("#textEditorDialog");
-  const editorHeading = $("#textEditorHeading");
-  const editorArea = $("#textEditorArea");
-  const editorPreview = $("#textEditorPreview");
-  const editorEditTab = $("#textEditorEditTab");
-  const editorPreviewTab = $("#textEditorPreviewTab");
-  const editorApplyBtn = $("#textEditorApply");
-  const editorSubmitBtn = $("#textEditorSubmit");
-  const editorCancelBtn = $("#textEditorCancel");
-  const editorFullscreenBtn = $("#textEditorFullscreen");
-  let editorSession = null;
-  let viewerToken = 0;
+export class FileViewerDialog {
+  constructor(store, api, markdown) {
+    this.store = store;
+    this.api = api;
+    this.markdown = markdown;
+    this.dialog = $("#viewerDialog");
+    this.titleEl = $("#viewerTitle");
+    this.badgeEl = $("#viewerBadge");
+    this.subEl = $("#viewerSub");
+    this.actionsEl = $("#viewerActions");
+    this.bodyEl = $("#viewerBody");
+    this.footEl = $("#viewerFoot");
+    this.fullscreenBtn = $("#viewerFullscreen");
+    this.closeBtn = $("#viewerClose");
+    this._token = 0;
 
-  function setFullscreen(targetDialog, btn, full) {
-    targetDialog.classList.toggle("fullscreen", full);
-    btn.title = full ? "还原窗口" : "全屏放大";
-    btn.setAttribute("aria-label", full ? "还原窗口" : "全屏放大");
-    btn.replaceChildren(icon(full ? "shrink" : "expand"));
+    this.fullscreenBtn.onclick = () =>
+      setDialogFullscreen(this.dialog, this.fullscreenBtn, !this.dialog.classList.contains("fullscreen"));
+    this.closeBtn.onclick = () => this.dialog.close();
+    this.dialog.onclose = () => {
+      this._token++;
+      this.bodyEl.replaceChildren();
+    };
   }
 
-  function flashButton(btn, label) {
+  static _flash(btn, label) {
     const prev = btn.textContent;
     btn.textContent = label;
     setTimeout(() => {
@@ -127,7 +125,7 @@ export function initViewer(state) {
     }, 1400);
   }
 
-  function makeToolBtn(label, cls, onClick, iconName = null) {
+  static _toolBtn(label, cls, onClick, iconName = null) {
     const btn = el("button", cls || "viewerBtn", label);
     btn.type = "button";
     if (iconName) btn.prepend(icon(iconName));
@@ -135,7 +133,7 @@ export function initViewer(state) {
     return btn;
   }
 
-  function makeDownloadLink(id, label = "下载") {
+  static _downloadLink(id, label = "下载") {
     const a = el("a", "viewerBtn", label);
     a.href = "/api/artifacts/" + encodeURIComponent(id) + "/raw?download=1";
     a.download = "";
@@ -143,16 +141,16 @@ export function initViewer(state) {
     return a;
   }
 
-  async function copyText(text, btn, okText = "已复制") {
+  static async _copy(text, btn) {
     try {
       await navigator.clipboard.writeText(text);
-      if (btn) flashButton(btn, okText);
+      if (btn) FileViewerDialog._flash(btn, "已复制");
     } catch {
-      if (btn) flashButton(btn, "复制失败");
+      if (btn) FileViewerDialog._flash(btn, "复制失败");
     }
   }
 
-  function renderCodeView(text, wrapLines) {
+  _renderCode(text, wrapLines) {
     const pre = el("div", "codeView" + (wrapLines ? " wrap" : ""));
     const lines = text.split(/\r?\n/);
     const frag = document.createDocumentFragment();
@@ -165,7 +163,7 @@ export function initViewer(state) {
     return pre;
   }
 
-  function renderCsvTable(text, isTsv) {
+  _renderCsv(text, isTsv) {
     const rows = parseDelimited(text, isTsv ? "\t" : ",");
     if (!rows.length) return el("div", "viewerState", "空表格文件");
     const wrap = el("div", "csvWrap");
@@ -173,16 +171,12 @@ export function initViewer(state) {
     const thead = el("thead");
     const headRow = el("tr");
     const colCount = Math.max(...rows.map(r => r.length));
-    for (let c = 0; c < colCount; c++) {
-      headRow.append(el("th", "", rows[0][c] ?? ""));
-    }
+    for (let c = 0; c < colCount; c++) headRow.append(el("th", "", rows[0][c] ?? ""));
     thead.append(headRow);
     const tbody = el("tbody");
     for (let r = 1; r < rows.length; r++) {
       const tr = el("tr");
-      for (let c = 0; c < colCount; c++) {
-        tr.append(el("td", "", rows[r][c] ?? ""));
-      }
+      for (let c = 0; c < colCount; c++) tr.append(el("td", "", rows[r][c] ?? ""));
       tbody.append(tr);
     }
     table.append(thead, tbody);
@@ -190,7 +184,7 @@ export function initViewer(state) {
     return wrap;
   }
 
-  function renderImageStage(meta) {
+  _renderImage(meta) {
     const rawUrl = "/api/artifacts/" + encodeURIComponent(meta.id) + "/raw";
     const stageWrap = el("div", "imgStage checker");
     const img = el("img", "viewerImg");
@@ -248,7 +242,7 @@ export function initViewer(state) {
     );
 
     stageWrap.onpointerdown = e => {
-      if (e.button !== 0 || fitted) return;
+      if (e.button !== 0 || fitted || e.target.closest("button")) return;
       stageWrap.setPointerCapture(e.pointerId);
       drag = [e.clientX - tx, e.clientY - ty];
       stageWrap.classList.add("dragging");
@@ -265,28 +259,28 @@ export function initViewer(state) {
     };
 
     const controls = el("div", "imgControls");
+    const bgBtn = FileViewerDialog._toolBtn("浅色底", "viewerBtn", () => {
+      const checker = stageWrap.classList.toggle("checker");
+      bgBtn.textContent = checker ? "浅色底" : "网格底";
+    });
     controls.append(
-      makeToolBtn("−", "viewerBtn iconOnly", () => setZoom(zoom / 1.25)),
+      FileViewerDialog._toolBtn("−", "viewerBtn iconOnly", () => setZoom(zoom / 1.25)),
       zoomLabel,
-      makeToolBtn("+", "viewerBtn iconOnly", () => setZoom(zoom * 1.25)),
-      makeToolBtn("100%", "viewerBtn", () => {
+      FileViewerDialog._toolBtn("+", "viewerBtn iconOnly", () => setZoom(zoom * 1.25)),
+      FileViewerDialog._toolBtn("100%", "viewerBtn", () => {
         tx = 0;
         ty = 0;
         setZoom(1);
       }),
-      makeToolBtn("适应", "viewerBtn", fit)
+      FileViewerDialog._toolBtn("适应", "viewerBtn", fit),
+      bgBtn
     );
-    const bgBtn = makeToolBtn("浅色底", "viewerBtn", () => {
-      const checker = stageWrap.classList.toggle("checker");
-      bgBtn.textContent = checker ? "浅色底" : "网格底";
-    });
-    controls.append(bgBtn);
     stageWrap.append(controls);
     fit();
 
     img.onload = () => {
       const dims = img.naturalWidth && img.naturalHeight ? `${img.naturalWidth} × ${img.naturalHeight}` : "";
-      footEl.textContent = [meta.location, dims, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
+      this.footEl.textContent = [meta.location, dims, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
     };
     img.onerror = () => {
       stageWrap.replaceChildren(el("div", "viewerState", "图片加载失败，可尝试下载查看。"));
@@ -294,7 +288,7 @@ export function initViewer(state) {
     return stageWrap;
   }
 
-  function renderFallback(title, desc, extraActions = []) {
+  _renderFallback(title, desc, extraActions = []) {
     const box = el("div", "viewerState");
     box.append(el("strong", "", title));
     if (desc) box.append(el("p", "", desc));
@@ -306,53 +300,57 @@ export function initViewer(state) {
     return box;
   }
 
-  async function openArtifact(artifact) {
+  async openArtifact(artifact) {
     if (!artifact) return;
     if (/^https?:\/\//i.test(artifact.location)) {
       window.open(artifact.location, "_blank", "noopener,noreferrer");
       return;
     }
-    const token = ++viewerToken;
-    setFullscreen(dialog, fullscreenBtn, false);
-    titleEl.textContent = artifact.location.split("/").pop() || artifact.location;
-    badgeEl.textContent = "加载中";
-    badgeEl.hidden = false;
-    subEl.textContent = artifact.location;
-    actionsEl.replaceChildren();
-    bodyEl.replaceChildren(el("div", "viewerState", "正在读取文件…"));
-    footEl.textContent = artifact.id + " · " + artifact.location;
-    if (!dialog.open) dialog.showModal();
+    const token = ++this._token;
+    setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
+    this.titleEl.textContent = artifact.location.split("/").pop() || artifact.location;
+    this.badgeEl.textContent = "加载中";
+    this.badgeEl.hidden = false;
+    this.subEl.textContent = artifact.location;
+    this.actionsEl.replaceChildren();
+    this.bodyEl.replaceChildren(el("div", "viewerState", "正在读取文件…"));
+    this.footEl.textContent = artifact.id + " · " + artifact.location;
+    if (!this.dialog.open) this.dialog.showModal();
 
-    const copyPathBtn = makeToolBtn("复制路径", "viewerBtn", () => copyText(artifact.location, copyPathBtn), "copy");
-    actionsEl.append(copyPathBtn);
+    const copyPathBtn = FileViewerDialog._toolBtn(
+      "复制路径",
+      "viewerBtn",
+      () => FileViewerDialog._copy(artifact.location, copyPathBtn),
+      "copy"
+    );
+    this.actionsEl.append(copyPathBtn);
 
     let meta;
     try {
-      meta = await fetchArtifactMeta(artifact.id);
+      meta = await this.api.fetchArtifactMeta(artifact.id);
     } catch (err) {
-      if (token !== viewerToken) return;
-      badgeEl.textContent = err.status === 404 ? "文件缺失" : "无法读取";
-      bodyEl.replaceChildren(renderFallback(err.message || "无法读取文件", artifact.location));
+      if (token !== this._token) return;
+      this.badgeEl.textContent = err.status === 404 ? "文件缺失" : "无法读取";
+      this.bodyEl.replaceChildren(this._renderFallback(err.message || "无法读取文件", artifact.location));
       return;
     }
-    if (token !== viewerToken) return;
+    if (token !== this._token) return;
 
-    badgeEl.textContent = KIND_LABELS[meta.kind] || "文件";
-    footEl.textContent = [meta.id, meta.location, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
-    const downloadLink = makeDownloadLink(meta.id);
-    actionsEl.append(downloadLink);
+    this.badgeEl.textContent = KIND_LABELS[meta.kind] || "文件";
+    this.footEl.textContent = [meta.id, meta.location, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
+    this.actionsEl.append(FileViewerDialog._downloadLink(meta.id));
 
     if (!meta.previewable) {
-      bodyEl.replaceChildren(
-        renderFallback(meta.reason || "暂不支持在线预览该类型文件", meta.location + " · " + formatBytes(meta.size), [
-          makeDownloadLink(meta.id, "下载文件"),
+      this.bodyEl.replaceChildren(
+        this._renderFallback(meta.reason || "暂不支持在线预览该类型文件", meta.location + " · " + formatBytes(meta.size), [
+          FileViewerDialog._downloadLink(meta.id, "下载文件"),
         ])
       );
       return;
     }
 
     if (meta.kind === "image") {
-      bodyEl.replaceChildren(renderImageStage(meta));
+      this.bodyEl.replaceChildren(this._renderImage(meta));
       return;
     }
 
@@ -363,44 +361,55 @@ export function initViewer(state) {
       openTab.target = "_blank";
       openTab.rel = "noopener noreferrer";
       openTab.prepend(icon("external"));
-      actionsEl.prepend(openTab);
+      this.actionsEl.prepend(openTab);
       const frame = el("iframe", "viewerPdf");
       frame.src = rawUrl;
       frame.title = meta.name || meta.location;
-      bodyEl.replaceChildren(frame);
+      this.bodyEl.replaceChildren(frame);
       return;
     }
 
     let text;
     try {
-      text = await fetchArtifactText(meta.id);
+      text = await this.api.fetchArtifactText(meta.id);
     } catch (err) {
-      if (token !== viewerToken) return;
-      bodyEl.replaceChildren(renderFallback(err.message || "读取失败", meta.location, [makeDownloadLink(meta.id, "下载文件")]));
+      if (token !== this._token) return;
+      this.bodyEl.replaceChildren(
+        this._renderFallback(err.message || "读取失败", meta.location, [FileViewerDialog._downloadLink(meta.id, "下载文件")])
+      );
       return;
     }
-    if (token !== viewerToken) return;
+    if (token !== this._token) return;
 
-    const copyContentBtn = makeToolBtn("复制内容", "viewerBtn", () => copyText(text, copyContentBtn), "copy");
-    actionsEl.prepend(copyContentBtn);
+    const copyContentBtn = FileViewerDialog._toolBtn(
+      "复制内容",
+      "viewerBtn",
+      () => FileViewerDialog._copy(text, copyContentBtn),
+      "copy"
+    );
+    this.actionsEl.prepend(copyContentBtn);
 
     if (meta.kind === "markdown") {
       let rawMode = false;
       const renderDoc = () => {
         if (rawMode) {
-          bodyEl.replaceChildren(renderCodeView(text, true));
+          this.bodyEl.replaceChildren(this._renderCode(text, true));
         } else {
           const wrap = el("div", "mdReader md");
-          renderMarkdownInto(wrap, text, { task: state.task, basePath: meta.location, onOpenArtifact: openArtifact });
-          bodyEl.replaceChildren(wrap);
+          this.markdown.renderInto(wrap, text, {
+            task: this.store.task,
+            basePath: meta.location,
+            onOpenArtifact: item => this.openArtifact(item),
+          });
+          this.bodyEl.replaceChildren(wrap);
         }
       };
-      const toggleBtn = makeToolBtn("源码", "viewerBtn", () => {
+      const toggleBtn = FileViewerDialog._toolBtn("源码", "viewerBtn", () => {
         rawMode = !rawMode;
         toggleBtn.textContent = rawMode ? "渲染" : "源码";
         renderDoc();
       });
-      actionsEl.prepend(toggleBtn);
+      this.actionsEl.prepend(toggleBtn);
       renderDoc();
       return;
     }
@@ -409,19 +418,18 @@ export function initViewer(state) {
       const isTsv = meta.mime === "text/tab-separated-values" || meta.location.toLowerCase().endsWith(".tsv");
       let rawMode = false;
       const renderCsv = () => {
-        bodyEl.replaceChildren(rawMode ? renderCodeView(text, false) : renderCsvTable(text, isTsv));
+        this.bodyEl.replaceChildren(rawMode ? this._renderCode(text, false) : this._renderCsv(text, isTsv));
       };
-      const toggleBtn = makeToolBtn("原文", "viewerBtn", () => {
+      const toggleBtn = FileViewerDialog._toolBtn("原文", "viewerBtn", () => {
         rawMode = !rawMode;
         toggleBtn.textContent = rawMode ? "表格" : "原文";
         renderCsv();
       });
-      actionsEl.prepend(toggleBtn);
+      this.actionsEl.prepend(toggleBtn);
       renderCsv();
       return;
     }
 
-    // Generic text / code / JSON viewer.
     let wrapLines = false;
     let formattedJson = null;
     let prettyMode = false;
@@ -433,60 +441,68 @@ export function initViewer(state) {
       }
     }
     const renderText = () => {
-      bodyEl.replaceChildren(renderCodeView(prettyMode && formattedJson ? formattedJson : text, wrapLines));
+      this.bodyEl.replaceChildren(this._renderCode(prettyMode && formattedJson ? formattedJson : text, wrapLines));
     };
-    const wrapBtn = makeToolBtn("自动换行", "viewerBtn", () => {
+    const wrapBtn = FileViewerDialog._toolBtn("自动换行", "viewerBtn", () => {
       wrapLines = !wrapLines;
       wrapBtn.classList.toggle("active", wrapLines);
       renderText();
     });
-    actionsEl.prepend(wrapBtn);
+    this.actionsEl.prepend(wrapBtn);
     if (formattedJson) {
-      const fmtBtn = makeToolBtn("格式化 JSON", "viewerBtn", () => {
+      const fmtBtn = FileViewerDialog._toolBtn("格式化 JSON", "viewerBtn", () => {
         prettyMode = !prettyMode;
         fmtBtn.textContent = prettyMode ? "查看原文" : "格式化 JSON";
         fmtBtn.classList.toggle("active", prettyMode);
         renderText();
       });
-      actionsEl.prepend(fmtBtn);
+      this.actionsEl.prepend(fmtBtn);
     }
     renderText();
   }
 
-  function openMarkdownDocument({ title, subtitle = "", badge = "Markdown", markdown = "", onEdit = null }) {
-    viewerToken++;
-    setFullscreen(dialog, fullscreenBtn, false);
-    titleEl.textContent = title || "详情阅读";
-    badgeEl.textContent = badge;
-    badgeEl.hidden = !badge;
-    subEl.textContent = subtitle;
-    actionsEl.replaceChildren();
-    footEl.textContent = subtitle || title || "";
+  openMarkdownDocument({ title, subtitle = "", badge = "Markdown", markdown = "", onEdit = null }) {
+    this._token++;
+    setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
+    this.titleEl.textContent = title || "详情阅读";
+    this.badgeEl.textContent = badge;
+    this.badgeEl.hidden = !badge;
+    this.subEl.textContent = subtitle;
+    this.actionsEl.replaceChildren();
+    this.footEl.textContent = subtitle || title || "";
 
     let rawMode = false;
     const renderDoc = () => {
       if (rawMode) {
-        bodyEl.replaceChildren(renderCodeView(markdown, true));
+        this.bodyEl.replaceChildren(this._renderCode(markdown, true));
       } else {
         const wrap = el("div", "mdReader md");
-        renderMarkdownInto(wrap, markdown, { task: state.task, onOpenArtifact: openArtifact });
-        bodyEl.replaceChildren(wrap);
+        this.markdown.renderInto(wrap, markdown, {
+          task: this.store.task,
+          onOpenArtifact: item => this.openArtifact(item),
+        });
+        this.bodyEl.replaceChildren(wrap);
       }
     };
-    const toggleBtn = makeToolBtn("原文", "viewerBtn", () => {
+    const toggleBtn = FileViewerDialog._toolBtn("原文", "viewerBtn", () => {
       rawMode = !rawMode;
       toggleBtn.textContent = rawMode ? "渲染" : "原文";
       renderDoc();
     });
-    const copyBtn = makeToolBtn("复制内容", "viewerBtn", () => copyText(markdown, copyBtn), "copy");
-    actionsEl.append(toggleBtn, copyBtn);
+    const copyBtn = FileViewerDialog._toolBtn(
+      "复制内容",
+      "viewerBtn",
+      () => FileViewerDialog._copy(markdown, copyBtn),
+      "copy"
+    );
+    this.actionsEl.append(toggleBtn, copyBtn);
     if (onEdit) {
-      actionsEl.append(
-        makeToolBtn(
+      this.actionsEl.append(
+        FileViewerDialog._toolBtn(
           "编辑",
           "viewerBtn",
           () => {
-            dialog.close();
+            this.dialog.close();
             onEdit();
           },
           "edit"
@@ -494,84 +510,100 @@ export function initViewer(state) {
       );
     }
     renderDoc();
-    if (!dialog.open) dialog.showModal();
+    if (!this.dialog.open) this.dialog.showModal();
+  }
+}
+
+export class TextEditorDialog {
+  constructor(store, markdown, onOpenArtifact) {
+    this.store = store;
+    this.markdown = markdown;
+    this.onOpenArtifact = onOpenArtifact;
+    this.dialog = $("#textEditorDialog");
+    this.headingEl = $("#textEditorHeading");
+    this.areaEl = $("#textEditorArea");
+    this.previewEl = $("#textEditorPreview");
+    this.editTab = $("#textEditorEditTab");
+    this.previewTab = $("#textEditorPreviewTab");
+    this.applyBtn = $("#textEditorApply");
+    this.submitBtn = $("#textEditorSubmit");
+    this.cancelBtn = $("#textEditorCancel");
+    this.fullscreenBtn = $("#textEditorFullscreen");
+    this._session = null;
+
+    this._bindEvents();
   }
 
-  function setEditorMode(preview) {
-    editorEditTab.setAttribute("aria-pressed", String(!preview));
-    editorPreviewTab.setAttribute("aria-pressed", String(preview));
-    editorArea.hidden = preview;
-    editorPreview.hidden = !preview;
+  _bindEvents() {
+    this.areaEl.oninput = () => {
+      this.submitBtn.disabled = !this.areaEl.value.trim();
+    };
+    this.areaEl.onkeydown = e => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        if (this._session?.onSubmit && this.areaEl.value.trim()) this.submitBtn.click();
+        else this.applyBtn.click();
+      }
+    };
+    this.editTab.onclick = () => this.setPreviewMode(false);
+    this.previewTab.onclick = () => this.setPreviewMode(true);
+    this.applyBtn.onclick = () => {
+      const val = this.areaEl.value;
+      const fn = this._session?.onApply;
+      this.dialog.close();
+      if (fn) fn(val);
+    };
+    this.submitBtn.onclick = () => {
+      const val = this.areaEl.value;
+      if (!val.trim()) return;
+      const fn = this._session?.onSubmit;
+      this.dialog.close();
+      if (fn) fn(val);
+    };
+    this.cancelBtn.onclick = () => this.dialog.close();
+    this.fullscreenBtn.onclick = () =>
+      setDialogFullscreen(this.dialog, this.fullscreenBtn, !this.dialog.classList.contains("fullscreen"));
+    this.dialog.onclose = () => {
+      this._session = null;
+    };
+  }
+
+  setPreviewMode(preview) {
+    this.editTab.setAttribute("aria-pressed", String(!preview));
+    this.previewTab.setAttribute("aria-pressed", String(preview));
+    this.areaEl.hidden = preview;
+    this.previewEl.hidden = !preview;
     if (preview) {
-      if (editorArea.value.trim()) {
-        renderMarkdownInto(editorPreview, editorArea.value, { task: state.task, onOpenArtifact: openArtifact });
+      if (this.areaEl.value.trim()) {
+        this.markdown.renderInto(this.previewEl, this.areaEl.value, {
+          task: this.store.task,
+          onOpenArtifact: this.onOpenArtifact,
+        });
       } else {
-        editorPreview.replaceChildren(el("p", "mdEmpty", "暂无内容可预览"));
+        this.previewEl.replaceChildren(el("p", "mdEmpty", "暂无内容可预览"));
       }
     } else {
-      editorArea.focus();
+      this.areaEl.focus();
     }
   }
 
-  function openTextEditor({ title, value = "", placeholder = "", maxLength = 8000, submitLabel = "", onApply, onSubmit }) {
-    editorSession = { onApply, onSubmit };
-    setFullscreen(editorDialog, editorFullscreenBtn, false);
-    editorHeading.textContent = title || "放大编辑";
-    editorArea.value = value;
-    editorArea.placeholder = placeholder;
-    editorArea.maxLength = maxLength;
-    editorSubmitBtn.hidden = !onSubmit;
-    if (submitLabel) editorSubmitBtn.textContent = submitLabel;
-    editorSubmitBtn.disabled = !value.trim();
-    setEditorMode(false);
-    editorDialog.showModal();
-    editorArea.focus();
-    editorArea.setSelectionRange(editorArea.value.length, editorArea.value.length);
+  open({ title, value = "", placeholder = "", maxLength = 8000, submitLabel = "", onApply, onSubmit }) {
+    this._session = { onApply, onSubmit };
+    setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
+    this.headingEl.textContent = title || "放大编辑";
+    this.areaEl.value = value;
+    this.areaEl.placeholder = placeholder;
+    this.areaEl.maxLength = maxLength;
+    this.submitBtn.hidden = !onSubmit;
+    if (submitLabel) this.submitBtn.textContent = submitLabel;
+    this.submitBtn.disabled = !value.trim();
+    this.setPreviewMode(false);
+    this.dialog.showModal();
+    this.areaEl.focus();
+    this.areaEl.setSelectionRange(this.areaEl.value.length, this.areaEl.value.length);
   }
 
-  editorArea.oninput = () => {
-    editorSubmitBtn.disabled = !editorArea.value.trim();
-  };
-  editorArea.onkeydown = e => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
-      e.preventDefault();
-      if (editorSession?.onSubmit && editorArea.value.trim()) editorSubmitBtn.click();
-      else editorApplyBtn.click();
-    }
-  };
-  editorEditTab.onclick = () => setEditorMode(false);
-  editorPreviewTab.onclick = () => setEditorMode(true);
-  editorApplyBtn.onclick = () => {
-    const val = editorArea.value;
-    const fn = editorSession?.onApply;
-    editorDialog.close();
-    if (fn) fn(val);
-  };
-  editorSubmitBtn.onclick = () => {
-    const val = editorArea.value;
-    if (!val.trim()) return;
-    const fn = editorSession?.onSubmit;
-    editorDialog.close();
-    if (fn) fn(val);
-  };
-  editorCancelBtn.onclick = () => editorDialog.close();
-  editorDialog.onclose = () => {
-    editorSession = null;
-  };
-
-  fullscreenBtn.onclick = () => setFullscreen(dialog, fullscreenBtn, !dialog.classList.contains("fullscreen"));
-  editorFullscreenBtn.onclick = () =>
-    setFullscreen(editorDialog, editorFullscreenBtn, !editorDialog.classList.contains("fullscreen"));
-  closeBtn.onclick = () => dialog.close();
-  dialog.onclose = () => {
-    viewerToken++;
-    bodyEl.replaceChildren();
-  };
-
-  return {
-    openArtifact,
-    openMarkdownDocument,
-    openTextEditor,
-    isEditorOpen: () => editorDialog.open,
-  };
+  isOpen() {
+    return this.dialog.open;
+  }
 }

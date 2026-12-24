@@ -1,7 +1,7 @@
 const $ = sel => document.querySelector(sel);
-const labels = {todo:"待开始", active:"进行中", done:"已完成", blocked:"受阻"};
+const labels = {todo:"待开始", active:"进行中", done:"已完成", blocked:"受阻", rejected:"已否决"};
 const kinds = {request:"需求",design:"设计",implementation:"实现"};
-const stageOrder = ["request","design","implementation"];
+const stageOrder = ["node","request","design","implementation"];
 const stageDefaults = {design:"设计方案",implementation:"功能实现"};
 const hints = {design:"记录方案、取舍和验收条件…",implementation:"记录代码改动和验证结果…"};
 const drafts = new Map();
@@ -49,11 +49,12 @@ function position() {
   stage.style.transform = "translate("+x+"px,"+y+"px) scale("+zoom+")";
   $("#scale").textContent = Math.round(zoom*100)+"%";
 }
-function link(d, picked, arrow=false) {
+function link(d, picked, arrow=false, muted=false) {
   const links = $("#links");
   const line = document.createElementNS(links.namespaceURI,"path");
   line.setAttribute("d", d);
   if (arrow) line.classList.add("arrow");
+  if (muted) line.classList.add("muted");
   if (picked) {line.classList.add("picked"); links.append(line);}
   else links.prepend(line);
 }
@@ -61,74 +62,143 @@ function place(card, left, top) {
   card.style.left = left+"px";
   card.style.top = top+"px";
 }
+function connectHorizontal(x1, y1, x2, y2, picked, muted) {
+  const d = Math.abs(y1-y2) < 1
+    ? `M${x1} ${y1} H${x2-5} m-5 -4 l5 4 -5 4`
+    : `M${x1} ${y1} C${(x1+x2)/2} ${y1} ${(x1+x2)/2} ${y2} ${x2-5} ${y2} m-5 -4 l5 4 -5 4`;
+  link(d, picked, true, muted);
+}
 function layout() {
   if (!task) return;
   const w = canvas.clientWidth, h = canvas.clientHeight - 56;
   const compact = w < 610;
   const root = $("#root"), items = [...$("#nodes").children];
-  const ordinary = items.filter(item => !item.dataset.flow);
-  const rows = new Map();
+  const unboundMap = new Map(), boundMap = new Map();
   for (const item of items) {
-    const id = item.dataset.flow;
-    if (!id) continue;
-    if (!rows.has(id)) rows.set(id, []);
-    rows.get(id).push(item);
+    const target = item.dataset.bound === "1" ? boundMap : unboundMap;
+    const key = item.dataset.group;
+    if (!target.has(key)) target.set(key, [[], [], []]);
+    target.get(key)[Number(item.dataset.col)].push(item);
   }
-  stage.classList.toggle("hasFlows",rows.size>0);
+  const unboundRows = [...unboundMap.entries()];
+  const boundRows = [...boundMap.entries()];
+  const hasBoundStages = boundRows.some(([, cols]) => cols[1].length || cols[2].length);
+  const boundCols = boundRows.reduce((max, [, cols]) => Math.max(max, cols[2].length ? 3 : cols[1].length ? 2 : 1), 1);
+  stage.classList.toggle("hasFlows", unboundRows.length > 0 || hasBoundStages);
   $("#links").replaceChildren();
-  root.hidden = ordinary.length === 0;
-  const width = compact ? Math.max(218,Math.min(305,w-34)) : Math.min(w-42,850);
-  const gutter = compact ? 24 : Math.round(width*.055);
-  const flowWidth = compact ? width : (width-2*gutter)/3;
-  const selectedFlow = $("#nodes [aria-pressed=true]")?.dataset.flow;
-  let top = 0;
-  for (const [id,cards] of rows) {
-    for (const card of cards) card.style.width = flowWidth+"px";
-    const rowHeight = Math.max(...cards.map(card => card.offsetHeight));
-    for (const [i,card] of cards.entries()) {
-      const left = compact ? 0 : (flowWidth+gutter)*i;
-      const cardTop = compact ? top : top+(rowHeight-card.offsetHeight)/2;
-      place(card,left,cardTop);
-      if (i>0) {
-        const mid = compact ? width/2 : top+rowHeight/2;
-        const arrow = compact
-          ? `M${mid} ${top-gutter+3} V${top-5} m-4 -5 l4 5 4 -5`
-          : `M${left-gutter+3} ${mid} H${left-5} m-5 -4 l5 4 -5 4`;
-        link(arrow,id===selectedFlow,true);
+  root.hidden = boundRows.length === 0;
+  const selectedEl = $("#nodes [aria-pressed=true]");
+  const selectedGroup = selectedEl?.dataset.group;
+  const stackGap = 12;
+
+  const layoutRow = (id, cols, originX, originY, colWidth, gutter) => {
+    const picked = id === selectedGroup;
+    for (const col of cols) for (const card of col) card.style.width = colWidth+"px";
+    if (compact) {
+      let yCur = originY;
+      const ordered = [...cols[0], ...cols[1], ...cols[2]];
+      for (const [idx, card] of ordered.entries()) {
+        const indent = Number(card.dataset.col) > 0 ? 18 : 0;
+        place(card, originX + indent, yCur);
+        if (idx > 0) {
+          const mid = originX + indent + colWidth / 2;
+          link(`M${mid} ${yCur-gutter+3} V${yCur-5} m-4 -5 l4 5 4 -5`, picked, true, card.dataset.rejected === "1");
+        }
+        yCur += card.offsetHeight + gutter;
       }
-      if (compact) top += card.offsetHeight+gutter;
+      return {height: Math.max(0, yCur - originY - gutter), rootMid: originY + (ordered[0]?.offsetHeight || 0)/2};
     }
-    top += compact ? 18 : rowHeight+30;
+    const colHeights = cols.map(col => col.length ? col.reduce((s, c) => s + c.offsetHeight + stackGap, -stackGap) : 0);
+    const rowHeight = Math.max(...colHeights, 0);
+    const coords = [[], [], []];
+    for (let c = 0; c < 3; c++) {
+      let yCur = originY + (rowHeight - colHeights[c]) / 2;
+      const xCol = originX + (colWidth + gutter) * c;
+      for (const card of cols[c]) {
+        place(card, xCol, yCur);
+        coords[c].push({card, left: xCol, right: xCol + colWidth, mid: yCur + card.offsetHeight / 2});
+        yCur += card.offsetHeight + stackGap;
+      }
+    }
+    const rootPos = coords[0][0];
+    if (rootPos) {
+      for (const des of coords[1]) {
+        connectHorizontal(rootPos.right + 3, rootPos.mid, des.left, des.mid, picked && des.card.dataset.rejected !== "1", des.card.dataset.rejected === "1");
+      }
+      const activeDes = coords[1].find(d => d.card.dataset.rejected !== "1") || coords[1][0];
+      for (const imp of coords[2]) {
+        const from = activeDes || rootPos;
+        connectHorizontal(from.right + 3, from.mid, imp.left, imp.mid, picked, imp.card.dataset.rejected === "1");
+      }
+    }
+    return {height: rowHeight, rootMid: rootPos ? rootPos.mid : originY + rowHeight / 2};
+  };
+
+  const baseWidth = compact ? Math.max(218, Math.min(305, w - 34)) : Math.min(w - 42, 850);
+  const gutter = compact ? 22 : 38;
+  let stageWidth = baseWidth;
+  let top = 0;
+
+  if (unboundRows.length) {
+    const flowWidth = compact ? baseWidth - 18 : Math.min(258, (baseWidth - 2 * gutter) / 3);
+    const unboundWidth = compact ? baseWidth : flowWidth * 3 + 2 * gutter;
+    stageWidth = Math.max(stageWidth, unboundWidth);
+    for (const [id, cols] of unboundRows) {
+      const {height} = layoutRow(id, cols, 0, top, flowWidth, gutter);
+      top += height + (compact ? 26 : 30);
+    }
+    top += boundRows.length ? 8 : 0;
   }
-  if (ordinary.length) {
-    const cardWidth = compact ? width-30 : Math.min(278,width*.4);
-    const rootWidth = compact ? width : Math.min(268,width*.4);
-    const gap = compact ? 14 : 20;
+
+  if (boundRows.length) {
+    const gap = compact ? 16 : 20;
+    const rootWidth = compact ? baseWidth : (hasBoundStages ? 236 : Math.min(268, baseWidth * .4));
+    const cardWidth = compact ? baseWidth - 44 : (hasBoundStages ? 232 : Math.min(278, baseWidth * .4));
+    const treeGap = compact ? 26 : (hasBoundStages ? 76 : Math.max(64, baseWidth - rootWidth - cardWidth));
+    const treeLeft = compact ? 26 : rootWidth + treeGap;
+    const boundWidth = compact ? baseWidth : treeLeft + boundCols * cardWidth + (boundCols - 1) * gutter;
+    stageWidth = Math.max(stageWidth, boundWidth);
     root.style.width = rootWidth+"px";
-    for (const item of ordinary) item.style.width = cardWidth+"px";
     const rh = root.offsetHeight;
-    const column = ordinary.reduce((sum,item) => sum+item.offsetHeight+gap,-gap);
-    const left = width-cardWidth;
-    const height = compact ? rh+column+22 : Math.max(column,rh);
-    place(root,0,compact ? top : top+(height-rh)/2);
-    let itemTop = top+(compact ? rh+22 : (height-column)/2);
-    for (const item of ordinary) {
-      place(item,left,itemTop);
-      const mid = itemTop+item.offsetHeight/2, center = (rootWidth+left)/2;
-      const d = compact
-        ? `M10 ${top+rh} V${mid-12} Q10 ${mid} 22 ${mid} H${left}`
-        : `M${rootWidth} ${top+height/2} C${center} ${top+height/2} ${center} ${mid} ${left} ${mid}`;
-      link(d,item.getAttribute("aria-pressed")==="true");
-      itemTop += item.offsetHeight+gap;
+    const rowTops = [];
+    let colHeight = 0;
+    for (const [id, cols] of boundRows) {
+      for (const col of cols) for (const card of col) card.style.width = cardWidth+"px";
+      let hRow;
+      if (compact) {
+        const ordered = [...cols[0], ...cols[1], ...cols[2]];
+        hRow = ordered.reduce((s, c) => s + c.offsetHeight + gutter, -gutter);
+      } else {
+        const ch = cols.map(col => col.length ? col.reduce((s, c) => s + c.offsetHeight + stackGap, -stackGap) : 0);
+        hRow = Math.max(...ch, 0);
+      }
+      rowTops.push({id, cols, height: hRow});
+      colHeight += hRow + gap;
     }
-    top += height;
-  } else top -= compact ? 42 : 30;
-  stage.style.width = width+"px";
-  stage.style.height = top+"px";
+    colHeight -= gap;
+    const sectionHeight = compact ? rh + colHeight + 22 : Math.max(colHeight, rh);
+    place(root, 0, compact ? top : top + (sectionHeight - rh) / 2);
+    let itemTop = top + (compact ? rh + 22 : (sectionHeight - colHeight) / 2);
+    for (const row of rowTops) {
+      const {rootMid} = layoutRow(row.id, row.cols, treeLeft, itemTop, cardWidth, gutter);
+      const center = (rootWidth + treeLeft) / 2;
+      const d = compact
+        ? `M10 ${top+rh} V${rootMid-12} Q10 ${rootMid} 22 ${rootMid} H${treeLeft}`
+        : `M${rootWidth} ${top+sectionHeight/2} C${center} ${top+sectionHeight/2} ${center} ${rootMid} ${treeLeft} ${rootMid}`;
+      link(d, row.id === selectedGroup);
+      itemTop += row.height + gap;
+    }
+    top += sectionHeight;
+  } else if (unboundRows.length) {
+    top -= compact ? 26 : 30;
+  }
+
+  stage.style.width = stageWidth+"px";
+  stage.style.height = Math.max(top, 120)+"px";
   if (!manual) {
-    zoom = Math.max(.25,Math.min(compact ? 1 : 1.1,(w-28)/width,(h-28)/top));
-    x = (w-width*zoom)/2;
-    y = Math.max(14,(h-top*zoom)/2);
+    zoom = Math.max(.25, Math.min(compact ? 1 : 1.1, (w - 28) / stageWidth, (h - 28) / Math.max(top, 1)));
+    x = (w - stageWidth * zoom) / 2;
+    y = Math.max(14, (h - top * zoom) / 2);
   }
   position();
 }
@@ -167,16 +237,18 @@ new ResizeObserver(() => {manual=false;layout();}).observe(canvas);
 function nodeButton(n, matches) {
   const item = el("button","node "+n.status);
   item.setAttribute("aria-pressed",String(n.id === selected));
+  item.dataset.group = n.requirement_id || n.id;
+  item.dataset.bound = n.bound ? "1" : "0";
+  item.dataset.col = n.kind === "implementation" ? "2" : n.kind === "design" ? "1" : "0";
+  item.dataset.rejected = n.status === "rejected" ? "1" : "0";
   const head = el("span","row");
   head.append(el("span","id",n.id),pill(n.status));
   const meta = el("span","meta");
   meta.append(icon("bubble"),n.comments.length+" 条评论");
   const pending = n.comments.filter(c => c.pending).length;
   if (pending) meta.append(el("span","waiting",pending+" 条待回复"));
-  if (n.requirement_id) {
-    item.dataset.flow = n.requirement_id;
+  if (n.kind !== "node") {
     item.classList.add("flowCard");
-    if (!matches) item.classList.add("dim");
     head.replaceChildren(el("span","stageLabel "+n.kind,kinds[n.kind]),pill(n.status));
     const tally = el("span","tally");
     tally.append(icon("bubble"),String(n.comments.length));
@@ -184,6 +256,7 @@ function nodeButton(n, matches) {
     meta.replaceChildren(el("span","id",n.id),tally);
     item.title = n.title;
   }
+  if (!matches) item.classList.add("dim");
   item.append(head,el("strong","",n.title),meta);
   item.onclick = () => {
     if (saving || !leaveEditor()) return;
@@ -196,35 +269,44 @@ function nodeButton(n, matches) {
 }
 function render() {
   const nodes = task.nodes;
-  const ordinary = nodes.filter(n => !n.requirement_id);
-  const done = ordinary.filter(n => n.status === "done").length;
+  const groups = new Map();
+  for (const n of nodes) {
+    const key = n.requirement_id || n.id;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(n);
+  }
+  for (const group of groups.values()) {
+    group.sort((a,b) => {
+      const diff = stageOrder.indexOf(a.kind) - stageOrder.indexOf(b.kind);
+      if (diff) return diff;
+      const rej = (a.status === "rejected" ? 1 : 0) - (b.status === "rejected" ? 1 : 0);
+      return rej || a.id.localeCompare(b.id);
+    });
+  }
+  const boundGroups = [...groups.values()].filter(g => g[0].bound && g[0].status !== "rejected");
+  const done = boundGroups.filter(g => {
+    const impl = g.find(n => n.kind === "implementation" && n.status !== "rejected");
+    return (impl || g[0]).status === "done";
+  }).length;
   $("#newReq").disabled = false;
   $("#title").textContent = task.title;
   $("#goal").textContent = task.goal;
-  $("#fraction").textContent = done+" / "+ordinary.length+" 完成";
-  $("#bar").max = ordinary.length || 1;
+  $("#fraction").textContent = done+" / "+boundGroups.length+" 完成";
+  $("#bar").max = boundGroups.length || 1;
   $("#bar").value = done;
   const filter = $("#filter").value;
   const matches = n => filter === "all" || n.status === filter ||
     (filter === "pending" && n.comments.some(c => c.pending));
-  // Retain context when just one stage matches. Never draw a shortcut
-  // from a requirement to its implementation across a hidden design.
-  const chains = new Map();
-  for (const n of nodes) {
-    if (!n.requirement_id) continue;
-    if (!chains.has(n.requirement_id)) chains.set(n.requirement_id,[]);
-    chains.get(n.requirement_id).push(n);
-  }
-  for (const group of chains.values()) group.sort((a,b) => stageOrder.indexOf(a.kind)-stageOrder.indexOf(b.kind));
-  const flows = [...chains.values()].reverse().filter(group => group.some(matches)).flat();
-  const shown = [...flows,...ordinary.filter(matches)];
+  const unbound = [...groups.values()].filter(g => !g[0].bound).reverse().filter(g => g.some(matches)).flat();
+  const bound = [...groups.values()].filter(g => g[0].bound).filter(g => g.some(matches)).flat();
+  const shown = [...unbound, ...bound];
   const current = shown.find(n => n.id === selected) ||
     shown.find(n => matches(n) && n.status === "active") || shown.find(matches);
   choose(current?.id);
   panel.hidden = !current || collapsed;
   $("#reveal").hidden = !current || !collapsed;
   const list = $("#nodes");
-  list.replaceChildren(...shown.map(n => nodeButton(n,matches(n))));
+  list.replaceChildren(...shown.map(n => nodeButton(n, matches(n))));
   if (!current) {
     const hint = el("div","",nodes.length ? "没有符合条件的节点" : "点击顶部「新建需求」开始。");
     hint.id="noMatch";list.append(hint);
@@ -234,26 +316,44 @@ function render() {
   $("#name").textContent = current.title;
   $("#ref").textContent = current.id;
   $("#body").textContent = current.body || (hints[current.kind] ? "点击右上角的铅笔，"+hints[current.kind] : "");
-  $("#kind").hidden = !current.requirement_id;
+  $("#kind").hidden = current.kind === "node";
   $("#kind").className = "stageLabel "+current.kind;
   $("#kind").textContent = kinds[current.kind] || "";
-  const source = nodes.find(n => n.id === current.requirement_id);
-  $("#context").hidden = !source || source === current;
-  $("#context").textContent = source ? "需求 · "+source.title : "";
-  const group = current.requirement_id ? chains.get(current.requirement_id) || [] : [];
-  const designNode = group.find(n => n.kind === "design");
-  const implNode = group.find(n => n.kind === "implementation");
-  let nextStage = null;
-  if (current.requirement_id) {
-    if (!designNode) nextStage = {requirement:current.requirement_id,kind:"design",parent:current.requirement_id};
-    else if (!implNode) nextStage = {requirement:current.requirement_id,kind:"implementation",parent:designNode.id};
+  const rootId = current.requirement_id || current.id;
+  const group = groups.get(rootId) || [current];
+  const rootNode = group[0];
+  $("#context").hidden = rootNode === current;
+  $("#context").textContent = rootNode ? "所属 · "+rootNode.id+" "+rootNode.title : "";
+  const activeDesign = group.find(n => n.kind === "design" && n.status !== "rejected");
+  const activeImpl = group.find(n => n.kind === "implementation" && n.status !== "rejected");
+  const actions = $("#stageActions");
+  actions.replaceChildren();
+  const addAction = (text, cls, handler) => {
+    const btn = el("button", cls, text);
+    btn.type = "button";
+    btn.onclick = handler;
+    actions.append(btn);
+  };
+  if (current.status === "rejected") {
+    addAction("重新打开", "stageBtn", () => reopenNode(current));
+  } else if (rootNode.status !== "rejected") {
+    if (!activeDesign) {
+      addAction("+ 添加设计", "stageBtn", () => openNodeDialog({type:"stage", requirement:rootNode.id, kind:"design", parent:rootNode.id}));
+    } else if (!rootNode.bound) {
+      addAction("纳入当前任务", "stageBtn bindBtn", () => toggleBind(current, true));
+    } else if (!activeImpl) {
+      addAction("+ 添加实现", "stageBtn", () => openNodeDialog({type:"stage", requirement:rootNode.id, kind:"implementation", parent:activeDesign.id}));
+    }
+    if (rootNode.bound && rootNode.kind === "request" && !activeImpl) {
+      addAction("移出任务", "stageBtn subtleBtn", () => toggleBind(current, false));
+    }
+    if (current.kind === "request") {
+      addAction("否决需求", "stageBtn rejectBtn", () => openRejectDialog(current));
+    } else if (current.kind === "design" && !activeImpl) {
+      addAction("否决当前设计", "stageBtn rejectBtn", () => openRejectDialog(current));
+    }
   }
-  $("#nextStage").hidden = !nextStage;
-  if (nextStage) {
-    const btn = $("#addStage");
-    btn.textContent = "+ 添加"+kinds[nextStage.kind];
-    btn.onclick = () => openNodeDialog({type:"stage",...nextStage});
-  }
+  actions.hidden = actions.children.length === 0;
   $("#status").replaceChildren(pill(current.status));
   const open = current.comments.filter(c => !c.resolved).length;
   $("#count").textContent = open;
@@ -364,7 +464,7 @@ async function load() {
       const raw = await response.text();
       if (raw !== previous) {
         const next = JSON.parse(raw);
-        if (editing || saving || $("#confirmDelete").open) {
+        if (editing || saving || $("#confirmDelete").open || $("#rejectDialog").open) {
           if (task) task.token = next.token;
         } else {
           task = next;
@@ -434,8 +534,8 @@ function openNodeDialog(mode) {
     $("#nodeBody").value = node.body;
     $("#nodeBody").maxLength = Math.max(8000,node.body.length);
     $("#nodeBody").placeholder = hints[node.kind] || "描述使用场景、目标或验收条件…";
-    $("#nodeState").hidden = false;
-    $("#nodeStatus").value = node.status;
+    $("#nodeState").hidden = node.status === "rejected";
+    $("#nodeStatus").value = node.status === "rejected" ? "todo" : node.status;
     $("#submitNode").textContent = "保存修改";
   } else if (mode.type === "stage") {
     $("#nodeHeading").textContent = "添加"+kinds[mode.kind];
@@ -470,9 +570,9 @@ $("#deleteNode").onclick = () => {
   if (!task || saving || !leaveEditor()) return;
   const node = task.nodes.find(n => n.id === selected);
   if (!node) return;
-  const downstream = node.requirement_id && node.kind !== "implementation"
-    ? task.nodes.filter(n => n.requirement_id === node.requirement_id &&
-        stageOrder.indexOf(n.kind) > stageOrder.indexOf(node.kind))
+  const downstream = node.requirement_id && node.kind !== "implementation" && node.status !== "rejected"
+    ? task.nodes.filter(n => n.requirement_id === node.requirement_id && n.id !== node.id &&
+        (node.id === node.requirement_id || n.kind === "implementation"))
       .sort((a,b) => stageOrder.indexOf(a.kind)-stageOrder.indexOf(b.kind))
     : [];
   deleting = {type:"node",node};
@@ -482,32 +582,91 @@ $("#deleteNode").onclick = () => {
     : node.id+"（"+node.title+"）及其评论都会从任务中移除。需要恢复时可运行 ./inkloop restore "+node.id+"。";
   $("#confirmDelete").showModal();
 };
-async function deleteNode(node) {
-  if (saving) return;
+async function mutateNode(url, payload, errPrefix="操作失败。") {
+  if (saving) return null;
   saving = true;
   syncButton();
   $("#error").textContent = "";
   try {
-    const response = await fetch("/api/nodes/delete",{
+    const response = await fetch(url,{
       method:"POST",headers:{"Content-Type":"application/json","X-Inkloop":task.token},
-      body:JSON.stringify({id:node.id,revision:node.revision})
+      body:JSON.stringify(payload)
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw Error(result.error || "请稍后重试");
-    for (const id of result.deleted || [node.id]) drafts.delete(id);
-    if ((result.deleted || [node.id]).includes(selected)) choose(null);
     manual = false;
     previous = null;
     await loading;
+    return result;
   } catch (error) {
-    $("#error").textContent = "未确认删除。"+error.message;
-    return;
+    $("#error").textContent = errPrefix + error.message;
+    return null;
   } finally {
     saving = false;
     syncButton();
   }
+}
+async function deleteNode(node) {
+  const result = await mutateNode("/api/nodes/delete",{id:node.id,revision:node.revision},"未确认删除。");
+  if (!result) return;
+  for (const id of result.deleted || [node.id]) drafts.delete(id);
+  if ((result.deleted || [node.id]).includes(selected)) choose(null);
   await load();
 }
+async function toggleBind(node, bind) {
+  const result = await mutateNode(bind ? "/api/nodes/bind" : "/api/nodes/unbind",
+    {id:node.id,revision:node.revision}, bind ? "纳入任务失败。" : "移出任务失败。");
+  if (result) await load();
+}
+async function reopenNode(node) {
+  const result = await mutateNode("/api/nodes/update",
+    {id:node.id,revision:node.revision,status:"todo"}, "重新打开失败。");
+  if (result) await load();
+}
+const rejectDialog = $("#rejectDialog");
+let rejectingNode = null;
+function openRejectDialog(node) {
+  if (!task || saving || !leaveEditor()) return;
+  rejectingNode = node;
+  const isReq = node.kind === "request";
+  $("#rejectTitle").textContent = isReq ? "否决这条需求？" : "否决当前设计？";
+  $("#rejectText").textContent = isReq
+    ? "否决后，"+node.id+" 及关联阶段都会标记为「已否决」并移出当前任务，不再计入任务进度。后续可随时重新打开。"
+    : "仅否决 "+node.id+" 这套设计方案，需求本身保持有效，你可以随后点击「+ 添加设计」提出新方案。";
+  $("#rejectReason").value = "";
+  $("#rejectError").textContent = "";
+  rejectDialog.showModal();
+}
+$("#cancelReject").onclick = () => rejectDialog.close();
+rejectDialog.oncancel = e => {if (saving) e.preventDefault();};
+shortcuts($("#rejectReason"),$("#rejectForm"));
+$("#rejectForm").onsubmit = async e => {
+  e.preventDefault();
+  if (saving || !rejectingNode) return;
+  const form = e.currentTarget;
+  saving = true;
+  for (const input of form.elements) input.disabled = true;
+  $("#rejectError").textContent = "";
+  try {
+    const response = await fetch("/api/nodes/reject",{
+      method:"POST",headers:{"Content-Type":"application/json","X-Inkloop":task.token},
+      body:JSON.stringify({id:rejectingNode.id,revision:rejectingNode.revision,reason:$("#rejectReason").value.trim()})
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(result.error || "否决失败，请稍后重试");
+    await loading;
+    rejectDialog.close();
+    manual = false;
+    previous = null;
+  } catch (error) {
+    $("#rejectError").textContent = error.message;
+    return;
+  } finally {
+    saving = false;
+    for (const input of form.elements) input.disabled = false;
+  }
+  await load();
+};
 $("#cancelNode").onclick = () => dialog.close();
 dialog.oncancel = e => {if (saving) e.preventDefault();};
 shortcuts($("#nodeBody"),$("#nodeForm"));
@@ -523,7 +682,8 @@ $("#nodeForm").onsubmit = async e => {
   let url = "/api/requirements";
   if (dialogMode.type === "edit") {
     url = "/api/nodes/update";
-    Object.assign(values,{id:dialogMode.node.id,revision:dialogMode.node.revision,status:$("#nodeStatus").value});
+    const status = dialogMode.node.status === "rejected" ? "rejected" : $("#nodeStatus").value;
+    Object.assign(values,{id:dialogMode.node.id,revision:dialogMode.node.revision,status});
   } else if (dialogMode.type === "stage") {
     url = "/api/requirements/stage";
     Object.assign(values,{requirement:dialogMode.requirement,kind:dialogMode.kind});

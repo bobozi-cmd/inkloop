@@ -41,6 +41,8 @@ progress::-webkit-progress-bar{background:#e8eef7}progress::-webkit-progress-val
 .done{--tint:#137755;--wash:#eaf9f1;--edge:#25b27e}
 .active{--tint:#1d5bce;--wash:#eaf2ff;--edge:#3478f6}
 .blocked{--tint:#a65708;--wash:#fff5da;--edge:#f59e0b}
+.rejected{--tint:#8b3a3a;--wash:#fbecec;--edge:#cbd5e1}
+.node.rejected{opacity:.78;background:#fcfcfd}
 .node{display:block;padding:12px 15px;text-align:left;border-left:4px solid var(--edge);transition:box-shadow .15s}
 .node:hover{box-shadow:0 3px 16px #193f7720}
 .node[aria-pressed=true]{border-color:#377cf5;box-shadow:0 0 0 3px #dbeafe,0 4px 14px #1558d014}
@@ -101,14 +103,22 @@ code{background:#f2f5fa;padding:10px;border-radius:6px;overflow-wrap:anywhere}
 #newReq{white-space:nowrap}
 #editNode,#deleteNode{color:var(--sub)}
 #deleteNode:hover{color:#c03434;background:#fff0f0}
-#nextStage{margin-top:12px}
-#addStage{border:1px dashed #b9c9de;background:#f8fbff;color:#235abd;font-size:12.5px;padding:5px 11px;border-radius:7px}
-#addStage:hover{border-color:#6096ee;background:#eef5ff}
-#nodeForm{border:0;padding:0;box-shadow:none}
-#nodeForm input,#nodeForm textarea{font:inherit;color:inherit;width:100%;background:white;padding:9px 11px;border:1px solid #ced8e5;border-radius:7px}
-#nodeForm :is(input,textarea):focus{border-color:#6096ee;box-shadow:0 0 0 3px #eff6ff;outline:none}
-#nodeForm .buttons{margin-top:20px}
-#formError:not(:empty){margin-top:14px}
+#stageActions{margin-top:12px;display:flex;flex-wrap:wrap;gap:8px}
+.stageBtn{border:1px dashed #b9c9de;background:#f8fbff;color:#235abd;font-size:12.5px;padding:5px 11px;border-radius:7px}
+.stageBtn:hover{border-color:#6096ee;background:#eef5ff}
+.stageBtn.bindBtn{border-style:solid;border-color:#2563eb;background:#2563eb;color:white}
+.stageBtn.bindBtn:hover{background:#205acd;border-color:#205acd}
+.stageBtn.subtleBtn{border-style:solid;border-color:#dae1ea;background:white;color:var(--sub)}
+.stageBtn.subtleBtn:hover{background:var(--paper);border-color:#b8c5d4}
+.stageBtn.rejectBtn{border-style:solid;border-color:#f2c9c9;background:#fff8f8;color:#a93434}
+.stageBtn.rejectBtn:hover{border-color:#e39b9b;background:#ffefef}
+#nodeForm,#rejectForm{border:0;padding:0;box-shadow:none}
+#nodeForm input,#nodeForm textarea,#rejectForm textarea{font:inherit;color:inherit;width:100%;background:white;padding:9px 11px;border:1px solid #ced8e5;border-radius:7px}
+#nodeForm :is(input,textarea):focus,#rejectForm textarea:focus{border-color:#6096ee;box-shadow:0 0 0 3px #eff6ff;outline:none}
+#nodeForm .buttons,#rejectForm .buttons{margin-top:20px}
+#formError:not(:empty),#rejectError:not(:empty){margin-top:14px}
+.buttons button.danger{color:white;background:#cc3838;border-color:#cc3838}
+.buttons button.danger:hover{background:#b42f2f;border-color:#b42f2f}
 #flowPreview{margin-top:12px;color:var(--mute);display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px}
 .stageLabel{font-size:12px;font-weight:600;line-height:20px;display:inline-flex;align-items:center;gap:4px;border-radius:5px;padding:1px 6px}
 .stageLabel.request{background:#e8f1ff;color:#235abd}
@@ -120,6 +130,7 @@ code{background:#f2f5fa;padding:10px;border-radius:6px;overflow-wrap:anywhere}
 .flowCard strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 #context{margin:8px 0 0;font-size:12px;overflow-wrap:anywhere;color:var(--mute)}
 #links .arrow{stroke:#889ebc;stroke-width:1.8}
+#links .arrow.muted{stroke:#cbd5e1;stroke-dasharray:4 4}
 #links .arrow.picked{stroke:#3275eb}
 .node.dim:not([aria-pressed=true]){opacity:.54}
 #stage.hasFlows .node:not(.flowCard){padding-block:9px}

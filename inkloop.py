@@ -48,10 +48,30 @@ def number(ref, prefix):
     return int(ref[2:])
 
 
+class CommentConflict(ValueError):
+    """A browser is looking at an older revision of a discussion."""
+
+
+def migrate(db):
+    # Existing projects predate comment editing. Initialize under a write
+    # lock, checking the version again in case another client got here first.
+    if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                db.execute("ALTER TABLE comment ADD COLUMN edited TEXT")
+                db.execute("ALTER TABLE comment ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE comment ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE comment ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+                db.execute("PRAGMA user_version=1")
+
+
 def connect(path):
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment'").fetchone():
+        migrate(db)
     return db
 
 
@@ -60,6 +80,7 @@ def initialize(path, title, goal):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(connect(path)) as db, db:
         db.executescript(SCHEMA)
+        migrate(db)
         if not db.execute("INSERT OR IGNORE INTO task VALUES (1,?,?)", (title, goal.strip())).rowcount:
             raise ValueError("当前目录已有任务，请运行 inkloop show")
 
@@ -71,29 +92,70 @@ def snapshot(db):
         nodes, comments = {}, {}
         for r in db.execute("SELECT * FROM node ORDER BY id"):
             nodes[r["id"]] = dict(r, id=key("N", r["id"]), comments=[])
-        for r in db.execute("SELECT * FROM comment ORDER BY id"):
-            c = dict(id=key("C", r["id"]), body=r["body"], created=r["created"], replies=[])
+        for r in db.execute("SELECT * FROM comment WHERE deleted=0 ORDER BY id"):
+            c = dict(id=key("C", r["id"]), body=r["body"], created=r["created"], replies=[],
+                     edited=r["edited"], resolved=bool(r["resolved"]), revision=r["revision"])
             comments[r["id"]] = c
             nodes[r["node_id"]]["comments"].append(c)
-        for r in db.execute("SELECT * FROM reply ORDER BY id"):
+        for r in db.execute("SELECT r.* FROM reply r JOIN comment c ON c.id=r.comment_id WHERE c.deleted=0 ORDER BY r.id"):
             comments[r["comment_id"]]["replies"].append(dict(body=r["body"], created=r["created"]))
+        for c in comments.values():
+            c["pending"] = not c["resolved"] and (
+                not c["replies"] or (c["edited"] or "") > c["replies"][-1]["created"]
+            )
         task["nodes"] = list(nodes.values())
-        task["pending"] = [c["id"] for c in comments.values() if not c["replies"]]
+        task["pending"] = [c["id"] for c in comments.values() if c["pending"]]
         return task
     finally:
         db.rollback()
 
 
 def post(db, ref, body, reply=False):
-    table, target, column, prefix = ("reply", "comment", "comment_id", "C") if reply else ("comment", "node", "node_id", "N")
+    table, column, prefix = ("reply", "comment_id", "C") if reply else ("comment", "node_id", "N")
     ident = number(ref, prefix)
     body = clean(body)
     with db:
-        if not db.execute(f"SELECT 1 FROM {target} WHERE id=?", (ident,)).fetchone():
-            raise ValueError("找不到对应的节点或评论")
+        db.execute("BEGIN IMMEDIATE")
+        if reply:
+            row = db.execute("UPDATE comment SET revision=revision+1 WHERE id=? AND deleted=0 AND resolved=0", (ident,))
+            if not row.rowcount:
+                raise ValueError("该评论不存在、已删除或已解决")
+        elif not db.execute("SELECT 1 FROM node WHERE id=?", (ident,)).fetchone():
+            raise ValueError("找不到对应的节点")
         row = db.execute(f"INSERT INTO {table}({column},body,created) VALUES (?,?,?)",
                          (ident, body, datetime.now(timezone.utc).isoformat()))
         return key("R" if reply else "C", row.lastrowid)
+
+
+ACTIONS = {"edit": "编辑评论", "resolve": "解决讨论", "reopen": "重新打开讨论",
+           "delete": "移除讨论", "restore": "恢复删除的讨论"}
+
+
+def change_comment(db, action, ref, body=None, revision=None):
+    ident = number(ref, "C")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM comment WHERE id=?", (ident,)).fetchone()
+        if not row or bool(row["deleted"]) != (action == "restore"):
+            raise ValueError("找不到对应评论")
+        if revision is not None and revision != row["revision"]:
+            raise CommentConflict("讨论已更新，请重新查看后再操作")
+        if action == "edit":
+            body = clean(body)
+            if body == row["body"]:
+                return
+            db.execute("""UPDATE comment SET body=?, edited=?, resolved=0,
+                          revision=revision+1 WHERE id=?""",
+                       (body, datetime.now(timezone.utc).isoformat(), ident))
+        elif action in ("resolve", "reopen"):
+            db.execute("UPDATE comment SET resolved=?, revision=revision+1 WHERE id=?",
+                       (action == "resolve", ident))
+        elif action in ("delete", "restore"):
+            # Keep IDs stable and allow recovery of the entire thread.
+            db.execute("UPDATE comment SET deleted=?, revision=revision+1 WHERE id=?",
+                       (action == "delete", ident))
+        else:
+            raise ValueError("未知评论操作")
 
 
 def display(task):
@@ -104,7 +166,9 @@ def display(task):
         if n["body"]:
             print("  " + n["body"])
         for c in n["comments"]:
-            state = "已回复" if c["replies"] else "待回复"
+            state = "已解决" if c["resolved"] else ("待回复" if c["pending"] else "已回复")
+            if c["edited"]:
+                state += " · 已编辑"
             print(f"  {c['id']} [{state}] 用户评论 {c['created']}: {c['body']}")
             for r in c["replies"]:
                 print(f"    AI 回复 {r['created']}: {r['body']}")
@@ -145,7 +209,8 @@ def server(path, port):
         def do_POST(self):
             if not self.local() or self.headers.get("X-Inkloop") != token:
                 return self.send_error(403)
-            if self.path != "/api/comments":
+            action = self.path.rsplit("/", 1)[-1]
+            if self.path != "/api/comments" and not (action in ACTIONS and self.path == "/api/comments/" + action):
                 return self.send_error(404)
             try:
                 size = int(self.headers.get("Content-Length", "0"))
@@ -155,8 +220,16 @@ def server(path, port):
                 if not isinstance(data, dict):
                     raise ValueError("请求无效")
                 with closing(connect(path)) as db:
-                    ref = post(db, data.get("node"), data.get("body"))
-                self.send_data({"id": ref}, code=201)
+                    if action == "comments":
+                        ref = post(db, data.get("node"), data.get("body"))
+                    else:
+                        ref = data.get("id")
+                        if type(data.get("revision")) is not int:
+                            raise ValueError("缺少评论版本")
+                        change_comment(db, action, ref, data.get("body"), data["revision"])
+                self.send_data({"id": ref}, code=201 if action == "comments" else 200)
+            except CommentConflict as exc:
+                self.send_data({"error": str(exc)}, code=409)
             except ValueError as exc:
                 self.send_data({"error": str(exc)}, code=400)
             except sqlite3.Error:
@@ -189,6 +262,11 @@ def main():
         cmd = sub.add_parser(name, help=help_text)
         cmd.add_argument("ref", metavar="N-01" if name == "comment" else "C-01")
         cmd.add_argument("body")
+    for name, help_text in ACTIONS.items():
+        cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument("ref", metavar="C-01")
+        if name == "edit":
+            cmd.add_argument("body")
     sub.add_parser("serve", help="启动本地 Web UI").add_argument("--port", type=int, default=7842)
     a = p.parse_args()
     path = a.project.resolve() / ".inkloop" / "task.db"
@@ -227,6 +305,9 @@ def main():
                 if not db.execute(f"UPDATE node SET {cols} WHERE id=?", (*fields.values(), number(a.node, "N"))).rowcount:
                     raise ValueError("节点不存在")
                 print(a.node)
+            elif a.command in ACTIONS:
+                change_comment(db, a.command, a.ref, getattr(a, "body", None))
+                print(a.ref)
             else:
                 print(post(db, a.ref, a.body, a.command == "reply"))
     except (ValueError, OSError, sqlite3.Error) as exc:

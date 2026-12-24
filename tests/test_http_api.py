@@ -36,6 +36,7 @@ class HttpApiTests(InkloopTestCase):
             "/style.css",
             "/js/main.js",
             "/js/api.js",
+            "/js/store.js",
             "/js/canvas.js",
             "/js/panel.js",
             "/js/dialogs.js",

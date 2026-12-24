@@ -1,7 +1,18 @@
-"""Safe local artifact inspection and read-only preview helpers."""
+"""Object-oriented local artifact inspection and safe read-only preview service."""
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from typing import Optional
+from urllib.parse import quote
+
+from .domain import (
+    Artifact,
+    ForbiddenError,
+    NotFoundError,
+    PayloadTooLargeError,
+    UnsupportedMediaError,
+    ValidationError,
+)
 
 TEXT_LIMIT = 2 * 1024 * 1024
 MEDIA_LIMIT = 20 * 1024 * 1024
@@ -35,165 +46,197 @@ STRICT_RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 PDF_RAW_CSP = "default-src 'none'; frame-ancestors 'self'; object-src 'self'"
 
 
-class FilePreviewError(ValueError):
-    """Structured error carrying an HTTP status code for artifact preview routes."""
+@dataclass(frozen=True)
+class ArtifactMeta:
+    id: str
+    location: str
+    name: str
+    kind: str
+    mime: Optional[str]
+    size: Optional[int]
+    mtime: Optional[str]
+    limit: Optional[int]
+    previewable: bool
+    reason: Optional[str]
 
-    def __init__(self, message, status_code=400):
-        super().__init__(message)
-        self.status_code = status_code
-
-
-def is_web_url(location):
-    return urlsplit(location).scheme in ("http", "https")
-
-
-def _format_limit(limit_bytes):
-    mb = limit_bytes // (1024 * 1024)
-    return f"{mb} MB"
-
-
-def _is_utf8_sample(chunk):
-    if b"\x00" in chunk:
-        return False
-    for trim in range(4):
-        part = chunk[: len(chunk) - trim] if trim else chunk
-        try:
-            part.decode("utf-8")
-            return True
-        except UnicodeDecodeError as exc:
-            if exc.reason != "unexpected end of data":
-                return False
-    return False
-
-
-def resolve_artifact_path(project_root, location):
-    if is_web_url(location):
-        raise FilePreviewError("网络链接请直接跳转查看", 400)
-    if any(ord(c) < 32 for c in location) or "\\" in location:
-        raise FilePreviewError("无效的文件路径", 400)
-    rel = Path(location)
-    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
-        raise FilePreviewError("文件路径超出项目目录范围", 403)
-    root = Path(project_root).resolve()
-    candidate = root / rel
-    try:
-        resolved = candidate.resolve(strict=True)
-    except FileNotFoundError as exc:
-        raise FilePreviewError("文件不存在或已移动", 404) from exc
-    except OSError as exc:
-        raise FilePreviewError("无法读取该文件", 403) from exc
-    if not resolved.is_relative_to(root):
-        raise FilePreviewError("文件路径超出项目目录范围", 403)
-    if not resolved.is_file():
-        raise FilePreviewError("该路径不是可读取的文件", 403)
-    return resolved
-
-
-def detect_kind_and_mime(resolved):
-    ext = resolved.suffix.lower()
-    name = resolved.name.lower()
-    if ext in IMAGE_MIMES:
-        return "image", IMAGE_MIMES[ext]
-    if ext in MARKDOWN_EXTS:
-        return "markdown", "text/markdown"
-    if ext in CSV_EXTS:
-        return "csv", "text/tab-separated-values" if ext == ".tsv" else "text/csv"
-    if ext in PDF_EXTS:
-        return "pdf", "application/pdf"
-    if ext in TEXT_EXTS or name in TEXT_NAMES:
-        if ext == ".json":
-            return "text", "application/json"
-        return "text", "text/plain"
-    try:
-        with resolved.open("rb") as handle:
-            sample = handle.read(SNIFF_BYTES)
-    except OSError as exc:
-        raise FilePreviewError("无法读取该文件", 403) from exc
-    if _is_utf8_sample(sample):
-        return "text", "text/plain"
-    return "binary", "application/octet-stream"
-
-
-def preview_limit_for(kind):
-    if kind in ("markdown", "text", "csv"):
-        return TEXT_LIMIT
-    if kind in ("image", "pdf"):
-        return MEDIA_LIMIT
-    return 0
-
-
-def content_disposition_attachment(filename):
-    ascii_name = "".join(c if 32 <= ord(c) < 127 and c not in '"\\;' else "_" for c in filename).strip()
-    if not ascii_name:
-        ascii_name = "download"
-    quoted = quote(filename, safe="")
-    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quoted}'
-
-
-def inspect_artifact(project_root, artifact):
-    location = artifact["location"]
-    base = {
-        "id": artifact["id"],
-        "location": location,
-        "name": Path(location).name if not is_web_url(location) else location,
-    }
-    if is_web_url(location):
+    def to_dict(self) -> dict:
         return {
-            **base,
-            "kind": "url",
-            "mime": None,
-            "size": None,
-            "mtime": None,
-            "limit": None,
-            "previewable": False,
-            "reason": None,
+            "id": self.id,
+            "location": self.location,
+            "name": self.name,
+            "kind": self.kind,
+            "mime": self.mime,
+            "size": self.size,
+            "mtime": self.mtime,
+            "limit": self.limit,
+            "previewable": self.previewable,
+            "reason": self.reason,
         }
-    resolved = resolve_artifact_path(project_root, location)
-    stat = resolved.stat()
-    size = stat.st_size
-    mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
-    kind, mime = detect_kind_and_mime(resolved)
-    limit = preview_limit_for(kind)
-    if kind == "binary":
-        previewable = False
-        reason = "暂不支持在线预览该类型文件"
-    elif size > limit:
-        previewable = False
-        reason = f"文件过大，超出在线预览上限（{_format_limit(limit)}）"
-    else:
-        previewable = True
-        reason = None
-    return {
-        **base,
-        "kind": kind,
-        "mime": mime,
-        "size": size,
-        "mtime": mtime,
-        "limit": limit or None,
-        "previewable": previewable,
-        "reason": reason,
-    }
 
 
-def read_artifact_content(project_root, artifact, download=False):
-    resolved = resolve_artifact_path(project_root, artifact["location"])
-    stat = resolved.stat()
-    size = stat.st_size
-    kind, mime = detect_kind_and_mime(resolved)
-    if download:
-        if size > DOWNLOAD_LIMIT:
-            raise FilePreviewError(f"文件过大，超出下载上限（{_format_limit(DOWNLOAD_LIMIT)}）", 413)
+@dataclass(frozen=True)
+class ArtifactContent:
+    data: bytes
+    content_type: str
+    csp: str
+    disposition: Optional[str] = None
+
+
+class ArtifactFileService:
+    """Safely inspects and reads project-local files registered as Inkloop artifacts."""
+
+    def __init__(
+        self,
+        project_root,
+        text_limit: int = TEXT_LIMIT,
+        media_limit: int = MEDIA_LIMIT,
+        download_limit: int = DOWNLOAD_LIMIT,
+    ):
+        self.project_root = Path(project_root).resolve()
+        self.text_limit = text_limit
+        self.media_limit = media_limit
+        self.download_limit = download_limit
+
+    @staticmethod
+    def _format_limit(limit_bytes: int) -> str:
+        return f"{limit_bytes // (1024 * 1024)} MB"
+
+    @staticmethod
+    def _is_utf8_sample(chunk: bytes) -> bool:
+        if b"\x00" in chunk:
+            return False
+        for trim in range(4):
+            part = chunk[: len(chunk) - trim] if trim else chunk
+            try:
+                part.decode("utf-8")
+                return True
+            except UnicodeDecodeError as exc:
+                if exc.reason != "unexpected end of data":
+                    return False
+        return False
+
+    @staticmethod
+    def _attachment_header(filename: str) -> str:
+        ascii_name = "".join(c if 32 <= ord(c) < 127 and c not in '"\\;' else "_" for c in filename).strip()
+        if not ascii_name:
+            ascii_name = "download"
+        quoted = quote(filename, safe="")
+        return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quoted}'
+
+    def preview_limit_for(self, kind: str) -> int:
+        if kind in ("markdown", "text", "csv"):
+            return self.text_limit
+        if kind in ("image", "pdf"):
+            return self.media_limit
+        return 0
+
+    def resolve_path(self, artifact: Artifact) -> Path:
+        if artifact.is_web_url:
+            raise ValidationError("网络链接请直接跳转查看")
+        location = artifact.location
+        if any(ord(c) < 32 for c in location) or "\\" in location:
+            raise ValidationError("无效的文件路径")
+        rel = Path(location)
+        if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+            raise ForbiddenError("文件路径超出项目目录范围")
+        candidate = self.project_root / rel
+        try:
+            resolved = candidate.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise NotFoundError("文件不存在或已移动") from exc
+        except OSError as exc:
+            raise ForbiddenError("无法读取该文件") from exc
+        if not resolved.is_relative_to(self.project_root):
+            raise ForbiddenError("文件路径超出项目目录范围")
+        if not resolved.is_file():
+            raise ForbiddenError("该路径不是可读取的文件")
+        return resolved
+
+    def detect_type(self, resolved: Path) -> tuple:
+        ext = resolved.suffix.lower()
+        name = resolved.name.lower()
+        if ext in IMAGE_MIMES:
+            return "image", IMAGE_MIMES[ext]
+        if ext in MARKDOWN_EXTS:
+            return "markdown", "text/markdown"
+        if ext in CSV_EXTS:
+            return "csv", "text/tab-separated-values" if ext == ".tsv" else "text/csv"
+        if ext in PDF_EXTS:
+            return "pdf", "application/pdf"
+        if ext in TEXT_EXTS or name in TEXT_NAMES:
+            return ("text", "application/json") if ext == ".json" else ("text", "text/plain")
+        try:
+            with resolved.open("rb") as handle:
+                sample = handle.read(SNIFF_BYTES)
+        except OSError as exc:
+            raise ForbiddenError("无法读取该文件") from exc
+        if self._is_utf8_sample(sample):
+            return "text", "text/plain"
+        return "binary", "application/octet-stream"
+
+    def inspect(self, artifact: Artifact) -> ArtifactMeta:
+        if artifact.is_web_url:
+            return ArtifactMeta(
+                id=artifact.id,
+                location=artifact.location,
+                name=artifact.location,
+                kind="url",
+                mime=None,
+                size=None,
+                mtime=None,
+                limit=None,
+                previewable=False,
+                reason=None,
+            )
+        resolved = self.resolve_path(artifact)
+        stat = resolved.stat()
+        size = stat.st_size
+        mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+        kind, mime = self.detect_type(resolved)
+        limit = self.preview_limit_for(kind)
+        if kind == "binary":
+            previewable = False
+            reason = "暂不支持在线预览该类型文件"
+        elif size > limit:
+            previewable = False
+            reason = f"文件过大，超出在线预览上限（{self._format_limit(limit)}）"
+        else:
+            previewable = True
+            reason = None
+        return ArtifactMeta(
+            id=artifact.id,
+            location=artifact.location,
+            name=Path(artifact.location).name,
+            kind=kind,
+            mime=mime,
+            size=size,
+            mtime=mtime,
+            limit=limit or None,
+            previewable=previewable,
+            reason=reason,
+        )
+
+    def read(self, artifact: Artifact, download: bool = False) -> ArtifactContent:
+        resolved = self.resolve_path(artifact)
+        size = resolved.stat().st_size
+        kind, mime = self.detect_type(resolved)
+        if download:
+            if size > self.download_limit:
+                raise PayloadTooLargeError(f"文件过大，超出下载上限（{self._format_limit(self.download_limit)}）")
+            return ArtifactContent(
+                data=resolved.read_bytes(),
+                content_type="application/octet-stream",
+                csp=STRICT_RAW_CSP,
+                disposition=self._attachment_header(resolved.name),
+            )
+        if kind == "binary":
+            raise UnsupportedMediaError("暂不支持在线预览该类型文件，请下载查看")
+        limit = self.preview_limit_for(kind)
+        if size > limit:
+            raise PayloadTooLargeError(f"文件过大，超出在线预览上限（{self._format_limit(limit)}）")
         data = resolved.read_bytes()
-        return data, "application/octet-stream", STRICT_RAW_CSP, content_disposition_attachment(resolved.name)
-    if kind == "binary":
-        raise FilePreviewError("暂不支持在线预览该类型文件，请下载查看", 415)
-    limit = preview_limit_for(kind)
-    if size > limit:
-        raise FilePreviewError(f"文件过大，超出在线预览上限（{_format_limit(limit)}）", 413)
-    data = resolved.read_bytes()
-    if kind in ("markdown", "text", "csv"):
-        # Serve textual files as text/plain to prevent same-origin HTML/script interpretation.
-        return data, "text/plain; charset=utf-8", STRICT_RAW_CSP, None
-    if kind == "pdf":
-        return data, "application/pdf", PDF_RAW_CSP, None
-    return data, mime, STRICT_RAW_CSP, None
+        if kind in ("markdown", "text", "csv"):
+            return ArtifactContent(data=data, content_type="text/plain; charset=utf-8", csp=STRICT_RAW_CSP)
+        if kind == "pdf":
+            return ArtifactContent(data=data, content_type="application/pdf", csp=PDF_RAW_CSP)
+        return ArtifactContent(data=data, content_type=mime, csp=STRICT_RAW_CSP)

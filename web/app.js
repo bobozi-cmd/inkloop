@@ -2,7 +2,6 @@ const $ = sel => document.querySelector(sel);
 const labels = {todo:"待开始", active:"进行中", done:"已完成", blocked:"受阻", rejected:"已否决"};
 const kinds = {request:"需求",design:"设计",implementation:"实现"};
 const stageOrder = ["node","request","design","implementation"];
-const stageDefaults = {design:"设计方案",implementation:"功能实现"};
 const hints = {design:"记录方案、取舍和验收条件…",implementation:"记录代码改动和验证结果…"};
 const drafts = new Map();
 const field = $("#composer textarea");
@@ -234,11 +233,11 @@ canvas.addEventListener("wheel", e => {
 },{passive:false});
 new ResizeObserver(() => {manual=false;layout();}).observe(canvas);
 
-function nodeButton(n, matches) {
+function nodeButton(n, matches, bound) {
   const item = el("button","node "+n.status);
   item.setAttribute("aria-pressed",String(n.id === selected));
   item.dataset.group = n.requirement_id || n.id;
-  item.dataset.bound = n.bound ? "1" : "0";
+  item.dataset.bound = bound ? "1" : "0";
   item.dataset.col = n.kind === "implementation" ? "2" : n.kind === "design" ? "1" : "0";
   item.dataset.rejected = n.status === "rejected" ? "1" : "0";
   const head = el("span","row");
@@ -283,7 +282,8 @@ function render() {
       return rej || a.id.localeCompare(b.id);
     });
   }
-  const boundGroups = [...groups.values()].filter(g => g[0].bound && g[0].status !== "rejected");
+  const isBound = g => g[0].bound ?? (g[0].kind === "node");
+  const boundGroups = [...groups.values()].filter(g => isBound(g) && g[0].status !== "rejected");
   const done = boundGroups.filter(g => {
     const impl = g.find(n => n.kind === "implementation" && n.status !== "rejected");
     return (impl || g[0]).status === "done";
@@ -297,8 +297,8 @@ function render() {
   const filter = $("#filter").value;
   const matches = n => filter === "all" || n.status === filter ||
     (filter === "pending" && n.comments.some(c => c.pending));
-  const unbound = [...groups.values()].filter(g => !g[0].bound).reverse().filter(g => g.some(matches)).flat();
-  const bound = [...groups.values()].filter(g => g[0].bound).filter(g => g.some(matches)).flat();
+  const unbound = [...groups.values()].filter(g => !isBound(g)).reverse().filter(g => g.some(matches)).flat();
+  const bound = [...groups.values()].filter(g => isBound(g)).filter(g => g.some(matches)).flat();
   const shown = [...unbound, ...bound];
   const current = shown.find(n => n.id === selected) ||
     shown.find(n => matches(n) && n.status === "active") || shown.find(matches);
@@ -306,7 +306,7 @@ function render() {
   panel.hidden = !current || collapsed;
   $("#reveal").hidden = !current || !collapsed;
   const list = $("#nodes");
-  list.replaceChildren(...shown.map(n => nodeButton(n, matches(n))));
+  list.replaceChildren(...shown.map(n => nodeButton(n, matches(n), isBound(groups.get(n.requirement_id || n.id)))));
   if (!current) {
     const hint = el("div","",nodes.length ? "没有符合条件的节点" : "点击顶部「新建需求」开始。");
     hint.id="noMatch";list.append(hint);
@@ -334,17 +334,14 @@ function render() {
     btn.onclick = handler;
     actions.append(btn);
   };
+  const groupBound = isBound(group);
   if (current.status === "rejected") {
     addAction("重新打开", "stageBtn", () => reopenNode(current));
   } else if (rootNode.status !== "rejected") {
-    if (!activeDesign) {
-      addAction("+ 添加设计", "stageBtn", () => openNodeDialog({type:"stage", requirement:rootNode.id, kind:"design", parent:rootNode.id}));
-    } else if (!rootNode.bound) {
+    if (activeDesign && !groupBound) {
       addAction("纳入当前任务", "stageBtn bindBtn", () => toggleBind(current, true));
-    } else if (!activeImpl) {
-      addAction("+ 添加实现", "stageBtn", () => openNodeDialog({type:"stage", requirement:rootNode.id, kind:"implementation", parent:activeDesign.id}));
     }
-    if (rootNode.bound && rootNode.kind === "request" && !activeImpl) {
+    if (groupBound && rootNode.kind === "request" && !activeImpl) {
       addAction("移出任务", "stageBtn subtleBtn", () => toggleBind(current, false));
     }
     if (current.kind === "request") {
@@ -537,20 +534,10 @@ function openNodeDialog(mode) {
     $("#nodeState").hidden = node.status === "rejected";
     $("#nodeStatus").value = node.status === "rejected" ? "todo" : node.status;
     $("#submitNode").textContent = "保存修改";
-  } else if (mode.type === "stage") {
-    $("#nodeHeading").textContent = "添加"+kinds[mode.kind];
-    preview.hidden = false;
-    preview.append(el("span","stageLabel "+mode.kind,kinds[mode.kind]),"接续 "+mode.parent);
-    $("#nodeTitle").value = stageDefaults[mode.kind];
-    $("#nodeBody").value = "";
-    $("#nodeBody").maxLength = 8000;
-    $("#nodeBody").placeholder = hints[mode.kind];
-    $("#nodeState").hidden = true;
-    $("#submitNode").textContent = "添加"+kinds[mode.kind];
   } else {
     $("#nodeHeading").textContent = "新建需求";
     preview.hidden = false;
-    preview.append(el("span","stageLabel request","需求"),"仅创建需求节点，后续可按需逐步添加设计与实现");
+    preview.append(el("span","stageLabel request","需求"),"仅创建需求节点，后续由 Agent 推进设计与实现");
     $("#nodeTitle").value = "";
     $("#nodeBody").value = "";
     $("#nodeBody").maxLength = 8000;
@@ -632,7 +619,7 @@ function openRejectDialog(node) {
   $("#rejectTitle").textContent = isReq ? "否决这条需求？" : "否决当前设计？";
   $("#rejectText").textContent = isReq
     ? "否决后，"+node.id+" 及关联阶段都会标记为「已否决」并移出当前任务，不再计入任务进度。后续可随时重新打开。"
-    : "仅否决 "+node.id+" 这套设计方案，需求本身保持有效，你可以随后点击「+ 添加设计」提出新方案。";
+    : "仅否决 "+node.id+" 这套设计方案，需求本身保持有效，后续可重新给出新设计。";
   $("#rejectReason").value = "";
   $("#rejectError").textContent = "";
   rejectDialog.showModal();
@@ -684,9 +671,6 @@ $("#nodeForm").onsubmit = async e => {
     url = "/api/nodes/update";
     const status = dialogMode.node.status === "rejected" ? "rejected" : $("#nodeStatus").value;
     Object.assign(values,{id:dialogMode.node.id,revision:dialogMode.node.revision,status});
-  } else if (dialogMode.type === "stage") {
-    url = "/api/requirements/stage";
-    Object.assign(values,{requirement:dialogMode.requirement,kind:dialogMode.kind});
   }
   const form = e.currentTarget;
   saving = true;

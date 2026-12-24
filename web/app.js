@@ -537,7 +537,7 @@ function openNodeDialog(mode) {
   } else {
     $("#nodeHeading").textContent = "新建需求";
     preview.hidden = false;
-    preview.append(el("span","stageLabel request","需求"),"仅创建需求节点，后续由 Agent 推进设计与实现");
+    preview.append(el("span","stageLabel request","需求"));
     $("#nodeTitle").value = "";
     $("#nodeBody").value = "";
     $("#nodeBody").maxLength = 8000;

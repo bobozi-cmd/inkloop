@@ -16,6 +16,29 @@
 
 也可以在子命令前加 `--project /path/to/project`，指定任务数据所在的项目目录。
 
+## 独立提出新需求
+
+在已初始化的项目里点击顶部「新建需求」，填写标题和可选说明。新建时只创建一个独立的「需求」节点，悬浮在画布上方独立区，不改变原任务的进度，也不会自动启动 Agent。
+
+推进遵循「需求 → 设计 → 纳入当前任务 → 实现」：
+- 设计与实现阶段由 Agent 或 CLI 通过 `./inkloop stage` 按步添加；不允许跳过设计直接进入实现。
+- 独立需求至少经过设计后，可在网页侧栏点击「纳入当前任务」（或 `./inkloop bind`）将其连入当前任务树并计入任务进度（整条需求按 1 个交付项统计），随后再进入实现阶段。
+- 评审不通过时，支持在网页侧栏分别「否决当前设计」（保留需求本身，后续可重新设计）或「否决需求」（整条需求移出当前任务并归档，支持重新打开）。
+- 点击侧栏右上角垃圾桶可软删除节点（删除根节点或有效设计时会一并移除下游阶段，误删可用 `restore` 恢复）。
+
+```sh
+./inkloop requirement "支持流式输出" --body "首个结果可用时立即返回" --json
+./inkloop stage N-05 design --body "补充方案与取舍"
+./inkloop bind N-05
+./inkloop stage N-05 implementation --body "记录实现与验证"
+./inkloop reject N-06 --reason "成本过高"
+./inkloop delete N-05
+./inkloop restore N-05
+./inkloop show --json
+```
+
+节点的 `kind` 表示阶段（`node`、`request`、`design`、`implementation`），`requirement_id` 指向所属根节点，`parent_id` 指向上一个阶段，`bound` 表示是否已纳入当前任务。首次运行新版会自动升级本地数据库。
+
 ## 让 AI 接手
 
 在点阵画布上拖动空白区域平移，使用滚轮或左下角按钮缩放，点击节点查看侧栏。网页选择节点后发表评论，支持 ⌘/Ctrl + Enter。网页会自动刷新，切换节点时保留本页草稿，刷新页面会丢失未发送的草稿。

@@ -1,3 +1,5 @@
+import { renderMarkdownInto } from "./markdown.js";
+
 export const $ = sel => document.querySelector(sel);
 export const labels = { todo: "待开始", active: "进行中", done: "已完成", blocked: "受阻", rejected: "已否决" };
 export const kinds = { request: "需求", design: "设计", implementation: "实现" };
@@ -44,7 +46,10 @@ export function leaveEditor(state) {
 }
 
 export function syncButton(state, field) {
-  $("#composer button").disabled = !field.value.trim() || state.saving || !!state.editing;
+  const submit = $("#composer button[type=submit]");
+  if (submit) submit.disabled = !field.value.trim() || state.saving || !!state.editing;
+  const expand = $("#expandComposer");
+  if (expand) expand.disabled = state.saving || !!state.editing;
 }
 
 export function nodeButton(n, matches, bound, state, onSelect) {
@@ -70,6 +75,13 @@ export function nodeButton(n, matches, bound, state, onSelect) {
     item.title = n.title;
   }
   if (!matches) item.classList.add("dim");
+  const artifacts = n.artifacts || [];
+  if (artifacts.length) {
+    const count = el("span", "artifactCount");
+    count.append(icon("clip"), String(artifacts.length));
+    count.title = artifacts.length + " 件产物";
+    (meta.querySelector(".tally") || meta).append(count);
+  }
   item.append(head, el("strong", "", n.title), meta);
   item.onclick = () => onSelect(n.id);
   return item;
@@ -77,8 +89,9 @@ export function nodeButton(n, matches, bound, state, onSelect) {
 
 function operation(c, name, symbol, state, callback) {
   const button = el("button", symbol === "trash" ? "remove" : "");
+  button.type = "button";
   button.title = name;
-  button.setAttribute("aria-label", name + " " + c.id);
+  button.setAttribute("aria-label", name + (c.id ? " " + c.id : ""));
   button.append(icon(symbol));
   button.onclick = () => {
     if (!state.saving && leaveEditor(state)) callback();
@@ -94,10 +107,35 @@ function startEdit(item, text, ops, state, callbacks) {
   area.maxLength = 8000;
   area.required = true;
   area.value = item.body;
+  const expand = el("button", "subtleIconBtn", "放大编辑");
+  expand.type = "button";
+  expand.prepend(icon("expand"));
+  expand.onclick = () => {
+    callbacks.openTextEditor({
+      title: "编辑评论 · " + item.id,
+      value: area.value,
+      placeholder: "支持 Markdown 语法…",
+      maxLength: 8000,
+      submitLabel: "保存修改",
+      onApply(val) {
+        area.value = val;
+        save.disabled = !area.value.trim();
+        area.focus();
+      },
+      async onSubmit(val) {
+        area.value = val;
+        if (!state.saving && area.value.trim()) {
+          save.disabled = cancel.disabled = area.readOnly = true;
+          await callbacks.changeComment(item, "edit", area.value);
+          save.disabled = cancel.disabled = area.readOnly = false;
+        }
+      },
+    });
+  };
   const cancel = el("button", "", "取消");
   const save = el("button", "primary", "保存");
   cancel.type = "button";
-  buttons.append(cancel, save);
+  buttons.append(expand, cancel, save);
   form.append(area, buttons);
   text.hidden = ops.hidden = true;
   text.after(form);
@@ -133,7 +171,7 @@ function startEdit(item, text, ops, state, callbacks) {
   };
 }
 
-function message(item, state, callbacks, isAI = false) {
+function message(item, state, callbacks, isAI = false, parentId = "") {
   const div = el("div", isAI ? "reply" : "thread");
   const by = el("div", "by");
   const avatar = el("span", "avatar");
@@ -142,11 +180,40 @@ function message(item, state, callbacks, isAI = false) {
   const time = el("time", "", stamp.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }));
   time.title = stamp.toLocaleString();
   by.append(avatar, el("b", "", isAI ? "AI" : "我"), time);
-  const text = el("p", "", item.body);
+
+  const text = el("div", "md commentBody");
+  renderMarkdownInto(text, item.body, { task: state.task, onOpenArtifact: callbacks.openArtifact });
   div.append(by, text);
-  if (isAI) return div;
+
+  if (isAI) {
+    const ops = el("div", "ops");
+    const expandBtn = el("button", "", "");
+    expandBtn.type = "button";
+    expandBtn.title = "放大查看";
+    expandBtn.setAttribute("aria-label", "放大查看 AI 回复");
+    expandBtn.append(icon("expand"));
+    expandBtn.onclick = () =>
+      callbacks.openMarkdownDocument({
+        title: (parentId ? parentId + " · " : "") + "AI 回复",
+        subtitle: stamp.toLocaleString("zh-CN"),
+        badge: "AI 回复",
+        markdown: item.body,
+      });
+    ops.append(expandBtn);
+    by.append(ops);
+    return div;
+  }
+
   const ops = el("div", "ops");
   ops.append(
+    operation(item, "放大查看", "expand", state, () =>
+      callbacks.openMarkdownDocument({
+        title: "评论 · " + item.id,
+        subtitle: stamp.toLocaleString("zh-CN"),
+        badge: "评论",
+        markdown: item.body,
+      })
+    ),
     operation(item, "编辑", "edit", state, () => startEdit(item, text, ops, state, callbacks)),
     operation(
       item,
@@ -160,14 +227,31 @@ function message(item, state, callbacks, isAI = false) {
   by.append(ops);
   const statusText = item.resolved ? "已解决" : item.pending ? "待回复" : "已回复";
   const info = el("div", "info", item.id + " · " + statusText + (item.edited ? " · 已编辑" : ""));
-  div.append(info, ...item.replies.map(r => message(r, state, callbacks, true)));
+  div.append(info, ...item.replies.map(r => message(r, state, callbacks, true, item.id)));
   return div;
 }
 
 export function renderPanel(current, group, state, callbacks) {
   $("#name").textContent = current.title;
   $("#ref").textContent = current.id;
-  $("#body").textContent = current.body || (hints[current.kind] ? "点击右上角的铅笔，" + hints[current.kind] : "");
+  $("#nodeArtifacts span").textContent = (current.artifacts || []).length;
+
+  const bodyEl = $("#body");
+  if (current.body) {
+    bodyEl.classList.remove("placeholder");
+    renderMarkdownInto(bodyEl, current.body, { task: state.task, onOpenArtifact: callbacks.openArtifact });
+  } else {
+    bodyEl.classList.add("placeholder");
+    bodyEl.textContent = hints[current.kind] ? "点击右上角的铅笔，" + hints[current.kind] : "";
+  }
+  const expandBody = $("#expandBody");
+  if (expandBody) {
+    expandBody.disabled = !current.body;
+    expandBody.onclick = () => {
+      if (current.body) callbacks.openNodeReader(current);
+    };
+  }
+
   $("#kind").hidden = current.kind === "node";
   $("#kind").className = "stageLabel " + current.kind;
   $("#kind").textContent = kinds[current.kind] || "";

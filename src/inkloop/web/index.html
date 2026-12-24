@@ -8,6 +8,7 @@
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
+<symbol id="clip" viewBox="0 0 24 24"><path d="m20 11-9 9a6 6 0 0 1-8-9l9-9a4.3 4.3 0 0 1 6 6l-9 9a2.1 2.1 0 0 1-3-3l8-8"/></symbol>
 <symbol id="bubble" viewBox="0 0 24 24"><path d="M20.5 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4-.9L3 21l1.6-5A8.5 8.5 0 1 1 20.5 11.5Z"/></symbol>
 <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
 <symbol id="send" viewBox="0 0 24 24"><path d="m3 3 19 9-19 9 3-9zM6 12h15"/></symbol>
@@ -21,12 +22,22 @@
 <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 1 1 16 0"/></symbol>
 <symbol id="ai" viewBox="0 0 24 24"><path d="M10 3Q10 13 1 13Q10 13 10 23Q10 13 19 13Q10 13 10 3zM18 1v7m-3.5-3.5h7"/></symbol>
 <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="expand" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
+<symbol id="shrink" viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></symbol>
+<symbol id="external" viewBox="0 0 24 24"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+<symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+<symbol id="img" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-6 6-2.5-2.5L3 19"/></symbol>
+<symbol id="doc" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></symbol>
+<symbol id="code" viewBox="0 0 24 24"><path d="m8 8-5 4 5 4M16 8l5 4-5 4M14 5l-4 14"/></symbol>
+<symbol id="table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/></symbol>
+<symbol id="file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
 </svg>
 <header><nav>
 <div class="brand"><svg viewBox="0 0 40 40" class="logo" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#3367e8"/><path d="M8.5 24c5-11.5 11.5-16 15-13 4.8 4.3-5.2 21-9.2 17.6-4.1-3.5 5-14.7 12.4-14.7 7.2 0 6.1 11.8-3.8 14.6" stroke="white" fill="none" stroke-width="3.2" stroke-linecap="round"/></svg>Inkloop</div>
 <div class="viewName"><svg><use href="#tree"/></svg>任务图</div>
 <select id="filter" aria-label="筛选节点"><option value="all">全部节点</option><option value="pending">待回复</option><option value="active">进行中</option><option value="todo">待开始</option><option value="blocked">受阻</option><option value="done">已完成</option><option value="rejected">已否决</option></select>
-<div class="navright"><button class="primary" id="newReq" disabled><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>新建需求</button><span id="live" role="status">连接中</span><button id="guide" aria-label="CLI 指南"><svg><use href="#terminal"/></svg><span>CLI 指南</span></button></div>
+<div class="navright"><button id="taskArtifacts" aria-label="任务产物" title="任务产物" disabled><svg><use href="#clip"/></svg><span>任务产物</span><span id="taskTotal"></span></button><button class="primary" id="newReq" disabled><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>新建需求</button><span id="live" role="status">连接中</span><button id="guide" aria-label="CLI 指南"><svg><use href="#terminal"/></svg><span>CLI 指南</span></button></div>
 </nav></header>
 <main>
 <section class="canvas" aria-label="任务图">
@@ -47,30 +58,87 @@
 </section>
 <aside id="panel" hidden>
   <div class="detail">
-    <div class="row"><div class="inline"><span id="kind" hidden></span><span id="ref"></span><span id="status"></span></div><div class="inline"><button id="editNode" aria-label="编辑节点" title="编辑节点"><svg><use href="#edit"/></svg></button><button id="deleteNode" class="remove" aria-label="删除节点" title="删除节点"><svg><use href="#trash"/></svg></button><button id="collapse" aria-label="收起详情" title="收起详情"><svg><use href="#close"/></svg></button></div></div>
-    <div id="context" hidden></div><h2 id="name"></h2><p id="body"></p>
+    <div class="row"><div class="inline"><span id="kind" hidden></span><span id="ref"></span><span id="status"></span></div><div class="inline"><button id="expandBody" aria-label="放大查看正文" title="放大查看正文"><svg><use href="#expand"/></svg></button><button id="editNode" aria-label="编辑节点" title="编辑节点"><svg><use href="#edit"/></svg></button><button id="deleteNode" class="remove" aria-label="删除节点" title="删除节点"><svg><use href="#trash"/></svg></button><button id="collapse" aria-label="收起详情" title="收起详情"><svg><use href="#close"/></svg></button></div></div>
+    <div id="context" hidden></div><h2 id="name"></h2><div id="body" class="md"></div>
     <div id="stageActions" hidden></div>
   </div>
-  <div class="tabbar"><button id="openTab" aria-pressed="true">讨论 <span id="count"></span></button><button id="resolvedTab" aria-pressed="false">已解决 <span id="resolvedCount"></span></button></div>
+  <div class="tabbar"><button id="openTab" aria-pressed="true">讨论 <span id="count"></span></button><button id="resolvedTab" aria-pressed="false">已解决 <span id="resolvedCount"></span></button><button id="nodeArtifacts" title="节点产物"><svg><use href="#clip"/></svg>产物 <span></span></button></div>
   <div id="stream">
     <div id="threads"></div>
     <div id="empty"><svg><use href="#bubble"/></svg><strong></strong><p></p></div>
   </div>
   <div class="footer">
     <div id="error" role="alert"></div>
-    <form id="composer"><textarea aria-label="评论内容" placeholder="写下你的评论…" maxlength="8000" required></textarea>
-    <div class="row"><span>⌘ / Ctrl + Enter 发送</span><button type="submit" class="primary" disabled><svg><use href="#send"/></svg>发送</button></div></form>
+    <form id="composer"><textarea aria-label="评论内容" placeholder="写下你的评论（支持 Markdown）…" maxlength="8000" required></textarea>
+    <div class="row"><div class="inline"><span>⌘ / Ctrl + Enter 发送</span><button id="expandComposer" type="button" class="subtleIconBtn" title="放大编辑" aria-label="放大编辑"><svg><use href="#expand"/></svg><span>放大</span></button></div><button type="submit" class="primary" disabled><svg><use href="#send"/></svg>发送</button></div></form>
   </div>
 </aside>
 </main>
+<dialog id="artifactDialog" aria-labelledby="artifactTitle">
+  <div class="row"><h2 id="artifactTitle"></h2><button id="closeArtifacts" aria-label="关闭产物"><svg><use href="#close"/></svg></button></div>
+  <p id="artifactOwner"></p>
+  <form id="artifactForm">
+    <input id="artifactInput" aria-label="产物路径或网址" placeholder="项目相对路径或 https:// 链接" maxlength="2048" required autofocus>
+    <button class="primary">关联</button>
+  </form>
+  <div id="artifactError" class="warning" role="alert"></div>
+  <div id="artifactList"></div>
+  <small id="artifactInfo" role="status"></small>
+</dialog>
+<dialog id="viewerDialog" aria-labelledby="viewerTitle">
+  <div class="viewerHead row">
+    <div class="viewerHeading">
+      <div class="inline"><span id="viewerBadge" class="viewerBadge" hidden></span><h2 id="viewerTitle"></h2></div>
+      <div id="viewerSub" class="viewerSub"></div>
+    </div>
+    <div class="inline viewerRight">
+      <div id="viewerActions" class="inline"></div>
+      <button id="viewerFullscreen" type="button" class="viewerIconBtn" title="全屏放大" aria-label="全屏放大"><svg><use href="#expand"/></svg></button>
+      <button id="viewerClose" type="button" class="viewerIconBtn" title="关闭" aria-label="关闭查看器"><svg><use href="#close"/></svg></button>
+    </div>
+  </div>
+  <div id="viewerBody" class="viewerBody"></div>
+  <div id="viewerFoot" class="viewerFoot"></div>
+</dialog>
+<dialog id="textEditorDialog" aria-labelledby="textEditorHeading">
+  <div class="row editorHead">
+    <h2 id="textEditorHeading">放大编辑</h2>
+    <div class="inline">
+      <div class="modeTabs" role="group" aria-label="编辑模式">
+        <button id="textEditorEditTab" type="button" aria-pressed="true">编辑</button>
+        <button id="textEditorPreviewTab" type="button" aria-pressed="false">预览</button>
+      </div>
+      <button id="textEditorFullscreen" type="button" class="viewerIconBtn" title="全屏放大" aria-label="全屏放大"><svg><use href="#expand"/></svg></button>
+      <button id="textEditorCancel" type="button" class="viewerIconBtn" title="关闭" aria-label="关闭放大编辑"><svg><use href="#close"/></svg></button>
+    </div>
+  </div>
+  <div class="editorStage">
+    <textarea id="textEditorArea" placeholder="输入 Markdown 内容…"></textarea>
+    <div id="textEditorPreview" class="md bodyPreview" hidden></div>
+  </div>
+  <div class="row editorFoot">
+    <span class="editorHint">支持 Markdown 语法 · ⌘ / Ctrl + Enter 提交</span>
+    <div class="buttons">
+      <button id="textEditorApply" type="button">写回输入框</button>
+      <button id="textEditorSubmit" type="button" class="primary">发送</button>
+    </div>
+  </div>
+</dialog>
 <dialog id="nodeDialog" aria-labelledby="nodeHeading">
   <form id="nodeForm">
-    <h2 id="nodeHeading">新建需求</h2>
+    <div class="row"><h2 id="nodeHeading">新建需求</h2><button id="expandNodeDialog" type="button" class="viewerIconBtn" title="放大编辑" aria-label="放大编辑"><svg><use href="#expand"/></svg></button></div>
     <div id="flowPreview"></div>
     <label for="nodeTitle">标题</label>
     <input id="nodeTitle" required maxlength="160" autofocus placeholder="你希望新增或改进什么？">
-    <label for="nodeBody">说明（选填）</label>
-    <textarea id="nodeBody" placeholder="描述使用场景、目标或验收条件…" rows="5"></textarea>
+    <div class="row bodyLabelRow">
+      <label for="nodeBody">说明（选填）</label>
+      <div class="modeTabs" role="group" aria-label="说明模式">
+        <button id="nodeBodyEditTab" type="button" aria-pressed="true">编辑</button>
+        <button id="nodeBodyPreviewTab" type="button" aria-pressed="false">预览</button>
+      </div>
+    </div>
+    <textarea id="nodeBody" placeholder="描述使用场景、目标或验收条件（支持 Markdown）…" rows="5"></textarea>
+    <div id="nodeBodyPreview" class="md bodyPreview" hidden></div>
     <div id="nodeState"><label for="nodeStatus">状态</label>
       <select id="nodeStatus"><option value="todo">待开始</option><option value="active">进行中</option><option value="blocked">受阻</option><option value="done">已完成</option></select>
     </div>
@@ -100,6 +168,7 @@
 <label>将已有设计的需求纳入/移出当前任务</label><code>./inkloop bind N-05</code>
 <label>否决需求或当前设计（可重开）</label><code>./inkloop reject N-05 --reason "原因"</code>
 <label>删除或恢复节点与评论</label><code>./inkloop delete N-05</code>
+<label>关联产物（整个任务用 task 替换节点编号）</label><code>./inkloop artifact add N-01 docs/design.md</code>
 <label>查看所有节点和讨论</label><code>./inkloop show</code>
 <label>让 Agent 获取结构化信息</label><code>./inkloop show --json</code>
 <label>回复一条评论（替换为实际编号）</label><code>./inkloop reply C-01 "已按意见修改"</code>

@@ -56,3 +56,16 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(view["nodes"][2]["kind"], "request")
         self.assertEqual(view["nodes"][2]["parent_id"], None)
         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_v2_migration_adds_artifact_table(self):
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          DROP TABLE IF EXISTS artifact;
+          PRAGMA user_version=2;
+        """)
+        ref = self.cli("artifact", "add", "N-01", "docs/spec.md")
+        self.assertEqual(ref, "A-01")
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)

@@ -39,6 +39,20 @@
 
 节点的 `kind` 表示阶段（`node`、`request`、`design`、`implementation`），`requirement_id` 指向所属根节点，`parent_id` 指向上一个阶段，`bound` 表示是否已纳入当前任务。首次运行新版会自动升级本地数据库。
 
+## 关联产物与可视化预览
+
+点击顶部「任务产物」或节点侧栏的「产物」，输入项目相对路径或 HTTP(S) 链接即可关联：
+- 网络链接（`http(s)://`）点击直接在新标签页打开。
+- 本地文件点击后在 Web UI 内直接预览（支持图片/SVG 缩放拖拽、Markdown 渲染与源码切换、代码/文本行号与 JSON 格式化、CSV/TSV 表格、PDF 原生预览），右侧保留复制路径与移除关联按钮。
+- 节点描述、评论及 AI 回复默认支持安全 Markdown 渲染（内置离线 `marked` + `DOMPurify`；Markdown 内嵌本地图片仅渲染已关联为产物的图片），并支持节点正文、评论与编辑文本框一键放大查看或预览。
+
+```sh
+./inkloop artifact add task docs/architecture.md
+./inkloop artifact add N-01 results/benchmark.csv
+./inkloop show --json
+./inkloop artifact remove A-01
+```
+
 ## 让 AI 接手
 
 在点阵画布上拖动空白区域平移，使用滚轮或左下角按钮缩放，点击节点查看侧栏。网页选择节点后发表评论，支持 ⌘/Ctrl + Enter。网页会自动刷新，切换节点时保留本页草稿，刷新页面会丢失未发送的草稿。

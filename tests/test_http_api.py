@@ -39,6 +39,10 @@ class HttpApiTests(InkloopTestCase):
             "/js/canvas.js",
             "/js/panel.js",
             "/js/dialogs.js",
+            "/js/markdown.js",
+            "/js/viewer.js",
+            "/vendor/marked.esm.js",
+            "/vendor/purify.es.mjs",
         ]:
             self.assertEqual(request(asset)[0], 200)
         self.assertEqual(request("/js/../db.py")[0], 404)

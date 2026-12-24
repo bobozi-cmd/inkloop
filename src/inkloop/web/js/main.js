@@ -1,7 +1,8 @@
 import { fetchTask, postJson } from "./api.js";
 import { initCanvas, layout, resetViewport } from "./canvas.js";
 import { initDialogs } from "./dialogs.js";
-import { $, el, isBound, leaveEditor, nodeButton, renderPanel, shortcuts, stageOrder, syncButton } from "./panel.js";
+import { $, el, isBound, kinds, leaveEditor, nodeButton, renderPanel, shortcuts, stageOrder, syncButton } from "./panel.js";
+import { initViewer } from "./viewer.js";
 
 const field = $("#composer textarea");
 const panel = $("#panel");
@@ -39,7 +40,7 @@ async function load() {
       const raw = await fetchTask();
       if (raw !== state.previous) {
         const next = JSON.parse(raw);
-        if (state.editing || state.saving || dialogs.isModalBlocking()) {
+        if (state.editing || state.saving || dialogs.isModalBlocking() || viewer.isEditorOpen()) {
           if (state.task) state.task.token = next.token;
         } else {
           state.task = next;
@@ -139,10 +140,13 @@ async function reopenNode(node) {
   if (result) await load();
 }
 
+const viewer = initViewer(state);
+
 const dialogs = initDialogs(state, {
   load,
   deleteNode,
   changeComment,
+  openArtifact: viewer.openArtifact,
   onNodeSaved(id, modeType, resetFilter) {
     if (resetFilter) {
       $("#filter").value = $("#filter").dataset.last = "all";
@@ -165,6 +169,18 @@ const panelCallbacks = {
   reopenNode,
   openRejectDialog: dialogs.openRejectDialog,
   openDeleteComment: dialogs.openDeleteComment,
+  openArtifact: viewer.openArtifact,
+  openMarkdownDocument: viewer.openMarkdownDocument,
+  openTextEditor: viewer.openTextEditor,
+  openNodeReader(node) {
+    viewer.openMarkdownDocument({
+      title: node.title,
+      subtitle: node.id + (kinds[node.kind] ? " · " + kinds[node.kind] : ""),
+      badge: kinds[node.kind] || "节点",
+      markdown: node.body,
+      onEdit: () => dialogs.openNodeDialog({ type: "edit", node }),
+    });
+  },
   syncButton: () => syncButton(state, field),
 };
 
@@ -189,7 +205,9 @@ function render() {
     const impl = g.find(n => n.kind === "implementation" && n.status !== "rejected");
     return (impl || g[0]).status === "done";
   }).length;
-  $("#newReq").disabled = false;
+  $("#newReq").disabled = $("#taskArtifacts").disabled = false;
+  $("#taskTotal").textContent = (state.task.artifacts || []).length || "";
+  dialogs.renderArtifacts();
   $("#title").textContent = state.task.title;
   $("#goal").textContent = state.task.goal;
   $("#fraction").textContent = done + " / " + boundGroups.length + " 完成";
@@ -274,6 +292,26 @@ for (const button of [$("#openTab"), $("#resolvedTab")]) {
 }
 field.oninput = () => syncButton(state, field);
 shortcuts(field, $("#composer"));
+$("#expandComposer").onclick = () => {
+  if (state.saving || state.editing || !state.selected) return;
+  viewer.openTextEditor({
+    title: "发表评论 · " + state.selected,
+    value: field.value,
+    placeholder: "写下你的评论（支持 Markdown 语法）…",
+    maxLength: 8000,
+    submitLabel: "发送评论",
+    onApply(val) {
+      field.value = val;
+      syncButton(state, field);
+      field.focus();
+    },
+    onSubmit(val) {
+      field.value = val;
+      syncButton(state, field);
+      if (!state.saving && !state.editing && val.trim()) changeComment(null, "", val);
+    },
+  });
+};
 $("#composer").onsubmit = e => {
   e.preventDefault();
   if (!state.saving && !state.editing && field.value.trim()) changeComment(null, "", field.value);

@@ -1,33 +1,20 @@
-"""Inkloop — one local task, its nodes, and threaded feedback."""
-import argparse
-from contextlib import closing
+"""Domain operations for tasks, nodes, requirement stages, and discussions."""
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-from pathlib import Path
-import secrets
-import sqlite3
-import sys
 
-WEB = Path(__file__).resolve().parent / "web"
 STATUS = {"todo": "待开始", "active": "进行中", "done": "已完成", "blocked": "受阻", "rejected": "已否决"}
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS task (
-  id INTEGER PRIMARY KEY CHECK(id=1), title TEXT NOT NULL, goal TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS node (
-  id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('todo','active','done','blocked','rejected'))
-);
-CREATE TABLE IF NOT EXISTS comment (
-  id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES node(id),
-  body TEXT NOT NULL, created TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS reply (
-  id INTEGER PRIMARY KEY, comment_id INTEGER NOT NULL REFERENCES comment(id),
-  body TEXT NOT NULL, created TEXT NOT NULL
-);
-"""
+STAGES = {"request": "需求", "design": "设计", "implementation": "实现"}
+STAGE_DEFAULTS = {"design": "设计方案", "implementation": "功能实现"}
+ACTIONS = {
+    "edit": "编辑评论",
+    "resolve": "解决讨论",
+    "reopen": "重新打开讨论或已否决节点",
+    "delete": "移除讨论或节点",
+    "restore": "恢复删除的讨论或节点",
+}
+
+
+class Conflict(ValueError):
+    """A browser is looking at an older revision."""
 
 
 def clean(value, limit=8000):
@@ -38,90 +25,15 @@ def clean(value, limit=8000):
     return value.strip()
 
 
-def key(prefix, number):
-    return f"{prefix}-{number:02d}"
+def key(prefix, num):
+    return f"{prefix}-{num:02d}"
 
 
 def number(ref, prefix):
-    if not isinstance(ref, str) or not ref.startswith(prefix + "-") or not ref[2:].isascii() or not ref[2:].isdigit() or len(ref) > 15:
+    if (not isinstance(ref, str) or not ref.startswith(prefix + "-")
+            or not ref[2:].isascii() or not ref[2:].isdigit() or len(ref) > 15):
         raise ValueError(f"编号格式应为 {prefix}-01")
     return int(ref[2:])
-
-
-class Conflict(ValueError):
-    """A browser is looking at an older revision."""
-
-
-def migrate(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
-        return
-    db.execute("PRAGMA foreign_keys=OFF")
-    db.execute("PRAGMA legacy_alter_table=ON")
-    try:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version >= 2:
-                return
-            if version < 1:
-                db.execute("ALTER TABLE comment ADD COLUMN edited TEXT")
-                db.execute("ALTER TABLE comment ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
-                db.execute("ALTER TABLE comment ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
-                db.execute("ALTER TABLE comment ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
-            if version < 2:
-                cols = {r[1] for r in db.execute("PRAGMA table_info(node)")}
-                db.execute("DROP INDEX IF EXISTS node_stage_active")
-                db.execute("ALTER TABLE node RENAME TO node_old")
-                db.execute("""CREATE TABLE node (
-                    id INTEGER PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK(status IN ('todo','active','done','blocked','rejected')),
-                    revision INTEGER NOT NULL DEFAULT 0,
-                    deleted INTEGER NOT NULL DEFAULT 0,
-                    kind TEXT NOT NULL DEFAULT 'node' CHECK(kind IN ('node','request','design','implementation')),
-                    requirement_id INTEGER REFERENCES node(id),
-                    bound INTEGER NOT NULL DEFAULT 1
-                )""")
-                rev_expr = "revision" if "revision" in cols else "0"
-                del_expr = "deleted" if "deleted" in cols else "0"
-                kind_expr = "kind" if "kind" in cols else "'node'"
-                req_expr = "requirement_id" if "requirement_id" in cols else "NULL"
-                bound_expr = "bound" if "bound" in cols else "CASE WHEN " + kind_expr + "='node' THEN 1 ELSE 0 END"
-                db.execute(f"""INSERT INTO node(id,title,body,status,revision,deleted,kind,requirement_id,bound)
-                               SELECT id,title,body,status,{rev_expr},{del_expr},{kind_expr},{req_expr},{bound_expr}
-                               FROM node_old""")
-                db.execute("DROP TABLE node_old")
-                db.execute("""CREATE UNIQUE INDEX node_stage_active
-                              ON node(requirement_id, kind)
-                              WHERE deleted=0 AND status <> 'rejected' AND requirement_id IS NOT NULL""")
-                db.execute("PRAGMA user_version=2")
-    finally:
-        db.execute("PRAGMA legacy_alter_table=OFF")
-        db.execute("PRAGMA foreign_keys=ON")
-
-
-def connect(path):
-    db = sqlite3.connect(path, timeout=5)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment'").fetchone():
-        migrate(db)
-    return db
-
-
-def initialize(path, title, goal):
-    title = clean(title, 160)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(connect(path)) as db, db:
-        db.executescript(SCHEMA)
-        migrate(db)
-        if not db.execute("INSERT OR IGNORE INTO task VALUES (1,?,?)", (title, goal.strip())).rowcount:
-            raise ValueError("当前目录已有任务，请运行 inkloop show")
-
-
-STAGES = {"request": "需求", "design": "设计", "implementation": "实现"}
-STAGE_DEFAULTS = {"design": "设计方案", "implementation": "功能实现"}
 
 
 def create_requirement(db, title, body=""):
@@ -435,10 +347,6 @@ def post(db, ref, body, reply=False):
         return key("R" if reply else "C", row.lastrowid)
 
 
-ACTIONS = {"edit": "编辑评论", "resolve": "解决讨论", "reopen": "重新打开讨论或已否决节点",
-           "delete": "移除讨论或节点", "restore": "恢复删除的讨论或节点"}
-
-
 def change_comment(db, action, ref, body=None, revision=None):
     ident = number(ref, "C")
     with db:
@@ -466,226 +374,3 @@ def change_comment(db, action, ref, body=None, revision=None):
                        (action == "delete", ident))
         else:
             raise ValueError("未知评论操作")
-
-
-def display(task):
-    print(task["title"], "\n" + task["goal"])
-    print("待回复:", ", ".join(task["pending"]) or "无")
-    for n in task["nodes"]:
-        stage = STAGES.get(n["kind"], "")
-        if n["parent_id"]:
-            stage += f" ← {n['parent_id']}"
-        elif n["kind"] == "request" and n["bound"]:
-            stage += " · 已纳入任务"
-        prefix = f" {stage}" if stage else ""
-        print(f"\n{n['id']}{prefix} [{STATUS[n['status']]}] {n['title']}")
-        if n["body"]:
-            print("  " + n["body"])
-        for c in n["comments"]:
-            state = "已解决" if c["resolved"] else ("待回复" if c["pending"] else "已回复")
-            if c["edited"]:
-                state += " · 已编辑"
-            print(f"  {c['id']} [{state}] 用户评论 {c['created']}: {c['body']}")
-            for r in c["replies"]:
-                print(f"    AI 回复 {r['created']}: {r['body']}")
-
-
-def server(path, port):
-    token = secrets.token_urlsafe(24)
-    assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-              "/style.css": ("style.css", "text/css")}
-
-    class Handler(BaseHTTPRequestHandler):
-        def send_data(self, data, mime="application/json", code=200):
-            if not isinstance(data, bytes):
-                data = json.dumps(data, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def local(self):
-            return self.headers.get("Host") in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}")
-
-        def do_GET(self):
-            if not self.local():
-                return self.send_error(403)
-            if self.path == "/api/task":
-                with closing(connect(path)) as db:
-                    return self.send_data(dict(snapshot(db), token=token))
-            if self.path in assets:
-                name, mime = assets[self.path]
-                return self.send_data((WEB / name).read_bytes(), mime)
-            self.send_error(404)
-
-        def do_POST(self):
-            if not self.local() or self.headers.get("X-Inkloop") != token:
-                return self.send_error(403)
-            action = self.path.rsplit("/", 1)[-1]
-            if self.path not in ("/api/comments", "/api/requirements", "/api/requirements/stage",
-                                  "/api/nodes/update", "/api/nodes/delete", "/api/nodes/bind",
-                                  "/api/nodes/unbind", "/api/nodes/reject") and not (action in ACTIONS and self.path == "/api/comments/" + action):
-                return self.send_error(404)
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 65536:
-                    raise ValueError("请求大小无效")
-                data = json.loads(self.rfile.read(size))
-                if not isinstance(data, dict):
-                    raise ValueError("请求无效")
-                with closing(connect(path)) as db:
-                    if self.path == "/api/requirements":
-                        result = create_requirement(db, data.get("title"), data.get("body", ""))
-                        return self.send_data(result, code=201)
-                    if self.path == "/api/requirements/stage":
-                        result = add_stage(db, data.get("requirement"), data.get("kind"),
-                                           data.get("title"), data.get("body", ""))
-                        return self.send_data(result, code=201)
-                    if self.path == "/api/nodes/update":
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        fields = {k: data[k] for k in ("title", "body", "status") if k in data}
-                        update_node(db, data.get("id"), fields, data["revision"])
-                        return self.send_data({"id": data["id"]})
-                    if self.path == "/api/nodes/delete":
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        removed = delete_node(db, data.get("id"), data["revision"])
-                        return self.send_data({"id": data["id"], "deleted": removed})
-                    if self.path in ("/api/nodes/bind", "/api/nodes/unbind"):
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        result = bind_requirement(db, data.get("id"), self.path.endswith("/bind"), data["revision"])
-                        return self.send_data(result)
-                    if self.path == "/api/nodes/reject":
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        rejected = reject_node(db, data.get("id"), data.get("reason", ""), data["revision"])
-                        return self.send_data({"id": data["id"], "rejected": rejected})
-                    if action == "comments":
-                        ref = post(db, data.get("node"), data.get("body"))
-                    else:
-                        ref = data.get("id")
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少评论版本")
-                        change_comment(db, action, ref, data.get("body"), data["revision"])
-                self.send_data({"id": ref}, code=201 if action == "comments" else 200)
-            except Conflict as exc:
-                self.send_data({"error": str(exc)}, code=409)
-            except ValueError as exc:
-                self.send_data({"error": str(exc)}, code=400)
-            except sqlite3.Error:
-                self.send_data({"error": "保存失败，请稍后重试"}, code=503)
-
-        def log_message(self, *args):
-            pass
-
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
-
-
-def main():
-    p = argparse.ArgumentParser(prog="inkloop", description="Inkloop · 回笺")
-    p.add_argument("--project", type=Path, default=Path.cwd(), help="项目目录，默认当前目录")
-    sub = p.add_subparsers(dest="command", required=True)
-    init = sub.add_parser("init", help="初始化当前任务")
-    init.add_argument("title")
-    init.add_argument("--goal", default="")
-    add = sub.add_parser("add", help="添加任务节点")
-    add.add_argument("title")
-    add.add_argument("--body", default="")
-    add.add_argument("--status", choices=STATUS, default="todo")
-    req = sub.add_parser("requirement", help="新建独立需求节点")
-    req.add_argument("title")
-    req.add_argument("--body", default="")
-    req.add_argument("--json", action="store_true")
-    stage = sub.add_parser("stage", help="为需求或任务节点逐步添加设计或实现阶段")
-    stage.add_argument("requirement", metavar="N-01")
-    stage.add_argument("kind", choices=tuple(STAGE_DEFAULTS))
-    stage.add_argument("--title")
-    stage.add_argument("--body", default="")
-    stage.add_argument("--status", choices=("todo", "active", "done", "blocked"), default="todo")
-    stage.add_argument("--json", action="store_true")
-    sub.add_parser("bind", help="将已有设计的需求纳入当前任务").add_argument("node", metavar="N-01")
-    sub.add_parser("unbind", help="将需求移出当前任务").add_argument("node", metavar="N-01")
-    rej = sub.add_parser("reject", help="否决需求或当前设计")
-    rej.add_argument("node", metavar="N-01")
-    rej.add_argument("--reason", default="")
-    update = sub.add_parser("update", help="更新节点")
-    update.add_argument("node")
-    update.add_argument("--title")
-    update.add_argument("--body")
-    update.add_argument("--status", choices=STATUS)
-    sub.add_parser("show", help="读取任务、评论和回复").add_argument("--json", action="store_true")
-    for name, help_text in [("comment", "给节点写评论"), ("reply", "回复评论")]:
-        cmd = sub.add_parser(name, help=help_text)
-        cmd.add_argument("ref", metavar="N-01" if name == "comment" else "C-01")
-        cmd.add_argument("body")
-    for name, help_text in ACTIONS.items():
-        cmd = sub.add_parser(name, help=help_text)
-        cmd.add_argument("ref", metavar="C-01|N-01" if name in ("delete", "restore", "reopen") else "C-01")
-        if name == "edit":
-            cmd.add_argument("body")
-    sub.add_parser("serve", help="启动本地 Web UI").add_argument("--port", type=int, default=7842)
-    a = p.parse_args()
-    path = a.project.resolve() / ".inkloop" / "task.db"
-    try:
-        if a.command == "init":
-            initialize(path, a.title, a.goal)
-            print("已创建任务", a.title)
-            return
-        if not path.is_file():
-            raise ValueError("请先运行 inkloop init 任务名称")
-        if a.command == "serve":
-            if not 0 <= a.port <= 65535:
-                raise ValueError("端口无效")
-            with server(path, a.port) as http:
-                print(f"Inkloop · http://127.0.0.1:{http.server_port}/", flush=True)
-                http.serve_forever()
-            return
-        with closing(connect(path)) as db, db:
-            if a.command == "show":
-                task = snapshot(db)
-                if a.json:
-                    print(json.dumps(task, ensure_ascii=False, indent=2))
-                else:
-                    display(task)
-            elif a.command == "add":
-                row = db.execute("INSERT INTO node(title,body,status) VALUES(?,?,?)",
-                                 (clean(a.title, 160), a.body.strip(), a.status))
-                print(key("N", row.lastrowid))
-            elif a.command == "requirement":
-                result = create_requirement(db, a.title, a.body)
-                print(json.dumps(result, ensure_ascii=False) if a.json else result["id"])
-            elif a.command == "stage":
-                result = add_stage(db, a.requirement, a.kind, a.title, a.body, a.status)
-                print(json.dumps(result, ensure_ascii=False) if a.json else result["id"])
-            elif a.command in ("bind", "unbind"):
-                result = bind_requirement(db, a.node, a.command == "bind")
-                print(result["id"])
-            elif a.command == "reject":
-                print(" ".join(reject_node(db, a.node, a.reason)))
-            elif a.command == "update":
-                fields = {k: v for k, v in vars(a).items() if k in ("title", "body", "status") and v is not None}
-                update_node(db, a.node, fields)
-                print(a.node)
-            elif a.command == "reopen" and a.ref.startswith("N-"):
-                update_node(db, a.ref, {"status": "todo"})
-                print(a.ref)
-            elif a.command in ("delete", "restore") and a.ref.startswith("N-"):
-                if a.command == "delete":
-                    print(" ".join(delete_node(db, a.ref)))
-                else:
-                    print(restore_node(db, a.ref))
-            elif a.command in ACTIONS:
-                change_comment(db, a.command, a.ref, getattr(a, "body", None))
-                print(a.ref)
-            else:
-                print(post(db, a.ref, a.body, a.command == "reply"))
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        p.error(str(exc))
-    except KeyboardInterrupt:
-        pass

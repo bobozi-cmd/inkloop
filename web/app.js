@@ -1,5 +1,7 @@
 const $ = sel => document.querySelector(sel);
 const labels = {todo:"待开始", active:"进行中", done:"已完成", blocked:"受阻"};
+const kinds = {request:"需求",design:"设计",implementation:"实现"};
+const hints = {design:"记录方案、取舍和验收条件…",implementation:"记录代码改动和验证结果…"};
 const drafts = new Map();
 const field = $("#composer textarea");
 const canvas = $(".canvas"), stage = $("#stage"), panel = $("#panel");
@@ -35,6 +37,7 @@ function choose(id) {
   $("#error").textContent = "";
   resolved = false;
   $("#stream").scrollTop = 0;
+  $(".detail").scrollTop = 0;
   syncButton();
 }
 function position() {
@@ -44,42 +47,86 @@ function position() {
   stage.style.transform = "translate("+x+"px,"+y+"px) scale("+zoom+")";
   $("#scale").textContent = Math.round(zoom*100)+"%";
 }
+function link(d, picked, arrow=false) {
+  const links = $("#links");
+  const line = document.createElementNS(links.namespaceURI,"path");
+  line.setAttribute("d", d);
+  if (arrow) line.classList.add("arrow");
+  if (picked) {line.classList.add("picked"); links.append(line);}
+  else links.prepend(line);
+}
+function place(card, left, top) {
+  card.style.left = left+"px";
+  card.style.top = top+"px";
+}
 function layout() {
   if (!task) return;
   const w = canvas.clientWidth, h = canvas.clientHeight - 56;
   const compact = w < 610;
-  const root = $("#root"), links = $("#links"), items = [...$("#nodes").children];
-  const cardWidth = compact ? Math.max(205,Math.min(265,w-78)) : Math.min(278,w*.37);
-  const rootWidth = compact ? cardWidth+30 : Math.min(268,w*.37);
-  const gap = compact ? 16 : 26;
-  root.style.width = rootWidth+"px";
-  for (const item of items) item.style.width = cardWidth+"px";
-  const rh = root.offsetHeight;
-  const column = items.reduce((sum, item) => sum+item.offsetHeight+gap, -gap);
-  const left = compact ? 30 : rootWidth+Math.min(148,w*.16);
-  const height = compact ? rh+column+25 : Math.max(column,rh);
-  root.style.top = (compact ? 0 : (height-rh)/2)+"px";
-  stage.style.width = (left+cardWidth)+"px";
-  stage.style.height = height+"px";
-  links.replaceChildren();
-  let top = compact ? rh+25 : (height-column)/2;
+  const root = $("#root"), items = [...$("#nodes").children];
+  const ordinary = items.filter(item => !item.dataset.flow);
+  const rows = new Map();
   for (const item of items) {
-    item.style.left = left+"px";
-    item.style.top = top+"px";
-    const mid = top+item.offsetHeight/2, center = (rootWidth+left)/2;
-    const line = document.createElementNS(links.namespaceURI,"path");
-    const picked = item.getAttribute("aria-pressed") === "true";
-    line.setAttribute("d",compact
-      ? "M 10 "+rh+" V "+(mid-12)+" Q 10 "+mid+" 22 "+mid+" H "+left
-      : "M "+rootWidth+" "+height/2+" C "+center+" "+height/2+" "+center+" "+mid+" "+left+" "+mid);
-    if (picked) {line.classList.add("picked");links.append(line);}
-    else links.prepend(line);
-    top += item.offsetHeight+gap;
+    const id = item.dataset.flow;
+    if (!id) continue;
+    if (!rows.has(id)) rows.set(id, []);
+    rows.get(id).push(item);
   }
+  stage.classList.toggle("hasFlows",rows.size>0);
+  $("#links").replaceChildren();
+  root.hidden = ordinary.length === 0;
+  const width = compact ? Math.max(218,Math.min(305,w-34)) : Math.min(w-42,850);
+  const gutter = compact ? 24 : Math.round(width*.055);
+  const flowWidth = compact ? width : (width-2*gutter)/3;
+  const selectedFlow = $("#nodes [aria-pressed=true]")?.dataset.flow;
+  let top = 0;
+  for (const [id,cards] of rows) {
+    for (const card of cards) card.style.width = flowWidth+"px";
+    const rowHeight = Math.max(...cards.map(card => card.offsetHeight));
+    for (const [i,card] of cards.entries()) {
+      const left = compact ? 0 : (flowWidth+gutter)*i;
+      const cardTop = compact ? top : top+(rowHeight-card.offsetHeight)/2;
+      place(card,left,cardTop);
+      if (i>0) {
+        const mid = compact ? width/2 : top+rowHeight/2;
+        const arrow = compact
+          ? `M${mid} ${top-gutter+3} V${top-5} m-4 -5 l4 5 4 -5`
+          : `M${left-gutter+3} ${mid} H${left-5} m-5 -4 l5 4 -5 4`;
+        link(arrow,id===selectedFlow,true);
+      }
+      if (compact) top += card.offsetHeight+gutter;
+    }
+    top += compact ? 18 : rowHeight+30;
+  }
+  if (ordinary.length) {
+    const cardWidth = compact ? width-30 : Math.min(278,width*.4);
+    const rootWidth = compact ? width : Math.min(268,width*.4);
+    const gap = compact ? 14 : 20;
+    root.style.width = rootWidth+"px";
+    for (const item of ordinary) item.style.width = cardWidth+"px";
+    const rh = root.offsetHeight;
+    const column = ordinary.reduce((sum,item) => sum+item.offsetHeight+gap,-gap);
+    const left = width-cardWidth;
+    const height = compact ? rh+column+22 : Math.max(column,rh);
+    place(root,0,compact ? top : top+(height-rh)/2);
+    let itemTop = top+(compact ? rh+22 : (height-column)/2);
+    for (const item of ordinary) {
+      place(item,left,itemTop);
+      const mid = itemTop+item.offsetHeight/2, center = (rootWidth+left)/2;
+      const d = compact
+        ? `M10 ${top+rh} V${mid-12} Q10 ${mid} 22 ${mid} H${left}`
+        : `M${rootWidth} ${top+height/2} C${center} ${top+height/2} ${center} ${mid} ${left} ${mid}`;
+      link(d,item.getAttribute("aria-pressed")==="true");
+      itemTop += item.offsetHeight+gap;
+    }
+    top += height;
+  } else top -= compact ? 42 : 30;
+  stage.style.width = width+"px";
+  stage.style.height = top+"px";
   if (!manual) {
-    zoom = Math.max(.25,Math.min(compact ? 1 : 1.15,(w-32)/stage.offsetWidth,(h-28)/height));
-    x = (w-stage.offsetWidth*zoom)/2;
-    y = Math.max(14,(h-height*zoom)/2);
+    zoom = Math.max(.25,Math.min(compact ? 1 : 1.1,(w-28)/width,(h-28)/top));
+    x = (w-width*zoom)/2;
+    y = Math.max(14,(h-top*zoom)/2);
   }
   position();
 }
@@ -115,7 +162,7 @@ canvas.addEventListener("wheel", e => {
 },{passive:false});
 new ResizeObserver(() => {manual=false;layout();}).observe(canvas);
 
-function nodeButton(n) {
+function nodeButton(n, matches) {
   const item = el("button","node "+n.status);
   item.setAttribute("aria-pressed",String(n.id === selected));
   const head = el("span","row");
@@ -124,6 +171,17 @@ function nodeButton(n) {
   meta.append(icon("bubble"),n.comments.length+" 条评论");
   const pending = n.comments.filter(c => c.pending).length;
   if (pending) meta.append(el("span","waiting",pending+" 条待回复"));
+  if (n.requirement_id) {
+    item.dataset.flow = n.requirement_id;
+    item.classList.add("flowCard");
+    if (!matches) item.classList.add("dim");
+    head.replaceChildren(el("span","stageLabel "+n.kind,kinds[n.kind]),pill(n.status));
+    const tally = el("span","tally");
+    tally.append(icon("bubble"),String(n.comments.length));
+    if (pending) tally.append(el("span","waiting",pending+" 待回复"));
+    meta.replaceChildren(el("span","id",n.id),tally);
+    item.title = n.title;
+  }
   item.append(head,el("strong","",n.title),meta);
   item.onclick = () => {
     if (saving || !leaveEditor()) return;
@@ -136,30 +194,49 @@ function nodeButton(n) {
 }
 function render() {
   const nodes = task.nodes;
-  const done = nodes.filter(n => n.status === "done").length;
+  const ordinary = nodes.filter(n => !n.requirement_id);
+  const done = ordinary.filter(n => n.status === "done").length;
+  $("#newReq").disabled = false;
   $("#title").textContent = task.title;
   $("#goal").textContent = task.goal;
-  $("#fraction").textContent = done+" / "+nodes.length+" 完成";
-  $("#bar").max = nodes.length || 1;
+  $("#fraction").textContent = done+" / "+ordinary.length+" 完成";
+  $("#bar").max = ordinary.length || 1;
   $("#bar").value = done;
   const filter = $("#filter").value;
-  const shown = nodes.filter(n => filter === "all" || n.status === filter ||
-    (filter === "pending" && n.comments.some(c => c.pending)));
-  const current = shown.find(n => n.id === selected) || shown.find(n => n.status === "active") || shown[0];
+  const matches = n => filter === "all" || n.status === filter ||
+    (filter === "pending" && n.comments.some(c => c.pending));
+  // Retain context when just one stage matches. Never draw a shortcut
+  // from a requirement to its implementation across a hidden design.
+  const chains = new Map();
+  for (const n of nodes) {
+    if (!n.requirement_id) continue;
+    if (!chains.has(n.requirement_id)) chains.set(n.requirement_id,[]);
+    chains.get(n.requirement_id).push(n);
+  }
+  const flows = [...chains.values()].reverse().filter(group => group.some(matches)).flat();
+  const shown = [...flows,...ordinary.filter(matches)];
+  const current = shown.find(n => n.id === selected) ||
+    shown.find(n => matches(n) && n.status === "active") || shown.find(matches);
   choose(current?.id);
   panel.hidden = !current || collapsed;
   $("#reveal").hidden = !current || !collapsed;
   const list = $("#nodes");
-  list.replaceChildren(...shown.map(nodeButton));
+  list.replaceChildren(...shown.map(n => nodeButton(n,matches(n))));
   if (!current) {
-    const hint = el("div","",nodes.length ? "没有符合条件的节点" : "运行 ./inkloop add 添加第一个节点。");
+    const hint = el("div","",nodes.length ? "没有符合条件的节点" : "点击顶部「新建需求」开始。");
     hint.id="noMatch";list.append(hint);
   }
   layout();
   if (!current) return;
   $("#name").textContent = current.title;
   $("#ref").textContent = current.id;
-  $("#body").textContent = current.body;
+  $("#body").textContent = current.body || (hints[current.kind] ? "点击右上角的铅笔，"+hints[current.kind] : "");
+  $("#kind").hidden = !current.requirement_id;
+  $("#kind").className = "stageLabel "+current.kind;
+  $("#kind").textContent = kinds[current.kind] || "";
+  const source = nodes.find(n => n.id === current.requirement_id);
+  $("#context").hidden = !source || source === current;
+  $("#context").textContent = source ? "需求 · "+source.title : "";
   $("#status").replaceChildren(pill(current.status));
   const open = current.comments.filter(c => !c.resolved).length;
   $("#count").textContent = open;
@@ -324,9 +401,77 @@ async function change(item,action,body) {
   await load();
   if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
 }
+const dialog = $("#nodeDialog");
+let editingNode = null;
+function openNodeDialog(node) {
+  if (!task || saving || !leaveEditor()) return;
+  editingNode = node;
+  $("#nodeHeading").textContent = node ? "编辑"+(kinds[node.kind] || "节点") : "新建需求";
+  $("#flowPreview").hidden = !!node;
+  $("#nodeTitle").value = node?.title || "";
+  $("#nodeBody").value = node?.body || "";
+  $("#nodeBody").maxLength = node ? Math.max(8000,node.body.length) : 8000;
+  $("#nodeBody").placeholder = hints[node?.kind] || "描述使用场景、目标或验收条件…";
+  $("#nodeState").hidden = !node;
+  $("#nodeStatus").value = node?.status || "todo";
+  $("#submitNode").textContent = node ? "保存修改" : "创建需求";
+  $("#formError").textContent = "";
+  dialog.showModal();
+}
+$("#newReq").onclick = () => openNodeDialog(null);
+$("#editNode").onclick = () => openNodeDialog(task.nodes.find(n => n.id === selected));
+$("#cancelNode").onclick = () => dialog.close();
+dialog.oncancel = e => {if (saving) e.preventDefault();};
+shortcuts($("#nodeBody"),$("#nodeForm"));
+$("#nodeForm").onsubmit = async e => {
+  e.preventDefault();
+  if (saving) return;
+  const values = {title:$("#nodeTitle").value.trim(),body:$("#nodeBody").value};
+  if (!values.title) {
+    $("#formError").textContent="请填写标题";
+    $("#nodeTitle").focus();
+    return;
+  }
+  if (editingNode) {
+    Object.assign(values,{id:editingNode.id,revision:editingNode.revision,status:$("#nodeStatus").value});
+  }
+  const form = e.currentTarget;
+  saving = true;
+  for (const input of form.elements) input.disabled = true;
+  try {
+    const response = await fetch(editingNode ? "/api/nodes/update" : "/api/requirements",{
+      method:"POST",headers:{"Content-Type":"application/json","X-Inkloop":task.token},
+      body:JSON.stringify(values)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(result.error || "保存失败，请稍后再试");
+    await loading;
+    dialog.close();
+    const id = editingNode ? result.id : result.request;
+    if (!editingNode || editingNode.status !== values.status) {
+      $("#filter").value = $("#filter").dataset.last = "all";
+      manual = false;
+    }
+    choose(id);
+    collapsed = phone.matches && !editingNode;
+    previous = null;
+  } catch (error) {
+    $("#formError").textContent = error.message;
+    return;
+  } finally {
+    saving = false;
+    for (const input of form.elements) input.disabled = false;
+  }
+  await load();
+};
+
 $("#filter").onchange = e => {
-  if (saving || !leaveEditor()) {e.target.value = e.target.dataset.last || "all";return;}
+  if (!task || saving || !leaveEditor()) {e.target.value = e.target.dataset.last || "all";return;}
   e.target.dataset.last = e.target.value;
+  // On a new filter, start on a matching stage, not a dimmed neighbour.
+  const active = task.nodes.find(n => n.id === selected);
+  if (active && e.target.value !== "all" && active.status !== e.target.value &&
+      !(e.target.value === "pending" && active.comments.some(c => c.pending))) choose(null);
   manual = false;render();
 };
 $("#collapse").onclick = () => {if (!saving && leaveEditor()) {collapsed=true;render();}};

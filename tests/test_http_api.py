@@ -61,6 +61,7 @@ class HttpApiTests(InkloopTestCase):
         )
         self.assertEqual(status, 201)
         self.assertEqual(json.loads(body)["id"], "N-04")
+        self.assertEqual(read()["nodes"][2]["status"], "active")
         self.assertEqual(
             request(stage, json.dumps({"requirement": "N-03", "kind": "implementation", "title": "功能实现"}), **headers)[0],
             400,
@@ -68,6 +69,7 @@ class HttpApiTests(InkloopTestCase):
         self.assertEqual(request("/api/nodes/bind", json.dumps({"id": "N-04", "revision": 0}))[0], 403)
         self.assertEqual(request("/api/nodes/bind", json.dumps({"id": "N-04", "revision": 99}), **headers)[0], 409)
         self.assertEqual(request("/api/nodes/bind", json.dumps({"id": "N-04", "revision": 0}), **headers)[0], 200)
+        self.assertEqual(read()["nodes"][3]["status"], "done")
         status, body = request(
             stage,
             json.dumps({"requirement": "N-03", "kind": "implementation", "title": "功能实现"}),
@@ -82,6 +84,8 @@ class HttpApiTests(InkloopTestCase):
         self.assertEqual(request(update, payload, **headers)[0], 409)
         self.assertIn("生成 CSV v2", self.cli("show"))
         self.assertEqual(read()["nodes"][4]["parent_id"], "N-04")
+        self.assertEqual(request(update, json.dumps({"id": "N-05", "revision": 0, "status": "done"}), **headers)[0], 200)
+        self.assertEqual(read()["nodes"][2]["status"], "done")
         self.assertEqual(request("/api/nodes/reject", json.dumps({"id": "N-04", "revision": 2}), **headers)[0], 400)
         delete = "/api/nodes/delete"
         self.assertEqual(request(delete, json.dumps({"id": "N-04", "revision": 2}))[0], 403)
@@ -90,8 +94,9 @@ class HttpApiTests(InkloopTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["deleted"], ["N-04", "N-05"])
         self.assertEqual([n["id"] for n in read()["nodes"]], ["N-01", "N-02", "N-03"])
+        n03_rev = read()["nodes"][2]["revision"]
         self.assertEqual(
-            request("/api/nodes/reject", json.dumps({"id": "N-03", "revision": 2, "reason": "暂缓"}), **headers)[0],
+            request("/api/nodes/reject", json.dumps({"id": "N-03", "revision": n03_rev, "reason": "暂缓"}), **headers)[0],
             200,
         )
         self.assertEqual(read()["nodes"][2]["status"], "rejected")

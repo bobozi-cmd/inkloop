@@ -35,11 +35,43 @@ class RequirementTests(InkloopTestCase):
         self.assertEqual([n["bound"] for n in nodes], [True, True, True, True, True, True, False])
         self.assertEqual(nodes[1]["comments"][0]["body"], "原讨论")
         self.assertEqual(nodes[2]["body"], "第一条说明")
+        self.assertEqual(nodes[2]["status"], "active")
         self.assertEqual(nodes[3]["body"], "设计正文")
-        self.assertEqual(nodes[3]["status"], "active")
+        self.assertEqual(nodes[3]["status"], "done")
         self.assertEqual(nodes[4]["comments"][0]["body"], "验证了吗？")
         self.assertEqual(nodes[6]["body"], "")
+        self.assertEqual(nodes[6]["status"], "todo")
         self.assertIn("实现 ← N-04", self.cli("show"))
+
+    def test_status_sync_across_requirement_lifecycle(self):
+        self.cli("requirement", "联动测试")  # N-03 (todo)
+        by_id = lambda: {n["id"]: n for n in json.loads(self.cli("show", "--json"))["nodes"]}
+        self.assertEqual(by_id()["N-03"]["status"], "todo")
+        # 1. stage design advances request todo -> active
+        self.cli("stage", "N-03", "design", "--status", "active")  # N-04
+        self.assertEqual(by_id()["N-03"]["status"], "active")
+        self.assertEqual(by_id()["N-04"]["status"], "active")
+        # Reset request to todo manually to verify bind also advances request -> active & design -> done
+        self.cli("update", "N-03", "--status", "todo")
+        self.cli("bind", "N-03")
+        state = by_id()
+        self.assertEqual(state["N-03"]["status"], "active")
+        self.assertEqual(state["N-04"]["status"], "done")
+        # Reset request to todo manually to verify stage implementation advances request -> active
+        self.cli("update", "N-03", "--status", "todo")
+        self.cli("stage", "N-03", "implementation", "--status", "active")  # N-05
+        self.assertEqual(by_id()["N-03"]["status"], "active")
+        # 4. implementation -> done syncs request root -> done
+        self.cli("update", "N-05", "--status", "done")
+        self.assertEqual(by_id()["N-03"]["status"], "done")
+        # Explicit blocked status on request is not clobbered by bind/stage
+        self.cli("requirement", "受阻需求")  # N-06
+        self.cli("update", "N-06", "--status", "blocked")
+        self.cli("stage", "N-06", "design")  # N-07
+        self.assertEqual(by_id()["N-06"]["status"], "blocked")
+        self.cli("bind", "N-06")
+        self.assertEqual(by_id()["N-06"]["status"], "blocked")
+        self.assertEqual(by_id()["N-07"]["status"], "done")
 
     def test_reject_design_and_requirement(self):
         self.cli("requirement", "探索需求")

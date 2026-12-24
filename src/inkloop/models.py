@@ -90,6 +90,10 @@ def add_stage(db, ref, kind, title=None, body="", status="todo"):
             "INSERT INTO node(title,body,status,kind,requirement_id,bound) VALUES(?,?,?,?,?,?)",
             (title, body.strip(), status, kind, req_id, root["bound"]))
         new_id = row.lastrowid
+        if kind == "implementation" and status == "done" and root["status"] not in ("done", "rejected"):
+            db.execute("UPDATE node SET status='done', revision=revision+1 WHERE id=?", (req_id,))
+        elif root["status"] == "todo":
+            db.execute("UPDATE node SET status='active', revision=revision+1 WHERE id=?", (req_id,))
     return {
         "id": key("N", new_id),
         "kind": kind,
@@ -130,6 +134,11 @@ def bind_requirement(db, ref, bound=True, revision=None):
                 raise ValueError("已有实现节点，请先删除实现后再移出任务")
         db.execute("UPDATE node SET bound=?, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
                    (1 if bound else 0, req_id, req_id))
+        if bound:
+            if root["status"] == "todo":
+                db.execute("UPDATE node SET status='active' WHERE id=?", (req_id,))
+            if active["design"]["status"] != "done":
+                db.execute("UPDATE node SET status='done' WHERE id=?", (active["design"]["id"],))
     return {"id": key("N", req_id), "bound": bool(bound)}
 
 
@@ -214,6 +223,17 @@ def update_node(db, ref, fields, revision=None):
                     raise ValueError("请先确保存在有效设计且已纳入当前任务")
         cols = ", ".join(f"{k}=?" for k in fields)
         db.execute(f"UPDATE node SET {cols}, revision=revision+1 WHERE id=?", (*fields.values(), ident))
+        if row["kind"] == "implementation" and row["requirement_id"] is not None:
+            if new_status == "done":
+                db.execute(
+                    "UPDATE node SET status='done', revision=revision+1 WHERE id=? AND deleted=0 AND status NOT IN ('done','rejected')",
+                    (row["requirement_id"],),
+                )
+            elif new_status == "active":
+                db.execute(
+                    "UPDATE node SET status='active', revision=revision+1 WHERE id=? AND deleted=0 AND status='todo'",
+                    (row["requirement_id"],),
+                )
 
 
 def delete_node(db, ref, revision=None):

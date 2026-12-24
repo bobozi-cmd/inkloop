@@ -50,6 +50,12 @@ class RoundTrip(unittest.TestCase):
         db = sqlite3.connect(path)
         self.addCleanup(db.close)
         db.executescript("""
+          DROP TABLE requirement;
+          ALTER TABLE node RENAME TO node_v2;
+          CREATE TABLE node (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+                             status TEXT NOT NULL);
+          INSERT INTO node SELECT id,title,body,status FROM node_v2;
+          DROP TABLE node_v2;
           DROP TABLE comment;
           CREATE TABLE comment (
               id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES node(id),
@@ -96,6 +102,53 @@ class RoundTrip(unittest.TestCase):
         self.assertTrue(old["edited"])
         self.assertEqual([r["body"] for r in old["replies"]], ["答复一", "答复二"])
 
+    def test_independent_requirements(self):
+        self.cli("comment", "N-02", "原讨论")
+        self.cli("requirement", "  ", fail=True)
+        self.cli("requirement", "太长", "--body", "x" * 8001, fail=True)
+        first = json.loads(self.cli("requirement", "第一条需求", "--body", "第一条说明", "--json"))
+        self.assertEqual(first, {"request": "N-03", "design": "N-04", "implementation": "N-05"})
+        self.cli("requirement", "第二条需求")
+        self.cli("update", "N-04", "--body", "设计正文", "--status", "active")
+        self.cli("comment", "N-05", "验证了吗？")
+        view = json.loads(self.cli("show", "--json"))
+        nodes = view["nodes"]
+        self.assertEqual(len(nodes), 8)
+        self.assertEqual([n["kind"] for n in nodes[2:]], ["request", "design", "implementation"] * 2)
+        self.assertEqual([n["parent_id"] for n in nodes[2:]], [None,"N-03","N-04",None,"N-06","N-07"])
+        self.assertEqual([n["requirement_id"] for n in nodes], [None]*2 + ["N-03"]*3 + ["N-06"]*3)
+        self.assertEqual(nodes[1]["comments"][0]["body"], "原讨论")
+        self.assertEqual(nodes[2]["body"], "第一条说明")
+        self.assertEqual(nodes[3]["body"], "设计正文")
+        self.assertEqual(nodes[3]["status"], "active")
+        self.assertEqual(nodes[4]["comments"][0]["body"], "验证了吗？")
+        self.assertEqual(nodes[6]["body"], "")
+        self.assertIn("实现 ← N-04", self.cli("show"))
+
+    def test_atomic_creation(self):
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.execute("""CREATE TRIGGER stop_chain BEFORE INSERT ON requirement
+                      BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+        self.cli("requirement", "事务回滚", fail=True)
+        self.assertEqual(db.execute("SELECT count(*) FROM node").fetchone()[0], 2)
+
+    def test_v1_migration(self):
+        self.cli("comment", "N-01", "保留评论")
+        self.cli("reply", "C-01", "保留回复")
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          DROP TABLE requirement;
+          ALTER TABLE node DROP COLUMN revision;
+          PRAGMA user_version=1;
+        """)
+        self.cli("requirement", "新增独立需求")
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(view["nodes"][0]["comments"][0]["replies"][0]["body"], "保留回复")
+        self.assertEqual(view["nodes"][2]["parent_id"], None)
+        self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_web_cli_round_trip(self):
         http = server(self.project / ".inkloop/task.db", 0)
         thread = Thread(target=http.serve_forever, daemon=True)
@@ -121,6 +174,19 @@ class RoundTrip(unittest.TestCase):
         for path in ["/", "/app.js", "/style.css"]:
             self.assertEqual(request(path)[0], 200)
         headers = {"X-Inkloop": read()["token"]}
+        create = "/api/requirements"
+        self.assertEqual(request(create, b"{}")[0], 403)
+        self.assertEqual(request(create, b'{"title":" "} ', **headers)[0], 400)
+        status, ids = request(create, json.dumps({"title":"导出报告","body":"保留原始结果"}), **headers)
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(ids)["request"], "N-03")
+        update = "/api/nodes/update"
+        payload = json.dumps({"id":"N-04","body":"生成 CSV","revision":0,"status":"active"})
+        self.assertEqual(request(update, payload)[0], 403)
+        self.assertEqual(request(update, payload, **headers)[0], 200)
+        self.assertEqual(request(update, payload, **headers)[0], 409)
+        self.assertIn("生成 CSV", self.cli("show"))
+        self.assertEqual(read()["nodes"][4]["parent_id"], "N-04")
         path = "/api/comments"
         self.assertEqual(request(path, b"{}")[0], 403)
         for body in [b"[]", b"{", b'{"node":"N-01","body":" "}']:

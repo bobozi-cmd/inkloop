@@ -48,22 +48,30 @@ def number(ref, prefix):
     return int(ref[2:])
 
 
-class CommentConflict(ValueError):
-    """A browser is looking at an older revision of a discussion."""
+class Conflict(ValueError):
+    """A browser is looking at an older revision."""
 
 
 def migrate(db):
-    # Existing projects predate comment editing. Initialize under a write
-    # lock, checking the version again in case another client got here first.
-    if db.execute("PRAGMA user_version").fetchone()[0] < 1:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 1:
-                db.execute("ALTER TABLE comment ADD COLUMN edited TEXT")
-                db.execute("ALTER TABLE comment ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
-                db.execute("ALTER TABLE comment ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
-                db.execute("ALTER TABLE comment ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
-                db.execute("PRAGMA user_version=1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            db.execute("ALTER TABLE comment ADD COLUMN edited TEXT")
+            db.execute("ALTER TABLE comment ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE comment ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE comment ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        if version < 2:
+            db.execute("ALTER TABLE node ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            db.execute("""CREATE TABLE requirement (
+                request INTEGER PRIMARY KEY REFERENCES node(id),
+                design INTEGER NOT NULL UNIQUE REFERENCES node(id),
+                implementation INTEGER NOT NULL UNIQUE REFERENCES node(id),
+                CHECK(request <> design AND design <> implementation AND request <> implementation)
+            )""")
+            db.execute("PRAGMA user_version=2")
 
 
 def connect(path):
@@ -85,13 +93,58 @@ def initialize(path, title, goal):
             raise ValueError("当前目录已有任务，请运行 inkloop show")
 
 
+STAGES = {"request": "需求", "design": "设计", "implementation": "实现"}
+
+
+def create_requirement(db, title, body):
+    title = clean(title, 160)
+    if not isinstance(body, str) or len(body) > 8000:
+        raise ValueError("需求说明应为 8000 字以内的文本")
+    ids = []
+    with db:
+        for name, description in [(title, body.strip()), ("设计方案", ""), ("功能实现", "")]:
+            row = db.execute("INSERT INTO node(title,body,status) VALUES(?,?,'todo')",
+                             (name, description))
+            ids.append(row.lastrowid)
+        db.execute("INSERT INTO requirement(request,design,implementation) VALUES(?,?,?)", ids)
+    return {kind: key("N", ident) for kind, ident in zip(STAGES, ids)}
+
+
+def update_node(db, ref, fields, revision=None):
+    ident = number(ref, "N")
+    if not fields or set(fields) - {"title", "body", "status"}:
+        raise ValueError("请指定标题、说明或状态")
+    if "title" in fields:
+        fields["title"] = clean(fields["title"], 160)
+    if "status" in fields and fields["status"] not in tuple(STATUS):
+        raise ValueError("无效的节点状态")
+    if "body" in fields and not isinstance(fields["body"], str):
+        raise ValueError("说明必须是文本")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT revision FROM node WHERE id=?", (ident,)).fetchone()
+        if not row:
+            raise ValueError("节点不存在")
+        if revision is not None and revision != row["revision"]:
+            raise Conflict("节点已被其他会话更新，请复制草稿并重新打开后再编辑")
+        cols = ", ".join(f"{k}=?" for k in fields)
+        db.execute(f"UPDATE node SET {cols}, revision=revision+1 WHERE id=?", (*fields.values(), ident))
+
+
 def snapshot(db):
     db.execute("BEGIN")
     try:
         task = dict(db.execute("SELECT title, goal FROM task").fetchone())
         nodes, comments = {}, {}
         for r in db.execute("SELECT * FROM node ORDER BY id"):
-            nodes[r["id"]] = dict(r, id=key("N", r["id"]), comments=[])
+            nodes[r["id"]] = dict(r, id=key("N", r["id"]), comments=[],
+                                  kind="node", parent_id=None, requirement_id=None)
+        for chain in db.execute("SELECT * FROM requirement ORDER BY request"):
+            parent = None
+            for kind in STAGES:
+                node = nodes[chain[kind]]
+                node.update(kind=kind, parent_id=parent, requirement_id=key("N", chain["request"]))
+                parent = node["id"]
         for r in db.execute("SELECT * FROM comment WHERE deleted=0 ORDER BY id"):
             c = dict(id=key("C", r["id"]), body=r["body"], created=r["created"], replies=[],
                      edited=r["edited"], resolved=bool(r["resolved"]), revision=r["revision"])
@@ -139,7 +192,7 @@ def change_comment(db, action, ref, body=None, revision=None):
         if not row or bool(row["deleted"]) != (action == "restore"):
             raise ValueError("找不到对应评论")
         if revision is not None and revision != row["revision"]:
-            raise CommentConflict("讨论已更新，请重新查看后再操作")
+            raise Conflict("讨论已更新，请重新查看后再操作")
         if action == "edit":
             body = clean(body)
             if body == row["body"]:
@@ -162,7 +215,11 @@ def display(task):
     print(task["title"], "\n" + task["goal"])
     print("待回复:", ", ".join(task["pending"]) or "无")
     for n in task["nodes"]:
-        print(f"\n{n['id']} [{STATUS[n['status']]}] {n['title']}")
+        stage = STAGES.get(n["kind"], "")
+        if n["parent_id"]:
+            stage += f" ← {n['parent_id']}"
+        prefix = f" {stage}" if stage else ""
+        print(f"\n{n['id']}{prefix} [{STATUS[n['status']]}] {n['title']}")
         if n["body"]:
             print("  " + n["body"])
         for c in n["comments"]:
@@ -210,7 +267,7 @@ def server(path, port):
             if not self.local() or self.headers.get("X-Inkloop") != token:
                 return self.send_error(403)
             action = self.path.rsplit("/", 1)[-1]
-            if self.path != "/api/comments" and not (action in ACTIONS and self.path == "/api/comments/" + action):
+            if self.path not in ("/api/comments", "/api/requirements", "/api/nodes/update") and not (action in ACTIONS and self.path == "/api/comments/" + action):
                 return self.send_error(404)
             try:
                 size = int(self.headers.get("Content-Length", "0"))
@@ -220,6 +277,15 @@ def server(path, port):
                 if not isinstance(data, dict):
                     raise ValueError("请求无效")
                 with closing(connect(path)) as db:
+                    if self.path == "/api/requirements":
+                        ids = create_requirement(db, data.get("title"), data.get("body", ""))
+                        return self.send_data(ids, code=201)
+                    if self.path == "/api/nodes/update":
+                        if type(data.get("revision")) is not int:
+                            raise ValueError("缺少节点版本")
+                        fields = {k: data[k] for k in ("title", "body", "status") if k in data}
+                        update_node(db, data.get("id"), fields, data["revision"])
+                        return self.send_data({"id": data["id"]})
                     if action == "comments":
                         ref = post(db, data.get("node"), data.get("body"))
                     else:
@@ -228,7 +294,7 @@ def server(path, port):
                             raise ValueError("缺少评论版本")
                         change_comment(db, action, ref, data.get("body"), data["revision"])
                 self.send_data({"id": ref}, code=201 if action == "comments" else 200)
-            except CommentConflict as exc:
+            except Conflict as exc:
                 self.send_data({"error": str(exc)}, code=409)
             except ValueError as exc:
                 self.send_data({"error": str(exc)}, code=400)
@@ -252,6 +318,10 @@ def main():
     add.add_argument("title")
     add.add_argument("--body", default="")
     add.add_argument("--status", choices=STATUS, default="todo")
+    req = sub.add_parser("requirement", help="新建独立的需求 → 设计 → 实现")
+    req.add_argument("title")
+    req.add_argument("--body", default="")
+    req.add_argument("--json", action="store_true")
     update = sub.add_parser("update", help="更新节点")
     update.add_argument("node")
     update.add_argument("--title")
@@ -295,15 +365,12 @@ def main():
                 row = db.execute("INSERT INTO node(title,body,status) VALUES(?,?,?)",
                                  (clean(a.title, 160), a.body.strip(), a.status))
                 print(key("N", row.lastrowid))
+            elif a.command == "requirement":
+                ids = create_requirement(db, a.title, a.body)
+                print(json.dumps(ids) if a.json else " → ".join(f"{STAGES[k]} {v}" for k, v in ids.items()))
             elif a.command == "update":
-                fields = {k: v for k,v in vars(a).items() if k in ("title","body","status") and v is not None}
-                if not fields:
-                    raise ValueError("至少指定 --title、--body 或 --status 之一")
-                if "title" in fields:
-                    fields["title"] = clean(fields["title"], 160)
-                cols = ", ".join(f"{k}=?" for k in fields)
-                if not db.execute(f"UPDATE node SET {cols} WHERE id=?", (*fields.values(), number(a.node, "N"))).rowcount:
-                    raise ValueError("节点不存在")
+                fields = {k: v for k, v in vars(a).items() if k in ("title", "body", "status") and v is not None}
+                update_node(db, a.node, fields)
                 print(a.node)
             elif a.command in ACTIONS:
                 change_comment(db, a.command, a.ref, getattr(a, "body", None))

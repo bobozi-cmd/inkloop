@@ -12,11 +12,13 @@ from .models import (
     STAGES,
     STATUS,
     add_stage,
+    attach,
     bind_requirement,
     change_comment,
     clean,
     create_requirement,
     delete_node,
+    detach,
     key,
     post,
     reject_node,
@@ -27,9 +29,15 @@ from .models import (
 from .server import server
 
 
+def display_artifacts(owner):
+    for item in owner.get("artifacts", []):
+        print("  产物", item["id"], item["location"])
+
+
 def display(task):
     print(task["title"], "\n" + task["goal"])
     print("待回复:", ", ".join(task["pending"]) or "无")
+    display_artifacts(task)
     for n in task["nodes"]:
         stage = STAGES.get(n["kind"], "")
         if n["parent_id"]:
@@ -40,6 +48,7 @@ def display(task):
         print(f"\n{n['id']}{prefix} [{STATUS[n['status']]}] {n['title']}")
         if n["body"]:
             print("  " + n["body"])
+        display_artifacts(n)
         for c in n["comments"]:
             state = "已解决" if c["resolved"] else ("待回复" if c["pending"] else "已回复")
             if c["edited"]:
@@ -92,6 +101,13 @@ def build_parser():
         if name == "edit":
             cmd.add_argument("body")
     sub.add_parser("serve", help="启动本地 Web UI").add_argument("--port", type=int, default=7842)
+    artifacts = sub.add_parser("artifact", help="关联或移除任务、节点的产物").add_subparsers(
+        dest="action", required=True
+    )
+    link = artifacts.add_parser("add", help="关联文件路径或网址")
+    link.add_argument("target", metavar="task|N-01")
+    link.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
+    artifacts.add_parser("remove", help="仅解除关联").add_argument("ref", metavar="A-01")
     return p
 
 
@@ -120,6 +136,8 @@ def main():
                     print(json.dumps(task, ensure_ascii=False, indent=2))
                 else:
                     display(task)
+            elif a.command == "artifact":
+                print(attach(db, a.target, a.location) if a.action == "add" else detach(db, a.ref))
             elif a.command == "add":
                 row = db.execute("INSERT INTO node(title,body,status) VALUES(?,?,?)",
                                  (clean(a.title, 160), a.body.strip(), a.status))

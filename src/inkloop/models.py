@@ -1,5 +1,7 @@
-"""Domain operations for tasks, nodes, requirement stages, and discussions."""
+"""Domain operations for tasks, nodes, requirement stages, artifacts, and discussions."""
 from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
 
 STATUS = {"todo": "待开始", "active": "进行中", "done": "已完成", "blocked": "受阻", "rejected": "已否决"}
 STAGES = {"request": "需求", "design": "设计", "implementation": "实现"}
@@ -299,10 +301,61 @@ def restore_node(db, ref):
     return key("N", ident)
 
 
+def attach(db, target, location):
+    node = None if target == "task" else number(target, "N")
+    location = clean(location, 2048)
+    if any(ord(c) < 32 for c in location) or "\\" in location:
+        raise ValueError("请使用项目相对路径或 HTTP(S) 链接")
+    url = urlsplit(location)
+    if url.scheme:
+        if url.scheme not in ("http", "https") or not url.hostname or any(c.isspace() for c in location):
+            raise ValueError("只支持 HTTP(S) 链接")
+    else:
+        path = Path(location)
+        if not path.parts or path.is_absolute() or ".." in path.parts:
+            raise ValueError("请使用项目内的相对路径")
+        location = path.as_posix()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if node is not None and not db.execute("SELECT 1 FROM node WHERE id=? AND deleted=0", (node,)).fetchone():
+            raise ValueError("节点不存在")
+        row = db.execute("SELECT id FROM artifact WHERE node_id IS ? AND location=?", (node, location)).fetchone()
+        if row:
+            return key("A", row[0])
+        result = db.execute("INSERT INTO artifact(node_id,location) VALUES(?,?)", (node, location))
+        return key("A", result.lastrowid)
+
+
+def detach(db, ref):
+    with db:
+        if not db.execute("DELETE FROM artifact WHERE id=?", (number(ref, "A"),)).rowcount:
+            raise ValueError("关联不存在")
+    return ref
+
+
+def get_artifact(db, ref):
+    ident = number(ref, "A")
+    row = db.execute(
+        """SELECT a.id, a.node_id, a.location
+           FROM artifact a
+           LEFT JOIN node n ON n.id = a.node_id
+           WHERE a.id=? AND (a.node_id IS NULL OR n.deleted=0)""",
+        (ident,),
+    ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": key("A", row["id"]),
+        "node_id": key("N", row["node_id"]) if row["node_id"] is not None else None,
+        "location": row["location"],
+    }
+
+
 def snapshot(db):
     db.execute("BEGIN")
     try:
         task = dict(db.execute("SELECT title, goal FROM task").fetchone())
+        task["artifacts"] = []
         nodes, comments, chains = {}, {}, {}
         for r in db.execute(
             "SELECT id, title, body, status, revision, kind, requirement_id, bound FROM node WHERE deleted=0 ORDER BY id"
@@ -310,13 +363,18 @@ def snapshot(db):
             req_id = r["requirement_id"]
             node = dict(
                 id=key("N", r["id"]), title=r["title"], body=r["body"], status=r["status"],
-                revision=r["revision"], comments=[], kind=r["kind"], parent_id=None,
+                revision=r["revision"], comments=[], artifacts=[], kind=r["kind"], parent_id=None,
                 requirement_id=key("N", req_id) if req_id is not None else None,
                 bound=bool(r["bound"]),
             )
             nodes[r["id"]] = node
             if req_id is not None:
                 chains.setdefault(req_id, []).append(node)
+        for row in db.execute("SELECT id, node_id, location FROM artifact ORDER BY id"):
+            if row["node_id"] is not None and row["node_id"] not in nodes:
+                continue
+            owner = task if row["node_id"] is None else nodes[row["node_id"]]
+            owner["artifacts"].append(dict(id=key("A", row["id"]), location=row["location"]))
         for req_id, group in chains.items():
             root_ref = key("N", req_id)
             active_design = next((n for n in group if n["kind"] == "design" and n["status"] != "rejected"), None)

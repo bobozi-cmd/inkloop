@@ -20,11 +20,15 @@ CREATE TABLE IF NOT EXISTS reply (
   id INTEGER PRIMARY KEY, comment_id INTEGER NOT NULL REFERENCES comment(id),
   body TEXT NOT NULL, created TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS artifact (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  node_id INTEGER REFERENCES node(id), location TEXT NOT NULL
+);
 """
 
 
 def migrate(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
         return
     db.execute("PRAGMA foreign_keys=OFF")
     db.execute("PRAGMA legacy_alter_table=ON")
@@ -32,7 +36,7 @@ def migrate(db):
         with db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version >= 2:
+            if version >= 3:
                 return
             if version < 1:
                 db.execute("ALTER TABLE comment ADD COLUMN edited TEXT")
@@ -66,7 +70,13 @@ def migrate(db):
                 db.execute("""CREATE UNIQUE INDEX node_stage_active
                               ON node(requirement_id, kind)
                               WHERE deleted=0 AND status <> 'rejected' AND requirement_id IS NOT NULL""")
-                db.execute("PRAGMA user_version=2")
+            if version < 3:
+                db.execute("""CREATE TABLE IF NOT EXISTS artifact (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_id INTEGER REFERENCES node(id), location TEXT NOT NULL
+                )""")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS artifact_target ON artifact(IFNULL(node_id,0),location)")
+                db.execute("PRAGMA user_version=3")
     finally:
         db.execute("PRAGMA legacy_alter_table=OFF")
         db.execute("PRAGMA foreign_keys=ON")

@@ -7,19 +7,24 @@ import secrets
 import sqlite3
 
 from .db import connect
+from .files import FilePreviewError, inspect_artifact, read_artifact_content
 from .models import (
     ACTIONS,
     Conflict,
     add_stage,
+    attach,
     bind_requirement,
     change_comment,
     create_requirement,
     delete_node,
+    detach,
+    get_artifact,
     post,
     reject_node,
     snapshot,
     update_node,
 )
+from urllib.parse import parse_qs, urlsplit
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {
@@ -30,6 +35,10 @@ ASSETS = {
     "/js/canvas.js": ("js/canvas.js", "text/javascript"),
     "/js/panel.js": ("js/panel.js", "text/javascript"),
     "/js/dialogs.js": ("js/dialogs.js", "text/javascript"),
+    "/js/markdown.js": ("js/markdown.js", "text/javascript"),
+    "/js/viewer.js": ("js/viewer.js", "text/javascript"),
+    "/vendor/marked.esm.js": ("vendor/marked.esm.js", "text/javascript"),
+    "/vendor/purify.es.mjs": ("vendor/purify.es.mjs", "text/javascript"),
 }
 POST_ROUTES = (
     "/api/comments",
@@ -40,11 +49,25 @@ POST_ROUTES = (
     "/api/nodes/bind",
     "/api/nodes/unbind",
     "/api/nodes/reject",
+    "/api/artifacts",
+    "/api/artifacts/remove",
 )
+APP_CSP = (
+    "default-src 'self'; img-src 'self' blob:; frame-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
+def _artifact_route(route_path):
+    parts = route_path.strip("/").split("/")
+    if len(parts) == 4 and parts[0] == "api" and parts[1] == "artifacts" and parts[3] in ("meta", "raw"):
+        return parts[2], parts[3]
+    return None, None
 
 
 def server(path, port):
     token = secrets.token_urlsafe(24)
+    project_root = Path(path).resolve().parent.parent
 
     class Handler(BaseHTTPRequestHandler):
         def send_data(self, data, mime="application/json", code=200):
@@ -55,10 +78,19 @@ def server(path, port):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-            )
+            self.send_header("Content-Security-Policy", APP_CSP)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def send_raw(self, data, content_type, csp, disposition=None, code=200):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", csp)
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
             self.end_headers()
             self.wfile.write(data)
 
@@ -71,12 +103,33 @@ def server(path, port):
         def do_GET(self):
             if not self.local():
                 return self.send_error(403)
-            if self.path == "/api/task":
+            parsed = urlsplit(self.path)
+            route = parsed.path
+            if route == "/api/task":
                 with closing(connect(path)) as db:
                     return self.send_data(dict(snapshot(db), token=token))
-            if self.path in ASSETS:
-                name, mime = ASSETS[self.path]
+            if route in ASSETS:
+                name, mime = ASSETS[route]
                 return self.send_data((WEB / name).read_bytes(), mime)
+            ref, action = _artifact_route(route)
+            if ref:
+                try:
+                    with closing(connect(path)) as db:
+                        artifact = get_artifact(db, ref)
+                    if not artifact:
+                        return self.send_data({"error": "产物不存在"}, code=404)
+                    if action == "meta":
+                        return self.send_data(inspect_artifact(project_root, artifact))
+                    query = parse_qs(parsed.query)
+                    download = query.get("download", ["0"])[0] == "1"
+                    data, content_type, csp, disposition = read_artifact_content(
+                        project_root, artifact, download=download
+                    )
+                    return self.send_raw(data, content_type, csp, disposition)
+                except FilePreviewError as exc:
+                    return self.send_data({"error": str(exc)}, code=exc.status_code)
+                except ValueError as exc:
+                    return self.send_data({"error": str(exc)}, code=400)
             self.send_error(404)
 
         def do_POST(self):
@@ -95,6 +148,11 @@ def server(path, port):
                 if not isinstance(data, dict):
                     raise ValueError("请求无效")
                 with closing(connect(path)) as db:
+                    if self.path == "/api/artifacts":
+                        ref = attach(db, data.get("target"), data.get("location"))
+                        return self.send_data({"id": ref})
+                    if self.path == "/api/artifacts/remove":
+                        return self.send_data({"id": detach(db, data.get("id"))})
                     if self.path == "/api/requirements":
                         result = create_requirement(db, data.get("title"), data.get("body", ""))
                         return self.send_data(result, code=201)

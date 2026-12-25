@@ -1,6 +1,7 @@
 import { ApiClient } from "./api.js";
 import { CanvasView } from "./canvas.js";
 import { DialogManager } from "./dialogs.js";
+import { GlobalInfoView } from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, NodePanelView, el, shortcuts } from "./panel.js";
 import { TaskStore } from "./store.js";
@@ -9,15 +10,20 @@ import { FileViewerDialog, TextEditorDialog } from "./viewer.js";
 export class InkloopApp {
   constructor() {
     this.phone = matchMedia("(max-width:620px)");
+    this.graphViewEl = $("#graphView");
+    this.globalViewEl = $("#globalView");
     this.panelEl = $("#panel");
     this.composerField = $("#composer textarea");
 
-    const initialId = location.hash.slice(1);
+    const hash = location.hash.slice(1);
+    const initialView = hash === "global" ? "global" : "graph";
+    const initialId = hash && hash !== "global" ? hash : "";
     this.api = new ApiClient();
     this.store = new TaskStore({
       selectedId: initialId,
       collapsed: this.phone.matches && !initialId,
     });
+    this.store.activeView = initialView;
     this.markdown = new MarkdownRenderer();
     this.viewer = new FileViewerDialog(this.store, this.api, this.markdown);
     this.textEditor = new TextEditorDialog(this.store, this.markdown, item => this.viewer.openArtifact(item));
@@ -32,13 +38,16 @@ export class InkloopApp {
         load: () => this.load(),
         leaveEditor: () => this.panel.leaveEditor(),
         deleteNode: (node, expectedDeleted) => this.deleteNode(node, expectedDeleted),
+        removeGlobalArtifact: item => this.removeGlobalArtifact(item),
         changeComment: (item, action, body) => this.changeComment(item, action, body),
+        jumpToNode: nodeId => this.jumpToNode(nodeId),
         onNodeSaved: (id, modeType, resetFilter) => {
           if (resetFilter) {
             this.store.filter = "all";
             $("#filter").value = $("#filter").dataset.last = "all";
             this.canvas.resetViewport();
           }
+          this.setView("graph");
           this.choose(id);
           this.store.collapsed = this.phone.matches && modeType !== "edit";
           this.store.invalidateCache();
@@ -47,6 +56,20 @@ export class InkloopApp {
           this.canvas.resetViewport();
           this.store.invalidateCache();
         },
+      },
+    });
+
+    this.globalView = new GlobalInfoView({
+      store: this.store,
+      viewer: this.viewer,
+      actions: {
+        openGlobalAdd: () => this.dialogs.openGlobalAdd(),
+        openGlobalEdit: item => this.dialogs.openGlobalEdit(item),
+        openGlobalSync: item => this.dialogs.openGlobalSync(item),
+        openGlobalStale: item => this.dialogs.openGlobalStale(item),
+        openGlobalHistory: item => this.dialogs.openGlobalHistory(item),
+        removeGlobal: item => this.dialogs.openRemoveGlobal(item),
+        jumpToNode: nodeId => this.jumpToNode(nodeId),
       },
     });
 
@@ -74,11 +97,51 @@ export class InkloopApp {
     });
 
     this._bindGlobalEvents();
+    this._syncViewDom();
+  }
+
+  _syncViewDom() {
+    const isGlobal = this.store.activeView === "global";
+    $("#viewGraphBtn").setAttribute("aria-pressed", String(!isGlobal));
+    $("#viewGlobalBtn").setAttribute("aria-pressed", String(isGlobal));
+    this.graphViewEl.hidden = isGlobal;
+    this.globalViewEl.hidden = !isGlobal;
+    $("#filter").hidden = isGlobal;
+  }
+
+  setView(view) {
+    if (this.store.saving || !this.panel.leaveEditor()) return;
+    if (!this.store.setActiveView(view)) return;
+    this._syncViewDom();
+    if (view === "global") {
+      history.replaceState(null, "", "#global");
+      this.globalView.render();
+    } else {
+      if (this.store.selectedId) history.replaceState(null, "", "#" + this.store.selectedId);
+      this.render();
+    }
+  }
+
+  jumpToNode(nodeId) {
+    if (!nodeId || !this.store.task) return;
+    const exists = this.store.getNode(nodeId);
+    if (!exists) return;
+    if (this.store.filter !== "all" && !this.store.matchesFilter(exists)) {
+      this.store.filter = "all";
+      $("#filter").value = $("#filter").dataset.last = "all";
+    }
+    this.store.setActiveView("graph");
+    this._syncViewDom();
+    this.store.collapsed = false;
+    this.choose(nodeId);
+    history.replaceState(null, "", "#" + nodeId);
+    this.canvas.resetViewport();
+    this.render();
   }
 
   choose(id) {
     if (!this.store.selectNode(id, this.composerField.value)) return;
-    if (id) history.replaceState(null, "", "#" + id);
+    if (id && this.store.activeView === "graph") history.replaceState(null, "", "#" + id);
     this.composerField.value = this.store.getDraft(id);
     $("#error").textContent = "";
     $("#stream").scrollTop = 0;
@@ -175,6 +238,11 @@ export class InkloopApp {
     }
   }
 
+  async removeGlobalArtifact(item) {
+    const result = await this.mutateNode("/api/artifacts/remove", { id: item.id }, "移除失败。");
+    if (result) await this.load();
+  }
+
   async deleteNode(node, expectedDeleted = null) {
     const payload = { id: node.id, revision: node.revision };
     if (Array.isArray(expectedDeleted) && expectedDeleted.length) {
@@ -215,9 +283,17 @@ export class InkloopApp {
     const groups = this.store.getGroups();
     const progress = this.store.getBoundProgress(groups);
 
-    $("#newReq").disabled = $("#taskArtifacts").disabled = false;
-    $("#taskTotal").textContent = (task.artifacts || []).length || "";
+    $("#newReq").disabled = false;
+    const totalGlobal = (task.artifacts || []).length;
+    const staleGlobal = this.store.getStaleGlobalCount();
+    $("#globalCount").textContent = totalGlobal || "";
+    $("#globalStaleBadge").hidden = staleGlobal === 0;
+    $("#globalStaleBadge").textContent = staleGlobal ? staleGlobal + " 待更新" : "";
+
     this.dialogs.renderArtifacts();
+    this.dialogs.renderHistory();
+    this.globalView.render();
+
     $("#title").textContent = task.title;
     $("#goal").textContent = task.goal;
     $("#fraction").textContent = progress.done + " / " + progress.total + " 完成";
@@ -252,13 +328,18 @@ export class InkloopApp {
       hint.id = "noMatch";
       list.append(hint);
     }
-    this.canvas.layout(task);
+    if (this.store.activeView === "graph") {
+      this.canvas.layout(task);
+    }
     if (!current) return;
     const rootId = current.requirement_id || current.id;
     this.panel.render(current, groups.get(rootId) || [current]);
   }
 
   _bindGlobalEvents() {
+    $("#viewGraphBtn").onclick = () => this.setView("graph");
+    $("#viewGlobalBtn").onclick = () => this.setView("global");
+
     $("#filter").onchange = e => {
       if (!this.store.task || this.store.saving || !this.panel.leaveEditor()) {
         e.target.value = e.target.dataset.last || "all";

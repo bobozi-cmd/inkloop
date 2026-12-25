@@ -1,3 +1,5 @@
+import { ApiClient } from "./api.js";
+
 const $ = sel => document.querySelector(sel);
 
 function el(tag, cls, text) {
@@ -133,9 +135,9 @@ export class FileViewerDialog {
     return btn;
   }
 
-  static _downloadLink(id, label = "下载") {
+  static _downloadLink(id, label = "下载", revId = null) {
     const a = el("a", "viewerBtn", label);
-    a.href = "/api/artifacts/" + encodeURIComponent(id) + "/raw?download=1";
+    a.href = ApiClient.artifactUrl(id, "raw", { revId, download: true });
     a.download = "";
     a.prepend(icon("download"));
     return a;
@@ -184,8 +186,8 @@ export class FileViewerDialog {
     return wrap;
   }
 
-  _renderImage(meta) {
-    const rawUrl = "/api/artifacts/" + encodeURIComponent(meta.id) + "/raw";
+  _renderImage(meta, revId = null) {
+    const rawUrl = ApiClient.artifactUrl(meta.id, "raw", { revId });
     const stageWrap = el("div", "imgStage checker");
     const img = el("img", "viewerImg");
     img.src = rawUrl;
@@ -300,62 +302,65 @@ export class FileViewerDialog {
     return box;
   }
 
-  async openArtifact(artifact) {
+  async openArtifact(artifact, rev = null) {
     if (!artifact) return;
-    if (/^https?:\/\//i.test(artifact.location)) {
-      window.open(artifact.location, "_blank", "noopener,noreferrer");
+    const revId = rev?.id ?? null;
+    const location = rev?.location || artifact.location;
+    if (/^https?:\/\//i.test(location)) {
+      window.open(location, "_blank", "noopener,noreferrer");
       return;
     }
     const token = ++this._token;
     setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
-    this.titleEl.textContent = artifact.location.split("/").pop() || artifact.location;
+    const baseName = artifact.title || location.split("/").pop() || location;
+    this.titleEl.textContent = rev ? `${baseName}（历史版本）` : baseName;
     this.badgeEl.textContent = "加载中";
     this.badgeEl.hidden = false;
-    this.subEl.textContent = artifact.location;
+    this.subEl.textContent = rev?.node_id ? `${location} · 同步于 ${rev.node_id}` : location;
     this.actionsEl.replaceChildren();
     this.bodyEl.replaceChildren(el("div", "viewerState", "正在读取文件…"));
-    this.footEl.textContent = artifact.id + " · " + artifact.location;
+    this.footEl.textContent = artifact.id + " · " + location;
     if (!this.dialog.open) this.dialog.showModal();
 
     const copyPathBtn = FileViewerDialog._toolBtn(
       "复制路径",
       "viewerBtn",
-      () => FileViewerDialog._copy(artifact.location, copyPathBtn),
+      () => FileViewerDialog._copy(location, copyPathBtn),
       "copy"
     );
     this.actionsEl.append(copyPathBtn);
 
     let meta;
     try {
-      meta = await this.api.fetchArtifactMeta(artifact.id);
+      meta = await this.api.fetchArtifactMeta(artifact.id, revId);
     } catch (err) {
       if (token !== this._token) return;
       this.badgeEl.textContent = err.status === 404 ? "文件缺失" : "无法读取";
-      this.bodyEl.replaceChildren(this._renderFallback(err.message || "无法读取文件", artifact.location));
+      this.bodyEl.replaceChildren(this._renderFallback(err.message || "无法读取文件", location));
       return;
     }
     if (token !== this._token) return;
 
-    this.badgeEl.textContent = KIND_LABELS[meta.kind] || "文件";
+    this.badgeEl.textContent = (rev ? "历史 · " : "") + (KIND_LABELS[meta.kind] || "文件");
     this.footEl.textContent = [meta.id, meta.location, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
-    this.actionsEl.append(FileViewerDialog._downloadLink(meta.id));
+    this.actionsEl.append(FileViewerDialog._downloadLink(meta.id, "下载", revId));
 
     if (!meta.previewable) {
       this.bodyEl.replaceChildren(
         this._renderFallback(meta.reason || "暂不支持在线预览该类型文件", meta.location + " · " + formatBytes(meta.size), [
-          FileViewerDialog._downloadLink(meta.id, "下载文件"),
+          FileViewerDialog._downloadLink(meta.id, "下载文件", revId),
         ])
       );
       return;
     }
 
     if (meta.kind === "image") {
-      this.bodyEl.replaceChildren(this._renderImage(meta));
+      this.bodyEl.replaceChildren(this._renderImage(meta, revId));
       return;
     }
 
     if (meta.kind === "pdf") {
-      const rawUrl = "/api/artifacts/" + encodeURIComponent(meta.id) + "/raw";
+      const rawUrl = ApiClient.artifactUrl(meta.id, "raw", { revId });
       const openTab = el("a", "viewerBtn", "新标签打开");
       openTab.href = rawUrl;
       openTab.target = "_blank";
@@ -371,11 +376,13 @@ export class FileViewerDialog {
 
     let text;
     try {
-      text = await this.api.fetchArtifactText(meta.id);
+      text = await this.api.fetchArtifactText(meta.id, revId);
     } catch (err) {
       if (token !== this._token) return;
       this.bodyEl.replaceChildren(
-        this._renderFallback(err.message || "读取失败", meta.location, [FileViewerDialog._downloadLink(meta.id, "下载文件")])
+        this._renderFallback(err.message || "读取失败", meta.location, [
+          FileViewerDialog._downloadLink(meta.id, "下载文件", revId),
+        ])
       );
       return;
     }

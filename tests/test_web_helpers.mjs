@@ -236,3 +236,43 @@ test("formatBytes and guessArtifactIcon handle common file types", () => {
   assert.equal(guessArtifactIcon("src/app.py"), "code");
   assert.equal(guessArtifactIcon("archive.bin"), "file");
 });
+
+test("TaskStore manages dual views and filters global living artifacts", () => {
+  const store = new TaskStore();
+  const events = [];
+  store.subscribe((_, reason) => events.push(reason));
+  store.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [
+      { id: "A-01", location: "docs/arch.svg", category: "architecture", freshness: "current" },
+      { id: "A-02", location: "docs/er.svg", category: "schema", freshness: "stale", stale_reason: "新增字段" },
+      { id: "A-03", location: "AGENTS.md", category: "convention", freshness: "stale", stale_reason: "更新命令" },
+    ],
+    nodes: [],
+  });
+
+  assert.equal(store.activeView, "graph");
+  assert.equal(store.setActiveView("global"), true);
+  assert.equal(store.setActiveView("global"), false);
+  assert.equal(store.activeView, "global");
+  assert.equal(store.setActiveView("unknown"), true);
+  assert.equal(store.activeView, "graph");
+  assert.deepEqual(events, ["task", "view", "view"]);
+
+  assert.equal(store.getStaleGlobalCount(), 2);
+  assert.deepEqual(store.getGlobalArtifacts("all", false).map(a => a.id), ["A-01", "A-02", "A-03"]);
+  assert.deepEqual(store.getGlobalArtifacts("schema", false).map(a => a.id), ["A-02"]);
+  assert.deepEqual(store.getGlobalArtifacts("all", true).map(a => a.id), ["A-02", "A-03"]);
+  assert.deepEqual(store.getGlobalArtifacts("architecture", true), []);
+});
+
+test("ApiClient.artifactUrl builds query params for revision previews and downloads", () => {
+  assert.equal(ApiClient.artifactUrl("A-01", "meta"), "/api/artifacts/A-01/meta");
+  assert.equal(ApiClient.artifactUrl("A-01", "raw", { revId: 3 }), "/api/artifacts/A-01/raw?rev=3");
+  assert.equal(
+    ApiClient.artifactUrl("A-01", "raw", { revId: 3, download: true }),
+    "/api/artifacts/A-01/raw?rev=3&download=1"
+  );
+  assert.equal(ApiClient.artifactUrl("A-01", "raw", { download: true }), "/api/artifacts/A-01/raw?download=1");
+});

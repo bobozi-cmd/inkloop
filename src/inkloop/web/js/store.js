@@ -9,6 +9,9 @@ export class TaskStore {
     this.collapsed = collapsed;
     this.resolvedTab = false;
     this.filter = "all";
+    this.activeView = "graph";
+    this.globalCategory = "all";
+    this.globalStaleOnly = false;
     this.saving = false;
     this.isEditing = false;
     this.drafts = new Map();
@@ -53,6 +56,27 @@ export class TaskStore {
     if (this.isEditing === next) return;
     this.isEditing = next;
     this.notify("editing");
+  }
+
+  setActiveView(view) {
+    const next = view === "global" ? "global" : "graph";
+    if (this.activeView === next) return false;
+    this.activeView = next;
+    this.notify("view");
+    return true;
+  }
+
+  getGlobalArtifacts(category = this.globalCategory, staleOnly = this.globalStaleOnly) {
+    const list = this.task?.artifacts || [];
+    return list.filter(item => {
+      if (staleOnly && item.freshness !== "stale") return false;
+      if (category && category !== "all" && (item.category || "") !== category) return false;
+      return true;
+    });
+  }
+
+  getStaleGlobalCount() {
+    return (this.task?.artifacts || []).filter(item => item.freshness === "stale").length;
   }
 
   saveDraft(nodeId, value) {

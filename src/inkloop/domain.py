@@ -146,15 +146,13 @@ _ACTION_LABELS = {
 
 
 class ArtifactCategory(str, Enum):
-    ARCHITECTURE = "architecture"
-    SCHEMA = "schema"
-    CONVENTION = "convention"
-    WORKFLOW = "workflow"
-    REFERENCE = "reference"
+    DESIGN = "设计"
+    CONVENTION = "规范"
+    REFERENCE = "资料"
 
     @property
     def label(self) -> str:
-        return _CATEGORY_LABELS[self]
+        return self.value
 
     @classmethod
     def choices(cls) -> tuple:
@@ -165,22 +163,19 @@ class ArtifactCategory(str, Enum):
         if value is None or value == "":
             return ""
         if not isinstance(value, str):
-            raise ValidationError("无效的全局信息分类")
+            raise ValidationError("全局信息分类必须是文本")
         raw = value.strip()
         if not raw:
             return ""
-        try:
-            return cls(raw).value
-        except ValueError as exc:
-            raise ValidationError("无效的全局信息分类") from exc
+        if len(raw) > 32 or any(ord(ch) < 32 for ch in raw):
+            raise ValidationError("全局信息分类应为 32 字以内的单行短标签")
+        return _CATEGORY_ALIASES.get(raw.lower(), raw)
 
 
-_CATEGORY_LABELS = {
-    ArtifactCategory.ARCHITECTURE: "架构与类图",
-    ArtifactCategory.SCHEMA: "数据模型 ER",
-    ArtifactCategory.CONVENTION: "目录与代码约束",
-    ArtifactCategory.WORKFLOW: "状态机与流程",
-    ArtifactCategory.REFERENCE: "参考资料",
+_CATEGORY_ALIASES = {
+    "design": ArtifactCategory.DESIGN.value,
+    "convention": ArtifactCategory.CONVENTION.value,
+    "reference": ArtifactCategory.REFERENCE.value,
 }
 
 
@@ -294,7 +289,7 @@ class Artifact:
 
     @property
     def category_label(self) -> str:
-        return ArtifactCategory(self.category).label if self.category else ""
+        return self.category
 
     @staticmethod
     def normalize_location(location: str) -> str:

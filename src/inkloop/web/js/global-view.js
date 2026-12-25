@@ -3,12 +3,12 @@ import { MarkdownRenderer } from "./markdown.js";
 import { $, el, icon } from "./panel.js";
 import { guessArtifactIcon } from "./viewer.js";
 
-export const GLOBAL_CATEGORIES = {
-  architecture: "架构与类图",
-  schema: "数据模型 ER",
-  convention: "目录与代码约束",
-  workflow: "状态机与流程",
-  reference: "参考资料",
+export const DEFAULT_GLOBAL_CATEGORIES = ["设计", "规范", "资料"];
+
+const PRESET_TONE = {
+  设计: "tone-design",
+  规范: "tone-convention",
+  资料: "tone-reference",
 };
 
 function formatTime(iso) {
@@ -52,20 +52,25 @@ export class GlobalInfoView {
   }
 
   _renderCategoryPills(allItems) {
-    const counts = new Map([["all", allItems.length]]);
-    for (const key of Object.keys(GLOBAL_CATEGORIES)) counts.set(key, 0);
+    const counts = new Map();
     for (const item of allItems) {
-      if (item.category && counts.has(item.category)) {
-        counts.set(item.category, counts.get(item.category) + 1);
-      }
+      const cat = (item.category || "").trim();
+      if (cat) counts.set(cat, (counts.get(cat) || 0) + 1);
     }
+    if (this.store.globalCategory !== "all" && !counts.has(this.store.globalCategory)) {
+      this.store.globalCategory = "all";
+    }
+    const orderedCats = [
+      ...DEFAULT_GLOBAL_CATEGORIES.filter(cat => counts.has(cat)),
+      ...[...counts.keys()].filter(cat => !DEFAULT_GLOBAL_CATEGORIES.includes(cat)),
+    ];
     this.catsEl.replaceChildren();
-    const entries = [["all", "全部"], ...Object.entries(GLOBAL_CATEGORIES)];
-    for (const [key, label] of entries) {
+    const entries = [["all", "全部", allItems.length], ...orderedCats.map(cat => [cat, cat, counts.get(cat)])];
+    for (const [key, label, count] of entries) {
       const btn = el("button", "catPill");
       btn.type = "button";
       btn.setAttribute("aria-pressed", String(this.store.globalCategory === key));
-      btn.append(document.createTextNode(label), el("span", "catCount", String(counts.get(key) || 0)));
+      btn.append(document.createTextNode(label), el("span", "catCount", String(count)));
       btn.onclick = () => {
         this.store.globalCategory = key;
         this.render();
@@ -105,8 +110,9 @@ export class GlobalInfoView {
     const topRow = el("div", "row globalMetaRow");
     const badges = el("div", "inline globalBadges");
     badges.append(el("span", "id", item.id));
-    if (item.category && GLOBAL_CATEGORIES[item.category]) {
-      badges.append(el("span", "catBadge " + item.category, GLOBAL_CATEGORIES[item.category]));
+    if (item.category) {
+      const tone = PRESET_TONE[item.category] || "tone-custom";
+      badges.append(el("span", "catBadge " + tone, item.category));
     }
     const fresh = el("span", "freshBadge " + (isStale ? "stale" : "current"), isStale ? "待更新" : "已同步");
     topRow.append(badges, fresh);
@@ -220,8 +226,8 @@ export class GlobalInfoView {
     if (!shown.length) {
       $("#globalEmptyTitle").textContent = allItems.length ? "当前筛选条件下没有全局信息" : "尚未登记全局信息";
       $("#globalEmptyDesc").textContent = allItems.length
-        ? "可切换分类或取消「仅看待更新」查看全部全局活产物。"
-        : "点击右上角「添加全局信息」，登记架构图、ER 图、代码目录约束等随迭代演进的活产物。";
+        ? "可切换分类或取消「仅看待更新」查看全部全局信息。"
+        : "点击右上角「添加全局信息」，登记架构图、ER 图、代码目录约束等全局文档或图表。";
     }
   }
 }

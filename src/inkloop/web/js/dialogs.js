@@ -1,4 +1,4 @@
-import { GLOBAL_CATEGORIES } from "./global-view.js";
+import { DEFAULT_GLOBAL_CATEGORIES } from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, STAGE_HINTS, el, icon, shortcuts } from "./panel.js";
 import { guessArtifactIcon } from "./viewer.js";
@@ -290,8 +290,42 @@ export class DialogManager {
       $("#submitGlobal").textContent = "确认沉淀";
     }
 
+    this._renderCategoryPresets();
     this.globalDialog.showModal();
     (isPromote ? $("#globalTarget") : $("#globalLocation")).focus();
+  }
+
+  _renderCategoryPresets() {
+    const wrap = $("#globalCatPresets");
+    const input = $("#globalCategory");
+    const existing = [];
+    for (const item of this.store.task?.artifacts || []) {
+      const cat = (item.category || "").trim();
+      if (cat && !DEFAULT_GLOBAL_CATEGORIES.includes(cat) && !existing.includes(cat)) {
+        existing.push(cat);
+      }
+    }
+    const choices = [...DEFAULT_GLOBAL_CATEGORIES, ...existing];
+    const current = input.value.trim();
+    wrap.replaceChildren();
+    for (const label of choices) {
+      const btn = el("button", "catPresetBtn", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(current === label));
+      btn.onclick = () => {
+        input.value = input.value.trim() === label ? "" : label;
+        this._syncCategoryPresetSelection();
+        input.focus();
+      };
+      wrap.append(btn);
+    }
+  }
+
+  _syncCategoryPresetSelection() {
+    const current = $("#globalCategory").value.trim();
+    for (const btn of $("#globalCatPresets").querySelectorAll(".catPresetBtn")) {
+      btn.setAttribute("aria-pressed", String(btn.textContent === current));
+    }
   }
 
   openGlobalAdd() {
@@ -441,18 +475,14 @@ export class DialogManager {
     };
 
     // Global artifact modal
-    const catSel = $("#globalCategory");
-    for (const [val, label] of Object.entries(GLOBAL_CATEGORIES)) {
-      const opt = el("option", "", label);
-      opt.value = val;
-      catSel.append(opt);
-    }
+    $("#globalCategory").oninput = () => this._syncCategoryPresetSelection();
     $("#globalTarget").onchange = e => {
       const chosen = (this.store.task?.artifacts || []).find(a => a.id === e.target.value);
       if (chosen) {
         $("#globalTitle").value = chosen.title || "";
         $("#globalCategory").value = chosen.category || "";
         $("#globalSummary").value = chosen.summary || "";
+        this._syncCategoryPresetSelection();
       }
     };
     $("#cancelGlobal").onclick = () => this.globalDialog.close();
@@ -471,7 +501,7 @@ export class DialogManager {
           target: "task",
           location: $("#globalLocation").value.trim(),
           title: $("#globalTitle").value.trim(),
-          category: $("#globalCategory").value,
+          category: $("#globalCategory").value.trim(),
           summary: $("#globalSummary").value.trim(),
           node: $("#globalNode").value || null,
           note: $("#globalNote").value.trim(),
@@ -482,7 +512,7 @@ export class DialogManager {
           id: mode.item.id,
           location: $("#globalLocation").value.trim(),
           title: $("#globalTitle").value.trim(),
-          category: $("#globalCategory").value,
+          category: $("#globalCategory").value.trim(),
           summary: $("#globalSummary").value.trim(),
           node: $("#globalNode").value || "",
         };
@@ -501,7 +531,7 @@ export class DialogManager {
           id: mode.item.id,
           target: $("#globalTarget").value || null,
           title: $("#globalTitle").value.trim(),
-          category: $("#globalCategory").value,
+          category: $("#globalCategory").value.trim(),
           summary: $("#globalSummary").value.trim(),
           note: $("#globalNote").value.trim(),
         };

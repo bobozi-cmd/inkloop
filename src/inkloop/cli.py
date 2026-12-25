@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from .db import Database
-from .domain import ArtifactCategory, CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
+from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
 from .server import InkloopServer
 
@@ -152,17 +152,18 @@ class InkloopCLI:
         link.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
         artifacts.add_parser("remove", help="仅解除关联").add_argument("ref", metavar="A-01")
 
-        glob = sub.add_parser("global", help="管理全局活产物（架构图、ER 图、代码约束等）").add_subparsers(
+        glob = sub.add_parser("global", help="管理全局信息（架构图、ER 图、代码约束等）").add_subparsers(
             dest="action", required=True
         )
         g_list = glob.add_parser("list", help="列出全局信息")
         g_list.add_argument("--stale", action="store_true", help="仅显示待更新项")
         g_list.add_argument("--json", action="store_true")
 
+        cat_help = "分类标签（常用：设计/规范/资料，也支持任意 32 字内自定义短标签）"
         g_add = glob.add_parser("add", help="登记全局信息")
         g_add.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
         g_add.add_argument("--title", default="")
-        g_add.add_argument("--category", choices=ArtifactCategory.choices(), default="")
+        g_add.add_argument("--category", default="", help=cat_help)
         g_add.add_argument("--summary", default="")
         g_add.add_argument("--node", dest="node_ref")
         g_add.add_argument("--note", default="")
@@ -170,7 +171,7 @@ class InkloopCLI:
         g_upd = glob.add_parser("update", help="编辑全局信息元信息或路径")
         g_upd.add_argument("ref", metavar="A-01")
         g_upd.add_argument("--title")
-        g_upd.add_argument("--category", choices=("",) + ArtifactCategory.choices())
+        g_upd.add_argument("--category", help=cat_help)
         g_upd.add_argument("--summary")
         g_upd.add_argument("--location")
         g_upd.add_argument("--node", dest="node_ref")
@@ -190,7 +191,7 @@ class InkloopCLI:
         g_pro.add_argument("source", metavar="A-01")
         g_pro.add_argument("--target", metavar="A-02", help="已有全局信息编号；留空则新建")
         g_pro.add_argument("--title", default="")
-        g_pro.add_argument("--category", choices=ArtifactCategory.choices(), default="")
+        g_pro.add_argument("--category", default="", help=cat_help)
         g_pro.add_argument("--summary", default="")
         g_pro.add_argument("--note", default="")
         return p

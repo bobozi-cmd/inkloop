@@ -237,7 +237,7 @@ test("formatBytes and guessArtifactIcon handle common file types", () => {
   assert.equal(guessArtifactIcon("archive.bin"), "file");
 });
 
-test("TaskStore manages dual views and filters global living artifacts", () => {
+test("TaskStore manages dual views and filters global info by preset and custom categories", () => {
   const store = new TaskStore();
   const events = [];
   store.subscribe((_, reason) => events.push(reason));
@@ -245,9 +245,9 @@ test("TaskStore manages dual views and filters global living artifacts", () => {
     title: "Demo",
     goal: "",
     artifacts: [
-      { id: "A-01", location: "docs/arch.svg", category: "architecture", freshness: "current" },
-      { id: "A-02", location: "docs/er.svg", category: "schema", freshness: "stale", stale_reason: "新增字段" },
-      { id: "A-03", location: "AGENTS.md", category: "convention", freshness: "stale", stale_reason: "更新命令" },
+      { id: "A-01", location: "docs/arch.svg", category: "设计", freshness: "current" },
+      { id: "A-02", location: "docs/api.md", category: "接口", freshness: "stale", stale_reason: "新增字段" },
+      { id: "A-03", location: "AGENTS.md", category: "规范", freshness: "stale", stale_reason: "更新命令" },
     ],
     nodes: [],
   });
@@ -262,9 +262,9 @@ test("TaskStore manages dual views and filters global living artifacts", () => {
 
   assert.equal(store.getStaleGlobalCount(), 2);
   assert.deepEqual(store.getGlobalArtifacts("all", false).map(a => a.id), ["A-01", "A-02", "A-03"]);
-  assert.deepEqual(store.getGlobalArtifacts("schema", false).map(a => a.id), ["A-02"]);
+  assert.deepEqual(store.getGlobalArtifacts("接口", false).map(a => a.id), ["A-02"]);
   assert.deepEqual(store.getGlobalArtifacts("all", true).map(a => a.id), ["A-02", "A-03"]);
-  assert.deepEqual(store.getGlobalArtifacts("architecture", true), []);
+  assert.deepEqual(store.getGlobalArtifacts("设计", true), []);
 });
 
 test("ApiClient.artifactUrl builds query params for revision previews and downloads", () => {

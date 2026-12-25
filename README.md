@@ -41,16 +41,16 @@
 
 ## 全局信息与关联产物
 
-Inkloop 将**全局信息（活产物）**与**节点产物（历史快照）**分开管理，正文与图表均保留在磁盘或 URL 中，不将正文写入 SQLite：
-- **全局信息（顶栏「任务图 | 全局信息」双视图切换）**：承载随迭代持续演进的代码目录约束、系统架构图、UML 类图、ER 图与状态机图。支持分类筛选、图片/SVG 缩略图画廊、在线缩放预览、鲜活度标记（`已同步` / `待更新`）以及 `artifact_revision` **演进历史**（升级新版本路径时旧文件与历史节点保持不变，可按时间线回看每一代架构图）。
+Inkloop 将**全局信息**与**节点产物**分开管理，正文与图表均保留在磁盘或 URL 中，不将正文写入 SQLite：
+- **全局信息（顶栏「任务图 | 全局信息」双视图切换）**：承载随迭代持续演进的代码目录约束、系统架构图、UML 类图、ER 图等全局文档与图表。提供「设计 / 规范 / 资料」三个常用分类建议并支持任意自定义短标签，支持动态分类筛选、图片/SVG 缩略图画廊、在线缩放预览、鲜活度标记（`已同步` / `待更新`）以及 `artifact_revision` **演进历史**（升级新版本路径时旧文件与历史节点保持不变，可按时间线回看每一代架构图）。
 - **节点产物（侧栏「产物」）**：关联单次迭代的 PR 链接或快照文件，支持一键「沉淀为全局」（新建全局信息或作为已有全局项的新版本）。
 - **可视化能力**：网络链接保持新标签跳转；本地文件点击在线预览（图片/SVG 缩放拖拽、Markdown 渲染与源码切换、代码/文本行号与 JSON 格式化、CSV/TSV 表格、PDF 原生预览）。节点描述、评论及 AI 回复默认支持安全 Markdown 渲染（内置离线 `marked` + `DOMPurify`）与文本框放大查看/编辑。
 
 ```sh
-./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "SQLite 数据库 ER 图" --category schema --summary "修改表结构后需同步" --node N-19
+./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "SQLite 数据库 ER 图" --category 设计 --summary "修改表结构后需同步" --node N-19
 ./inkloop global stale A-15 --reason "新增字段待补入 ER 图"
 ./inkloop global sync A-15 --location docs/architecture/n25-er-diagram.svg --node N-25 --note "补齐新字段"
-./inkloop global promote A-12 --title "Python 后端 UML 类图" --category architecture
+./inkloop global promote A-12 --title "Python 后端 UML 类图" --category 设计
 ./inkloop global list
 ./inkloop artifact add N-01 results/benchmark.csv
 ./inkloop artifact remove A-01

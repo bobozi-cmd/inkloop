@@ -307,11 +307,10 @@ dialog label,#help code{display:block;font-size:13px}dialog label{margin:15px 0 
 .globalMetaRow{gap:6px}
 .globalBadges{gap:6px;flex-wrap:wrap}
 .catBadge{font-size:11px;font-weight:600;padding:2px 7px;border-radius:5px;background:#eef2f7;color:#475569}
-.catBadge.architecture{background:#e8f1ff;color:#1d5bce}
-.catBadge.schema{background:#f3ecff;color:#6c43bc}
-.catBadge.convention{background:#e3f6f4;color:#0b7c72}
-.catBadge.workflow{background:#fff3e0;color:#b4690e}
-.catBadge.reference{background:#f1f5f9;color:#475569}
+.catBadge.tone-design{background:#e8f1ff;color:#1d5bce}
+.catBadge.tone-convention{background:#e3f6f4;color:#0b7c72}
+.catBadge.tone-reference{background:#f1f5f9;color:#475569}
+.catBadge.tone-custom{background:#f3ecff;color:#6c43bc}
 .freshBadge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;flex:none}
 .freshBadge.current{background:#e7f8ef;color:#137755}
 .freshBadge.stale{background:#fef3c7;color:#a65708}
@@ -351,6 +350,10 @@ dialog label,#help code{display:block;font-size:13px}dialog label{margin:15px 0 
 #globalForm .buttons,#staleForm .buttons{margin-top:18px}
 #globalError:not(:empty),#staleError:not(:empty){margin-top:12px}
 .fieldHint{display:block;font-size:11.5px;color:var(--mute);margin-top:4px}
+.catPresets{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
+.catPresetBtn{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid #d5dfeb;background:#f8fafc;color:var(--sub)}
+.catPresetBtn:hover{background:#edf4ff;border-color:#bfd6fb;color:var(--blue)}
+.catPresetBtn[aria-pressed=true]{background:#edf4ff;border-color:var(--blue);color:var(--blue);font-weight:600}
 #historyDialog{width:min(640px,92vw)}
 .historySub{font-size:12.5px;color:var(--mute);margin:4px 0 14px;font-family:ui-monospace,Menlo,monospace}
 .historyList{max-height:58vh;overflow:auto;display:flex;flex-direction:column;gap:10px}

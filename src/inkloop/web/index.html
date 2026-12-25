@@ -85,10 +85,7 @@
 <section id="globalView" class="globalView" aria-label="全局信息" hidden>
   <div class="globalInner">
     <div class="globalHead row">
-      <div>
-        <h2>全局信息与活产物</h2>
-        <p class="globalSub">架构图、ER 图、代码目录约束等随迭代持续演进的全局产物；正文保留在本地文件，支持演进历史回溯。</p>
-      </div>
+      <h2>全局信息</h2>
       <div class="inline">
         <span id="globalToast" class="globalToast" role="status"></span>
         <button id="addGlobalBtn" type="button" class="primary"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>添加全局信息</button>
@@ -131,7 +128,8 @@
       <label for="globalTitle">标题（选填）</label>
       <input id="globalTitle" maxlength="120" placeholder="例如 SQLite 数据库 ER 图 / 代码目录约束">
       <label for="globalCategory">分类（选填）</label>
-      <select id="globalCategory"><option value="">未分类</option></select>
+      <input id="globalCategory" maxlength="32" placeholder="可选：设计 / 规范 / 资料，或自定义短标签">
+      <div id="globalCatPresets" class="catPresets" role="group" aria-label="常用分类"></div>
       <label for="globalSummary">说明 / 更新触发条件（选填）</label>
       <textarea id="globalSummary" rows="2" maxlength="500" placeholder="例如：修改 db.py 或核心表结构后需同步更新"></textarea>
     </div>
@@ -244,7 +242,7 @@
 <label>为需求或任务节点添加设计/实现阶段</label><code>./inkloop stage N-05 design --body "设计方案"</code>
 <label>将已有设计的需求纳入/移出当前任务</label><code>./inkloop bind N-05</code>
 <label>否决需求或当前设计（可重开）</label><code>./inkloop reject N-05 --reason "原因"</code>
-<label>登记全局活产物（架构图/ER 图/目录约束）</label><code>./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "ER 图" --category schema</code>
+<label>登记全局信息（常用分类：设计/规范/资料，支持自定义）</label><code>./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "ER 图" --category 设计</code>
 <label>标记全局信息待更新 / 同步新版本</label><code>./inkloop global sync A-15 --location docs/architecture/n25-er.svg --node N-25</code>
 <label>节点产物关联与沉淀为全局</label><code>./inkloop artifact add N-01 docs/design.md</code>
 <label>查看所有节点、全局信息与讨论</label><code>./inkloop show --json</code>

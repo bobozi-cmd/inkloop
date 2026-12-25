@@ -210,7 +210,7 @@ class ArtifactAndPreviewTests(InkloopTestCase):
             "--title",
             "系统架构图",
             "--category",
-            "architecture",
+            "design",
             "--summary",
             "后端与前端整体分层",
             "--node",
@@ -224,7 +224,7 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         listed = json.loads(self.cli("global", "list", "--json"))
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["title"], "系统架构图")
-        self.assertEqual(listed[0]["category"], "architecture")
+        self.assertEqual(listed[0]["category"], "设计")
         self.assertEqual(listed[0]["updated_by_node"], "N-01")
         self.assertEqual(listed[0]["revisions"][0]["note"], "初版架构")
 
@@ -254,10 +254,10 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         self.assertEqual(synced["updated_by_node"], "N-02")
         self.assertEqual([r["location"] for r in synced["revisions"]], ["docs/arch-v2.svg", "docs/arch-v1.svg"])
 
-        # Promote node artifact -> new global artifact (source node snapshot untouched).
+        # Promote node artifact -> new global artifact with custom freeform category (source node snapshot untouched).
         node_er1 = self.cli("artifact", "add", "N-01", "docs/er-v1.svg")
         self.assertEqual(node_er1, "A-02")
-        g_er = self.cli("global", "promote", "A-02", "--title", "数据库 ER 图", "--category", "schema")
+        g_er = self.cli("global", "promote", "A-02", "--title", "数据库 ER 图", "--category", "数据库")
         self.assertEqual(g_er, "A-03")
 
         # Promote second node artifact -> upgrades existing global A-03 as a new revision.
@@ -271,6 +271,7 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         self.assertEqual(snap["nodes"][1]["artifacts"], [{"id": "A-04", "location": "docs/er-v2.svg"}])
         er_global = next(a for a in snap["artifacts"] if a["id"] == "A-03")
         self.assertEqual(er_global["location"], "docs/er-v2.svg")
+        self.assertEqual(er_global["category"], "数据库")
         self.assertEqual(er_global["updated_by_node"], "N-02")
         self.assertEqual([r["location"] for r in er_global["revisions"]], ["docs/er-v2.svg", "docs/er-v1.svg"])
         self.assertEqual(er_global["revisions"][0]["note"], "新增演进历史表")
@@ -303,14 +304,14 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         for route in ("/api/artifacts/update", "/api/artifacts/freshness", "/api/artifacts/promote"):
             self.assertEqual(request(route, b"{}")[0], 403)
 
-        # Create two global artifacts
+        # Create two global artifacts (English alias -> Chinese preset, plus custom tag)
         status, _, body = request(
             "/api/artifacts",
             json.dumps({
                 "target": "task",
                 "location": "docs/arch-v1.svg",
                 "title": "架构图",
-                "category": "architecture",
+                "category": "设计",
                 "summary": "初始版本",
                 "node": "N-01",
             }),
@@ -326,6 +327,8 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         )
         self.assertEqual(status, 200, body)
         a2 = json.loads(body)["id"]
+        art2_init = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a2)
+        self.assertEqual(art2_init["category"], "规范")
 
         # Duplicate location on update returns 409 Conflict
         status, _, _ = request(
@@ -392,14 +395,15 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         bad_rev_id = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_bad)["revisions"][0]["id"]
         self.assertEqual(request(f"/api/artifacts/{a_bad}/raw?rev={bad_rev_id}")[0], 403)
 
-        # Promote node artifact via HTTP API (invalid category rejects atomically before mutating target)
+        # Promote node artifact via HTTP API (overlong/multiline category rejects atomically before mutating target)
         node_art = self.cli("artifact", "add", "N-01", "docs/arch-v1.svg")
-        status, _, _ = request(
-            "/api/artifacts/promote",
-            json.dumps({"id": node_art, "target": a2, "category": "invalid_cat"}),
-            **headers,
-        )
-        self.assertEqual(status, 400)
+        for bad_cat in ("a" * 33, "线1\n线2"):
+            status, _, _ = request(
+                "/api/artifacts/promote",
+                json.dumps({"id": node_art, "target": a2, "category": bad_cat}),
+                **headers,
+            )
+            self.assertEqual(status, 400)
         art2_after_fail = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a2)
         self.assertEqual(art2_after_fail["location"], "docs/conv.md")
 

@@ -1,30 +1,15 @@
-"""Local HTTP server for the Inkloop Web UI and JSON API."""
-from contextlib import closing
+"""Object-oriented local HTTP server for the Inkloop Web UI and JSON API."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
 import sqlite3
-
-from .db import connect
-from .files import FilePreviewError, inspect_artifact, read_artifact_content
-from .models import (
-    ACTIONS,
-    Conflict,
-    add_stage,
-    attach,
-    bind_requirement,
-    change_comment,
-    create_requirement,
-    delete_node,
-    detach,
-    get_artifact,
-    post,
-    reject_node,
-    snapshot,
-    update_node,
-)
 from urllib.parse import parse_qs, urlsplit
+
+from .db import Database
+from .domain import CommentAction, InkloopError, NotFoundError, ValidationError
+from .files import ArtifactFileService
+from .models import TaskService
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {
@@ -32,6 +17,7 @@ ASSETS = {
     "/style.css": ("style.css", "text/css"),
     "/js/main.js": ("js/main.js", "text/javascript"),
     "/js/api.js": ("js/api.js", "text/javascript"),
+    "/js/store.js": ("js/store.js", "text/javascript"),
     "/js/canvas.js": ("js/canvas.js", "text/javascript"),
     "/js/panel.js": ("js/panel.js", "text/javascript"),
     "/js/dialogs.js": ("js/dialogs.js", "text/javascript"),
@@ -40,172 +26,215 @@ ASSETS = {
     "/vendor/marked.esm.js": ("vendor/marked.esm.js", "text/javascript"),
     "/vendor/purify.es.mjs": ("vendor/purify.es.mjs", "text/javascript"),
 }
-POST_ROUTES = (
-    "/api/comments",
-    "/api/requirements",
-    "/api/requirements/stage",
-    "/api/nodes/update",
-    "/api/nodes/delete",
-    "/api/nodes/bind",
-    "/api/nodes/unbind",
-    "/api/nodes/reject",
-    "/api/artifacts",
-    "/api/artifacts/remove",
-)
 APP_CSP = (
     "default-src 'self'; img-src 'self' blob:; frame-src 'self'; "
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 
 
-def _artifact_route(route_path):
-    parts = route_path.strip("/").split("/")
-    if len(parts) == 4 and parts[0] == "api" and parts[1] == "artifacts" and parts[3] in ("meta", "raw"):
-        return parts[2], parts[3]
-    return None, None
+def _require_revision(data: dict, message: str) -> int:
+    revision = data.get("revision")
+    if type(revision) is not int:
+        raise ValidationError(message)
+    return revision
 
 
-def server(path, port):
-    token = secrets.token_urlsafe(24)
-    project_root = Path(path).resolve().parent.parent
+class InkloopRequestHandler(BaseHTTPRequestHandler):
+    """HTTP request handler delegating routing and domain execution to InkloopServer."""
 
-    class Handler(BaseHTTPRequestHandler):
-        def send_data(self, data, mime="application/json", code=200):
-            if not isinstance(data, bytes):
-                data = json.dumps(data, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", APP_CSP)
-            self.end_headers()
-            self.wfile.write(data)
+    def send_data(self, data, mime: str = "application/json", code: int = 200) -> None:
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", APP_CSP)
+        self.end_headers()
+        self.wfile.write(data)
 
-        def send_raw(self, data, content_type, csp, disposition=None, code=200):
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", csp)
-            if disposition:
-                self.send_header("Content-Disposition", disposition)
-            self.end_headers()
-            self.wfile.write(data)
+    def send_raw(self, data: bytes, content_type: str, csp: str, disposition=None, code: int = 200) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", csp)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
+        self.end_headers()
+        self.wfile.write(data)
 
-        def local(self):
-            return self.headers.get("Host") in (
-                f"127.0.0.1:{self.server.server_port}",
-                f"localhost:{self.server.server_port}",
+    def _is_local_host(self) -> bool:
+        port = self.server.server_port
+        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _read_json_body(self) -> dict:
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= 65536:
+            raise ValidationError("请求大小无效")
+        data = json.loads(self.rfile.read(size))
+        if not isinstance(data, dict):
+            raise ValidationError("请求无效")
+        return data
+
+    def do_GET(self) -> None:
+        if not self._is_local_host():
+            return self.send_error(403)
+        self.server.app.dispatch_get(self)
+
+    def do_POST(self) -> None:
+        app = self.server.app
+        if not self._is_local_host() or self.headers.get("X-Inkloop") != app.token:
+            return self.send_error(403)
+        app.dispatch_post(self)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+class InkloopServer:
+    """Owns the local HTTP server, CSRF token, routing table, and domain services."""
+
+    def __init__(self, db_path, port: int = 7842, web_dir: Path = WEB):
+        self.db = Database(db_path)
+        self.service = TaskService(self.db)
+        self.files = ArtifactFileService(self.db.project_root)
+        self.port = port
+        self.web_dir = Path(web_dir)
+        self.token = secrets.token_urlsafe(24)
+        self._post_routes = {
+            "/api/artifacts": self._post_artifact_attach,
+            "/api/artifacts/remove": self._post_artifact_remove,
+            "/api/requirements": self._post_requirement_create,
+            "/api/requirements/stage": self._post_requirement_stage,
+            "/api/nodes/update": self._post_node_update,
+            "/api/nodes/delete": self._post_node_delete,
+            "/api/nodes/bind": self._post_node_bind,
+            "/api/nodes/unbind": self._post_node_unbind,
+            "/api/nodes/reject": self._post_node_reject,
+            "/api/comments": self._post_comment_create,
+        }
+        for action in CommentAction:
+            self._post_routes[f"/api/comments/{action.value}"] = (
+                lambda data, act=action.value: self._post_comment_action(act, data)
             )
 
-        def do_GET(self):
-            if not self.local():
-                return self.send_error(403)
-            parsed = urlsplit(self.path)
-            route = parsed.path
-            if route == "/api/task":
-                with closing(connect(path)) as db:
-                    return self.send_data(dict(snapshot(db), token=token))
-            if route in ASSETS:
-                name, mime = ASSETS[route]
-                return self.send_data((WEB / name).read_bytes(), mime)
-            ref, action = _artifact_route(route)
-            if ref:
-                try:
-                    with closing(connect(path)) as db:
-                        artifact = get_artifact(db, ref)
-                    if not artifact:
-                        return self.send_data({"error": "产物不存在"}, code=404)
-                    if action == "meta":
-                        return self.send_data(inspect_artifact(project_root, artifact))
-                    query = parse_qs(parsed.query)
-                    download = query.get("download", ["0"])[0] == "1"
-                    data, content_type, csp, disposition = read_artifact_content(
-                        project_root, artifact, download=download
-                    )
-                    return self.send_raw(data, content_type, csp, disposition)
-                except FilePreviewError as exc:
-                    return self.send_data({"error": str(exc)}, code=exc.status_code)
-                except ValueError as exc:
-                    return self.send_data({"error": str(exc)}, code=400)
-            self.send_error(404)
+    @staticmethod
+    def _parse_artifact_route(route_path: str):
+        parts = route_path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "artifacts" and parts[3] in ("meta", "raw"):
+            return parts[2], parts[3]
+        return None, None
 
-        def do_POST(self):
-            if not self.local() or self.headers.get("X-Inkloop") != token:
-                return self.send_error(403)
-            action = self.path.rsplit("/", 1)[-1]
-            if self.path not in POST_ROUTES and not (
-                action in ACTIONS and self.path == "/api/comments/" + action
-            ):
-                return self.send_error(404)
+    def dispatch_get(self, handler: InkloopRequestHandler) -> None:
+        parsed = urlsplit(handler.path)
+        route = parsed.path
+        if route == "/api/task":
+            payload = self.service.snapshot().to_dict()
+            payload["token"] = self.token
+            return handler.send_data(payload)
+        if route in ASSETS:
+            name, mime = ASSETS[route]
+            return handler.send_data((self.web_dir / name).read_bytes(), mime)
+        ref, action = self._parse_artifact_route(route)
+        if ref:
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 65536:
-                    raise ValueError("请求大小无效")
-                data = json.loads(self.rfile.read(size))
-                if not isinstance(data, dict):
-                    raise ValueError("请求无效")
-                with closing(connect(path)) as db:
-                    if self.path == "/api/artifacts":
-                        ref = attach(db, data.get("target"), data.get("location"))
-                        return self.send_data({"id": ref})
-                    if self.path == "/api/artifacts/remove":
-                        return self.send_data({"id": detach(db, data.get("id"))})
-                    if self.path == "/api/requirements":
-                        result = create_requirement(db, data.get("title"), data.get("body", ""))
-                        return self.send_data(result, code=201)
-                    if self.path == "/api/requirements/stage":
-                        result = add_stage(
-                            db,
-                            data.get("requirement"),
-                            data.get("kind"),
-                            data.get("title"),
-                            data.get("body", ""),
-                        )
-                        return self.send_data(result, code=201)
-                    if self.path == "/api/nodes/update":
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        fields = {k: data[k] for k in ("title", "body", "status") if k in data}
-                        update_node(db, data.get("id"), fields, data["revision"])
-                        return self.send_data({"id": data["id"]})
-                    if self.path == "/api/nodes/delete":
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        removed = delete_node(db, data.get("id"), data["revision"])
-                        return self.send_data({"id": data["id"], "deleted": removed})
-                    if self.path in ("/api/nodes/bind", "/api/nodes/unbind"):
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        result = bind_requirement(
-                            db, data.get("id"), self.path.endswith("/bind"), data["revision"]
-                        )
-                        return self.send_data(result)
-                    if self.path == "/api/nodes/reject":
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少节点版本")
-                        rejected = reject_node(
-                            db, data.get("id"), data.get("reason", ""), data["revision"]
-                        )
-                        return self.send_data({"id": data["id"], "rejected": rejected})
-                    if action == "comments":
-                        ref = post(db, data.get("node"), data.get("body"))
-                    else:
-                        ref = data.get("id")
-                        if type(data.get("revision")) is not int:
-                            raise ValueError("缺少评论版本")
-                        change_comment(db, action, ref, data.get("body"), data["revision"])
-                self.send_data({"id": ref}, code=201 if action == "comments" else 200)
-            except Conflict as exc:
-                self.send_data({"error": str(exc)}, code=409)
+                artifact = self.service.artifacts.get(ref)
+                if not artifact:
+                    raise NotFoundError("产物不存在")
+                if action == "meta":
+                    return handler.send_data(self.files.inspect(artifact).to_dict())
+                download = parse_qs(parsed.query).get("download", ["0"])[0] == "1"
+                content = self.files.read(artifact, download=download)
+                return handler.send_raw(content.data, content.content_type, content.csp, content.disposition)
+            except InkloopError as exc:
+                return handler.send_data({"error": str(exc)}, code=exc.status_code)
             except ValueError as exc:
-                self.send_data({"error": str(exc)}, code=400)
-            except sqlite3.Error:
-                self.send_data({"error": "保存失败，请稍后重试"}, code=503)
+                return handler.send_data({"error": str(exc)}, code=400)
+        handler.send_error(404)
 
-        def log_message(self, *args):
-            pass
+    def dispatch_post(self, handler: InkloopRequestHandler) -> None:
+        endpoint = self._post_routes.get(handler.path)
+        if endpoint is None:
+            return handler.send_error(404)
+        try:
+            data = handler._read_json_body()
+            payload, status_code = endpoint(data)
+            handler.send_data(payload, code=status_code)
+        except InkloopError as exc:
+            handler.send_data({"error": str(exc)}, code=exc.status_code)
+        except ValueError as exc:
+            handler.send_data({"error": str(exc)}, code=400)
+        except sqlite3.Error:
+            handler.send_data({"error": "保存失败，请稍后重试"}, code=503)
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    def _post_artifact_attach(self, data: dict):
+        return {"id": self.service.artifacts.attach(data.get("target"), data.get("location"))}, 200
+
+    def _post_artifact_remove(self, data: dict):
+        return {"id": self.service.artifacts.detach(data.get("id"))}, 200
+
+    def _post_requirement_create(self, data: dict):
+        return self.service.requirements.create_requirement(data.get("title"), data.get("body", "")), 201
+
+    def _post_requirement_stage(self, data: dict):
+        result = self.service.requirements.add_stage(
+            data.get("requirement"),
+            data.get("kind"),
+            data.get("title"),
+            data.get("body", ""),
+        )
+        return result, 201
+
+    def _post_node_update(self, data: dict):
+        rev = _require_revision(data, "缺少节点版本")
+        fields = {k: data[k] for k in ("title", "body", "status") if k in data}
+        self.service.update_node(data.get("id"), fields, rev)
+        return {"id": data["id"]}, 200
+
+    def _post_node_delete(self, data: dict):
+        rev = _require_revision(data, "缺少节点版本")
+        expected_deleted = data["expected_deleted"] if "expected_deleted" in data else None
+        if "expected_deleted" in data and expected_deleted is None:
+            raise ValidationError("待删除节点范围无效")
+        removed = self.service.delete_node(data.get("id"), rev, expected_deleted)
+        return {"id": data["id"], "deleted": removed}, 200
+
+    def _post_node_bind(self, data: dict):
+        rev = _require_revision(data, "缺少节点版本")
+        return self.service.requirements.bind(data.get("id"), True, rev), 200
+
+    def _post_node_unbind(self, data: dict):
+        rev = _require_revision(data, "缺少节点版本")
+        return self.service.requirements.bind(data.get("id"), False, rev), 200
+
+    def _post_node_reject(self, data: dict):
+        rev = _require_revision(data, "缺少节点版本")
+        rejected = self.service.requirements.reject(data.get("id"), data.get("reason", ""), rev)
+        return {"id": data["id"], "rejected": rejected}, 200
+
+    def _post_comment_create(self, data: dict):
+        return {"id": self.service.comments.post_comment(data.get("node"), data.get("body"))}, 201
+
+    def _post_comment_action(self, action: str, data: dict):
+        rev = _require_revision(data, "缺少评论版本")
+        ref = data.get("id")
+        self.service.comments.apply_action(action, ref, data.get("body"), rev)
+        return {"id": ref}, 200
+
+    def build_http_server(self) -> ThreadingHTTPServer:
+        httpd = ThreadingHTTPServer(("127.0.0.1", self.port), InkloopRequestHandler)
+        httpd.app = self
+        return httpd
+
+    def serve_forever(self) -> None:
+        with self.build_http_server() as httpd:
+            print(f"Inkloop · http://127.0.0.1:{httpd.server_port}/", flush=True)
+            httpd.serve_forever()
+
+
+def server(path, port: int = 7842) -> ThreadingHTTPServer:
+    """Compatibility factory returning a configured ThreadingHTTPServer instance."""
+    return InkloopServer(path, port).build_http_server()

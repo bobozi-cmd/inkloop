@@ -1,176 +1,216 @@
-"""Command-line interface and text display for Inkloop."""
+"""Object-oriented command-line interface and snapshot formatter for Inkloop."""
 import argparse
-from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
 
-from .db import connect, initialize
-from .models import (
-    ACTIONS,
-    STAGE_DEFAULTS,
-    STAGES,
-    STATUS,
-    add_stage,
-    attach,
-    bind_requirement,
-    change_comment,
-    clean,
-    create_requirement,
-    delete_node,
-    detach,
-    key,
-    post,
-    reject_node,
-    restore_node,
-    snapshot,
-    update_node,
-)
-from .server import server
+from .db import Database
+from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
+from .models import TaskService
+from .server import InkloopServer
 
 
-def display_artifacts(owner):
-    for item in owner.get("artifacts", []):
-        print("  产物", item["id"], item["location"])
+class TaskFormatter:
+    """Formats a TaskSnapshot for human terminal output or structured JSON."""
+
+    @staticmethod
+    def _artifact_lines(artifacts: list) -> list:
+        return [f"  产物 {item.id} {item.location}" for item in artifacts]
+
+    def format_text(self, snap: TaskSnapshot) -> str:
+        lines = [
+            f"{snap.title} \n{snap.goal}",
+            "待回复: " + (", ".join(snap.pending) or "无"),
+            *self._artifact_lines(snap.artifacts),
+        ]
+        for node in snap.nodes:
+            stage = node.kind.label
+            if node.parent_id:
+                stage += f" ← {node.parent_id}"
+            elif node.kind == NodeKind.REQUEST and node.bound:
+                stage += " · 已纳入任务"
+            prefix = f" {stage}" if stage else ""
+            lines.append(f"\n{node.id}{prefix} [{node.status.label}] {node.title}")
+            if node.body:
+                lines.append("  " + node.body)
+            lines.extend(self._artifact_lines(node.artifacts))
+            for comment in node.comments:
+                lines.append(f"  {comment.id} [{comment.state_label}] 用户评论 {comment.created}: {comment.body}")
+                for reply in comment.replies:
+                    lines.append(f"    AI 回复 {reply.created}: {reply.body}")
+        return "\n".join(lines)
+
+    def format_json(self, snap: TaskSnapshot) -> str:
+        return json.dumps(snap.to_dict(), ensure_ascii=False, indent=2)
 
 
-def display(task):
-    print(task["title"], "\n" + task["goal"])
-    print("待回复:", ", ".join(task["pending"]) or "无")
-    display_artifacts(task)
-    for n in task["nodes"]:
-        stage = STAGES.get(n["kind"], "")
-        if n["parent_id"]:
-            stage += f" ← {n['parent_id']}"
-        elif n["kind"] == "request" and n["bound"]:
-            stage += " · 已纳入任务"
-        prefix = f" {stage}" if stage else ""
-        print(f"\n{n['id']}{prefix} [{STATUS[n['status']]}] {n['title']}")
-        if n["body"]:
-            print("  " + n["body"])
-        display_artifacts(n)
-        for c in n["comments"]:
-            state = "已解决" if c["resolved"] else ("待回复" if c["pending"] else "已回复")
-            if c["edited"]:
-                state += " · 已编辑"
-            print(f"  {c['id']} [{state}] 用户评论 {c['created']}: {c['body']}")
-            for r in c["replies"]:
-                print(f"    AI 回复 {r['created']}: {r['body']}")
+class InkloopCLI:
+    """Parses CLI commands and dispatches them to Inkloop domain services."""
 
+    def __init__(self, formatter: TaskFormatter = None):
+        self.formatter = formatter or TaskFormatter()
+        self.parser = self.build_parser()
+        self._commands = {
+            "show": self._cmd_show,
+            "artifact": self._cmd_artifact,
+            "add": self._cmd_add,
+            "requirement": self._cmd_requirement,
+            "stage": self._cmd_stage,
+            "bind": self._cmd_bind,
+            "unbind": self._cmd_unbind,
+            "reject": self._cmd_reject,
+            "update": self._cmd_update,
+            "comment": self._cmd_comment,
+            "reply": self._cmd_reply,
+        }
+        for action in CommentAction:
+            self._commands[action.value] = self._cmd_action
 
-def build_parser():
-    p = argparse.ArgumentParser(prog="inkloop", description="Inkloop · 回笺")
-    p.add_argument("--project", type=Path, default=Path.cwd(), help="项目目录，默认当前目录")
-    sub = p.add_subparsers(dest="command", required=True)
-    init = sub.add_parser("init", help="初始化当前任务")
-    init.add_argument("title")
-    init.add_argument("--goal", default="")
-    add = sub.add_parser("add", help="添加任务节点")
-    add.add_argument("title")
-    add.add_argument("--body", default="")
-    add.add_argument("--status", choices=STATUS, default="todo")
-    req = sub.add_parser("requirement", help="新建独立需求节点")
-    req.add_argument("title")
-    req.add_argument("--body", default="")
-    req.add_argument("--json", action="store_true")
-    stage = sub.add_parser("stage", help="为需求或任务节点逐步添加设计或实现阶段")
-    stage.add_argument("requirement", metavar="N-01")
-    stage.add_argument("kind", choices=tuple(STAGE_DEFAULTS))
-    stage.add_argument("--title")
-    stage.add_argument("--body", default="")
-    stage.add_argument("--status", choices=("todo", "active", "done", "blocked"), default="todo")
-    stage.add_argument("--json", action="store_true")
-    sub.add_parser("bind", help="将已有设计的需求纳入当前任务").add_argument("node", metavar="N-01")
-    sub.add_parser("unbind", help="将需求移出当前任务").add_argument("node", metavar="N-01")
-    rej = sub.add_parser("reject", help="否决需求或当前设计")
-    rej.add_argument("node", metavar="N-01")
-    rej.add_argument("--reason", default="")
-    update = sub.add_parser("update", help="更新节点")
-    update.add_argument("node")
-    update.add_argument("--title")
-    update.add_argument("--body")
-    update.add_argument("--status", choices=STATUS)
-    sub.add_parser("show", help="读取任务、评论和回复").add_argument("--json", action="store_true")
-    for name, help_text in [("comment", "给节点写评论"), ("reply", "回复评论")]:
-        cmd = sub.add_parser(name, help=help_text)
-        cmd.add_argument("ref", metavar="N-01" if name == "comment" else "C-01")
-        cmd.add_argument("body")
-    for name, help_text in ACTIONS.items():
-        cmd = sub.add_parser(name, help=help_text)
-        cmd.add_argument("ref", metavar="C-01|N-01" if name in ("delete", "restore", "reopen") else "C-01")
-        if name == "edit":
+    def build_parser(self) -> argparse.ArgumentParser:
+        p = argparse.ArgumentParser(prog="inkloop", description="Inkloop · 回笺")
+        p.add_argument("--project", type=Path, default=Path.cwd(), help="项目目录，默认当前目录")
+        sub = p.add_subparsers(dest="command", required=True)
+
+        init = sub.add_parser("init", help="初始化当前任务")
+        init.add_argument("title")
+        init.add_argument("--goal", default="")
+
+        add = sub.add_parser("add", help="添加任务节点")
+        add.add_argument("title")
+        add.add_argument("--body", default="")
+        add.add_argument("--status", choices=NodeStatus.choices(), default=NodeStatus.TODO.value)
+
+        req = sub.add_parser("requirement", help="新建独立需求节点")
+        req.add_argument("title")
+        req.add_argument("--body", default="")
+        req.add_argument("--json", action="store_true")
+
+        stage = sub.add_parser("stage", help="为需求或任务节点逐步添加设计或实现阶段")
+        stage.add_argument("requirement", metavar="N-01")
+        stage.add_argument("kind", choices=NodeKind.stage_choices())
+        stage.add_argument("--title")
+        stage.add_argument("--body", default="")
+        stage.add_argument("--status", choices=NodeStatus.stage_choices(), default=NodeStatus.TODO.value)
+        stage.add_argument("--json", action="store_true")
+
+        sub.add_parser("bind", help="将已有设计的需求纳入当前任务").add_argument("node", metavar="N-01")
+        sub.add_parser("unbind", help="将需求移出当前任务").add_argument("node", metavar="N-01")
+
+        rej = sub.add_parser("reject", help="否决需求或当前设计")
+        rej.add_argument("node", metavar="N-01")
+        rej.add_argument("--reason", default="")
+
+        update = sub.add_parser("update", help="更新节点")
+        update.add_argument("node")
+        update.add_argument("--title")
+        update.add_argument("--body")
+        update.add_argument("--status", choices=NodeStatus.choices())
+
+        sub.add_parser("show", help="读取任务、评论和回复").add_argument("--json", action="store_true")
+
+        for name, help_text in [("comment", "给节点写评论"), ("reply", "回复评论")]:
+            cmd = sub.add_parser(name, help=help_text)
+            cmd.add_argument("ref", metavar="N-01" if name == "comment" else "C-01")
             cmd.add_argument("body")
-    sub.add_parser("serve", help="启动本地 Web UI").add_argument("--port", type=int, default=7842)
-    artifacts = sub.add_parser("artifact", help="关联或移除任务、节点的产物").add_subparsers(
-        dest="action", required=True
-    )
-    link = artifacts.add_parser("add", help="关联文件路径或网址")
-    link.add_argument("target", metavar="task|N-01")
-    link.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
-    artifacts.add_parser("remove", help="仅解除关联").add_argument("ref", metavar="A-01")
-    return p
+
+        for action in CommentAction:
+            cmd = sub.add_parser(action.value, help=action.label)
+            cmd.add_argument(
+                "ref",
+                metavar="C-01|N-01" if action in (CommentAction.DELETE, CommentAction.RESTORE, CommentAction.REOPEN) else "C-01",
+            )
+            if action == CommentAction.EDIT:
+                cmd.add_argument("body")
+
+        sub.add_parser("serve", help="启动本地 Web UI").add_argument("--port", type=int, default=7842)
+
+        artifacts = sub.add_parser("artifact", help="关联或移除任务、节点的产物").add_subparsers(
+            dest="action", required=True
+        )
+        link = artifacts.add_parser("add", help="关联文件路径或网址")
+        link.add_argument("target", metavar="task|N-01")
+        link.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
+        artifacts.add_parser("remove", help="仅解除关联").add_argument("ref", metavar="A-01")
+        return p
+
+    def _cmd_show(self, service: TaskService, args) -> None:
+        snap = service.snapshot()
+        print(self.formatter.format_json(snap) if args.json else self.formatter.format_text(snap))
+
+    def _cmd_artifact(self, service: TaskService, args) -> None:
+        if args.action == "add":
+            print(service.artifacts.attach(args.target, args.location))
+        else:
+            print(service.artifacts.detach(args.ref))
+
+    def _cmd_add(self, service: TaskService, args) -> None:
+        print(service.add_node(args.title, args.body, args.status))
+
+    def _cmd_requirement(self, service: TaskService, args) -> None:
+        result = service.requirements.create_requirement(args.title, args.body)
+        print(json.dumps(result, ensure_ascii=False) if args.json else result["id"])
+
+    def _cmd_stage(self, service: TaskService, args) -> None:
+        result = service.requirements.add_stage(args.requirement, args.kind, args.title, args.body, args.status)
+        print(json.dumps(result, ensure_ascii=False) if args.json else result["id"])
+
+    def _cmd_bind(self, service: TaskService, args) -> None:
+        print(service.requirements.bind(args.node, True)["id"])
+
+    def _cmd_unbind(self, service: TaskService, args) -> None:
+        print(service.requirements.bind(args.node, False)["id"])
+
+    def _cmd_reject(self, service: TaskService, args) -> None:
+        print(" ".join(service.requirements.reject(args.node, args.reason)))
+
+    def _cmd_update(self, service: TaskService, args) -> None:
+        fields = {k: v for k, v in vars(args).items() if k in ("title", "body", "status") and v is not None}
+        service.update_node(args.node, fields)
+        print(args.node)
+
+    def _cmd_comment(self, service: TaskService, args) -> None:
+        print(service.comments.post_comment(args.ref, args.body))
+
+    def _cmd_reply(self, service: TaskService, args) -> None:
+        print(service.comments.post_reply(args.ref, args.body))
+
+    def _cmd_action(self, service: TaskService, args) -> None:
+        if args.ref.startswith("N-"):
+            if args.command == CommentAction.REOPEN.value:
+                service.update_node(args.ref, {"status": NodeStatus.TODO.value})
+                print(args.ref)
+                return
+            if args.command == CommentAction.DELETE.value:
+                print(" ".join(service.delete_node(args.ref)))
+                return
+            if args.command == CommentAction.RESTORE.value:
+                print(service.restore_node(args.ref))
+                return
+        service.comments.apply_action(args.command, args.ref, getattr(args, "body", None))
+        print(args.ref)
+
+    def run(self, argv=None) -> None:
+        args = self.parser.parse_args(argv)
+        db = Database(args.project.resolve() / ".inkloop" / "task.db")
+        try:
+            if args.command == "init":
+                db.initialize(args.title, args.goal)
+                print("已创建任务", args.title)
+                return
+            if not db.exists():
+                raise ValidationError("请先运行 inkloop init 任务名称")
+            if args.command == "serve":
+                if not 0 <= args.port <= 65535:
+                    raise ValidationError("端口无效")
+                InkloopServer(db.path, args.port).serve_forever()
+                return
+            service = TaskService(db)
+            self._commands[args.command](service, args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self.parser.error(str(exc))
+        except KeyboardInterrupt:
+            pass
 
 
-def main():
-    p = build_parser()
-    a = p.parse_args()
-    path = a.project.resolve() / ".inkloop" / "task.db"
-    try:
-        if a.command == "init":
-            initialize(path, a.title, a.goal)
-            print("已创建任务", a.title)
-            return
-        if not path.is_file():
-            raise ValueError("请先运行 inkloop init 任务名称")
-        if a.command == "serve":
-            if not 0 <= a.port <= 65535:
-                raise ValueError("端口无效")
-            with server(path, a.port) as http:
-                print(f"Inkloop · http://127.0.0.1:{http.server_port}/", flush=True)
-                http.serve_forever()
-            return
-        with closing(connect(path)) as db, db:
-            if a.command == "show":
-                task = snapshot(db)
-                if a.json:
-                    print(json.dumps(task, ensure_ascii=False, indent=2))
-                else:
-                    display(task)
-            elif a.command == "artifact":
-                print(attach(db, a.target, a.location) if a.action == "add" else detach(db, a.ref))
-            elif a.command == "add":
-                row = db.execute("INSERT INTO node(title,body,status) VALUES(?,?,?)",
-                                 (clean(a.title, 160), a.body.strip(), a.status))
-                print(key("N", row.lastrowid))
-            elif a.command == "requirement":
-                result = create_requirement(db, a.title, a.body)
-                print(json.dumps(result, ensure_ascii=False) if a.json else result["id"])
-            elif a.command == "stage":
-                result = add_stage(db, a.requirement, a.kind, a.title, a.body, a.status)
-                print(json.dumps(result, ensure_ascii=False) if a.json else result["id"])
-            elif a.command in ("bind", "unbind"):
-                result = bind_requirement(db, a.node, a.command == "bind")
-                print(result["id"])
-            elif a.command == "reject":
-                print(" ".join(reject_node(db, a.node, a.reason)))
-            elif a.command == "update":
-                fields = {k: v for k, v in vars(a).items() if k in ("title", "body", "status") and v is not None}
-                update_node(db, a.node, fields)
-                print(a.node)
-            elif a.command == "reopen" and a.ref.startswith("N-"):
-                update_node(db, a.ref, {"status": "todo"})
-                print(a.ref)
-            elif a.command in ("delete", "restore") and a.ref.startswith("N-"):
-                if a.command == "delete":
-                    print(" ".join(delete_node(db, a.ref)))
-                else:
-                    print(restore_node(db, a.ref))
-            elif a.command in ACTIONS:
-                change_comment(db, a.command, a.ref, getattr(a, "body", None))
-                print(a.ref)
-            else:
-                print(post(db, a.ref, a.body, a.command == "reply"))
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        p.error(str(exc))
-    except KeyboardInterrupt:
-        pass
+def main(argv=None) -> None:
+    InkloopCLI().run(argv)

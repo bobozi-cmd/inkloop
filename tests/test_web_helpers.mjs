@@ -1,26 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  collectImageArtifactMap,
-  isImagePath,
-  isSafeHref,
-  normalizeRelativePath,
-} from "../src/inkloop/web/js/markdown.js";
+import { ApiClient } from "../src/inkloop/web/js/api.js";
+import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
+import { TaskStore } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
 
-test("normalizeRelativePath resolves project-relative and basePath-relative paths safely", () => {
-  assert.equal(normalizeRelativePath("docs/arch.svg"), "docs/arch.svg");
-  assert.equal(normalizeRelativePath("./docs/arch.svg?v=1#top"), "docs/arch.svg");
-  assert.equal(normalizeRelativePath("./img.png", "docs/design/spec.md"), "docs/design/img.png");
-  assert.equal(normalizeRelativePath("../architecture/n01.svg", "docs/design/spec.md"), "docs/architecture/n01.svg");
-  assert.equal(normalizeRelativePath("../../etc/passwd", "docs/spec.md"), null);
-  assert.equal(normalizeRelativePath("/etc/passwd"), null);
-  assert.equal(normalizeRelativePath("https://example.com/a.png"), null);
-  assert.equal(normalizeRelativePath("javascript:alert(1)"), null);
+test("MarkdownRenderer.normalizePath resolves project-relative and basePath-relative paths safely", () => {
+  assert.equal(MarkdownRenderer.normalizePath("docs/arch.svg"), "docs/arch.svg");
+  assert.equal(MarkdownRenderer.normalizePath("./docs/arch.svg?v=1#top"), "docs/arch.svg");
+  assert.equal(MarkdownRenderer.normalizePath("./img.png", "docs/design/spec.md"), "docs/design/img.png");
+  assert.equal(
+    MarkdownRenderer.normalizePath("../architecture/n01.svg", "docs/design/spec.md"),
+    "docs/architecture/n01.svg"
+  );
+  assert.equal(MarkdownRenderer.normalizePath("../../etc/passwd", "docs/spec.md"), null);
+  assert.equal(MarkdownRenderer.normalizePath("/etc/passwd"), null);
+  assert.equal(MarkdownRenderer.normalizePath("https://example.com/a.png"), null);
+  assert.equal(MarkdownRenderer.normalizePath("javascript:alert(1)"), null);
 });
 
-test("collectImageArtifactMap indexes only attached image artifacts", () => {
+test("MarkdownRenderer.collectImageArtifacts indexes only attached image artifacts", () => {
   const task = {
     artifacts: [
       { id: "A-01", location: "docs/arch.svg" },
@@ -34,25 +34,179 @@ test("collectImageArtifactMap indexes only attached image artifacts", () => {
       },
     ],
   };
-  const map = collectImageArtifactMap(task);
+  const map = MarkdownRenderer.collectImageArtifacts(task);
   assert.equal(map.get("docs/arch.svg")?.id, "A-01");
   assert.equal(map.get("assets/screen.png")?.id, "A-04");
   assert.equal(map.has("docs/design.md"), false);
   assert.equal(map.size, 2);
 });
 
-test("isSafeHref and isImagePath reject dangerous schemes", () => {
-  assert.equal(isSafeHref("https://github.com/bobozi-cmd/inkloop"), true);
-  assert.equal(isSafeHref("http://127.0.0.1:7842/"), true);
-  assert.equal(isSafeHref("mailto:dev@example.com"), true);
-  assert.equal(isSafeHref("#section-1"), true);
-  assert.equal(isSafeHref("javascript:alert(1)"), false);
-  assert.equal(isSafeHref("data:text/html,<script>alert(1)</script>"), false);
-  assert.equal(isSafeHref("vbscript:msgbox(1)"), false);
+test("MarkdownRenderer.isSafeHref and isImagePath reject dangerous schemes", () => {
+  assert.equal(MarkdownRenderer.isSafeHref("https://github.com/bobozi-cmd/inkloop"), true);
+  assert.equal(MarkdownRenderer.isSafeHref("http://127.0.0.1:7842/"), true);
+  assert.equal(MarkdownRenderer.isSafeHref("mailto:dev@example.com"), true);
+  assert.equal(MarkdownRenderer.isSafeHref("#section-1"), true);
+  assert.equal(MarkdownRenderer.isSafeHref("javascript:alert(1)"), false);
+  assert.equal(MarkdownRenderer.isSafeHref("data:text/html,<script>alert(1)</script>"), false);
+  assert.equal(MarkdownRenderer.isSafeHref("vbscript:msgbox(1)"), false);
 
-  assert.equal(isImagePath("docs/diagram.SVG"), true);
-  assert.equal(isImagePath("docs/notes.md"), false);
-  assert.equal(isImagePath("https://example.com/a.png"), false);
+  assert.equal(MarkdownRenderer.isImagePath("docs/diagram.SVG"), true);
+  assert.equal(MarkdownRenderer.isImagePath("docs/notes.md"), false);
+  assert.equal(MarkdownRenderer.isImagePath("https://example.com/a.png"), false);
+});
+
+test("TaskStore groups requirement chains, computes bound progress, and preserves drafts", () => {
+  const store = new TaskStore({ selectedId: "N-01" });
+  const task = {
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Base", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Req", status: "active", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-03", title: "Des", status: "done", kind: "design", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-04", title: "Imp", status: "active", kind: "implementation", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-05", title: "Idea", status: "todo", kind: "request", requirement_id: "N-05", bound: false, comments: [] },
+    ],
+  };
+  let notified = 0;
+  store.subscribe(() => notified++);
+  store.setTask(task);
+  assert.equal(notified, 1);
+  assert.equal(store.previousRaw, null);
+  store.commitSnapshot(JSON.stringify(task));
+  assert.equal(store.previousRaw, JSON.stringify(task));
+
+  const groups = store.getGroups();
+  assert.deepEqual(
+    groups.get("N-02").map(n => n.id),
+    ["N-02", "N-03", "N-04"]
+  );
+  assert.deepEqual(store.getBoundProgress(groups), { done: 1, total: 2 });
+
+  assert.equal(store.selectNode("N-02", "draft for N-01"), true);
+  assert.equal(store.getDraft("N-01"), "draft for N-01");
+  assert.equal(store.selectNode("N-02"), false);
+});
+
+test("TaskStore snapshot cache retries same payload if render fails before commitSnapshot", () => {
+  const store = new TaskStore();
+  const raw = JSON.stringify({ title: "Demo", goal: "", artifacts: [], nodes: [] });
+  let attempts = 0;
+  let rendered = false;
+
+  const poll = shouldFail => {
+    if (raw === store.previousRaw) return;
+    const next = JSON.parse(raw);
+    store.setTask(next);
+    try {
+      attempts++;
+      if (shouldFail) throw new Error("boom");
+      rendered = true;
+      store.commitSnapshot(raw);
+    } catch {
+      store.invalidateCache();
+    }
+  };
+
+  poll(true);
+  assert.equal(attempts, 1);
+  assert.equal(rendered, false);
+  assert.equal(store.previousRaw, null);
+
+  poll(false);
+  assert.equal(attempts, 2);
+  assert.equal(rendered, true);
+  assert.equal(store.previousRaw, raw);
+
+  // Subsequent poll with identical payload is skipped once committed.
+  poll(false);
+  assert.equal(attempts, 2);
+});
+
+test("TaskStore.getDeleteCascade matches backend cascade rules including rejected roots", () => {
+  const store = new TaskStore();
+  const req = { id: "N-01", kind: "request", status: "rejected", requirement_id: "N-01", bound: false, comments: [] };
+  const des = { id: "N-02", kind: "design", status: "rejected", requirement_id: "N-01", bound: false, comments: [] };
+  const imp = { id: "N-03", kind: "implementation", status: "rejected", requirement_id: "N-01", bound: false, comments: [] };
+  const activeReq = { id: "N-04", kind: "request", status: "active", requirement_id: "N-04", bound: true, comments: [] };
+  const activeDes = { id: "N-05", kind: "design", status: "done", requirement_id: "N-04", bound: true, comments: [] };
+  const activeImp = { id: "N-06", kind: "implementation", status: "active", requirement_id: "N-04", bound: true, comments: [] };
+  const plain = { id: "N-07", kind: "node", status: "todo", requirement_id: null, bound: true, comments: [] };
+  store.setTask({ title: "Demo", goal: "", artifacts: [], nodes: [req, des, imp, activeReq, activeDes, activeImp, plain] });
+
+  // Deleting a rejected root requirement cascades to ALL downstream stages.
+  assert.deepEqual(
+    store.getDeleteCascade(req).map(n => n.id),
+    ["N-02", "N-03"]
+  );
+  // Deleting a rejected design does NOT cascade.
+  assert.deepEqual(store.getDeleteCascade(des), []);
+  // Deleting an active design cascades to its implementation.
+  assert.deepEqual(
+    store.getDeleteCascade(activeDes).map(n => n.id),
+    ["N-06"]
+  );
+  // Deleting an implementation or plain node has no cascade.
+  assert.deepEqual(store.getDeleteCascade(activeImp), []);
+  assert.deepEqual(store.getDeleteCascade(plain), []);
+});
+
+test("TaskStore.setSaving and setEditing notify subscribers so composer controls stay synced", () => {
+  const store = new TaskStore({ selectedId: "N-01" });
+  const events = [];
+  let expandDisabled = false;
+  store.subscribe((s, reason) => {
+    events.push(`${reason}:${s.saving}:${s.isEditing}`);
+    expandDisabled = s.saving || s.isEditing;
+  });
+
+  store.setSaving(true);
+  assert.equal(expandDisabled, true);
+  store.selectNode("N-02");
+  store.setSaving(false);
+  assert.equal(expandDisabled, false);
+
+  store.setEditing(true);
+  assert.equal(expandDisabled, true);
+  store.setEditing(false);
+  assert.equal(expandDisabled, false);
+  assert.deepEqual(events, [
+    "saving:true:false",
+    "selection:true:false",
+    "saving:false:false",
+    "editing:false:true",
+    "editing:false:false",
+  ]);
+});
+
+test("ApiClient attaches CSRF token header and parses errors", async () => {
+  let captured = null;
+  const client = new ApiClient(async (url, opts) => {
+    captured = { url, opts };
+    return {
+      ok: true,
+      async json() {
+        return { id: "N-01" };
+      },
+    };
+  });
+  client.setToken("secret-token");
+  const res = await client.post("/api/nodes/update", { id: "N-01" });
+  assert.deepEqual(res, { id: "N-01" });
+  assert.equal(captured.opts.headers["X-Inkloop"], "secret-token");
+
+  const conflictClient = new ApiClient(async () => ({
+    ok: false,
+    status: 409,
+    async json() {
+      return { error: "待删除节点范围已变化" };
+    },
+  }));
+  await assert.rejects(
+    () => conflictClient.post("/api/nodes/delete", { id: "N-03", revision: 2, expected_deleted: ["N-03", "N-04"] }),
+    err => err.status === 409 && err.message.includes("范围已变化")
+  );
 });
 
 test("parseDelimited parses CSV and TSV including quotes and multiline cells", () => {

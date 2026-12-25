@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from .db import Database
-from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
+from .domain import ArtifactCategory, CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
 from .server import InkloopServer
 
@@ -15,14 +15,33 @@ class TaskFormatter:
 
     @staticmethod
     def _artifact_lines(artifacts: list) -> list:
-        return [f"  产物 {item.id} {item.location}" for item in artifacts]
+        lines = []
+        for item in artifacts:
+            if item.is_global:
+                tags = []
+                if item.category_label:
+                    tags.append(item.category_label)
+                if item.is_stale:
+                    tags.append("待更新" + (f" · {item.stale_reason}" if item.stale_reason else ""))
+                if item.updated_by_node:
+                    tags.append(f"同步于 {item.updated_by_node}")
+                tag_str = f" [{' | '.join(tags)}]" if tags else ""
+                title_str = f" {item.title}" if item.title else ""
+                lines.append(f"  全局信息 {item.id}{tag_str}{title_str} {item.location}")
+                if item.summary:
+                    lines.append(f"    说明: {item.summary}")
+            else:
+                lines.append(f"  产物 {item.id} {item.location}")
+        return lines
 
     def format_text(self, snap: TaskSnapshot) -> str:
         lines = [
             f"{snap.title} \n{snap.goal}",
             "待回复: " + (", ".join(snap.pending) or "无"),
-            *self._artifact_lines(snap.artifacts),
         ]
+        if snap.stale_artifacts:
+            lines.append("待更新全局信息: " + ", ".join(snap.stale_artifacts))
+        lines.extend(self._artifact_lines(snap.artifacts))
         for node in snap.nodes:
             stage = node.kind.label
             if node.parent_id:
@@ -53,6 +72,7 @@ class InkloopCLI:
         self._commands = {
             "show": self._cmd_show,
             "artifact": self._cmd_artifact,
+            "global": self._cmd_global,
             "add": self._cmd_add,
             "requirement": self._cmd_requirement,
             "stage": self._cmd_stage,
@@ -131,6 +151,48 @@ class InkloopCLI:
         link.add_argument("target", metavar="task|N-01")
         link.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
         artifacts.add_parser("remove", help="仅解除关联").add_argument("ref", metavar="A-01")
+
+        glob = sub.add_parser("global", help="管理全局活产物（架构图、ER 图、代码约束等）").add_subparsers(
+            dest="action", required=True
+        )
+        g_list = glob.add_parser("list", help="列出全局信息")
+        g_list.add_argument("--stale", action="store_true", help="仅显示待更新项")
+        g_list.add_argument("--json", action="store_true")
+
+        g_add = glob.add_parser("add", help="登记全局信息")
+        g_add.add_argument("location", help="项目相对路径或 HTTP(S) 链接")
+        g_add.add_argument("--title", default="")
+        g_add.add_argument("--category", choices=ArtifactCategory.choices(), default="")
+        g_add.add_argument("--summary", default="")
+        g_add.add_argument("--node", dest="node_ref")
+        g_add.add_argument("--note", default="")
+
+        g_upd = glob.add_parser("update", help="编辑全局信息元信息或路径")
+        g_upd.add_argument("ref", metavar="A-01")
+        g_upd.add_argument("--title")
+        g_upd.add_argument("--category", choices=("",) + ArtifactCategory.choices())
+        g_upd.add_argument("--summary")
+        g_upd.add_argument("--location")
+        g_upd.add_argument("--node", dest="node_ref")
+        g_upd.add_argument("--note", default="")
+
+        g_stale = glob.add_parser("stale", help="将全局信息标记为待更新")
+        g_stale.add_argument("ref", metavar="A-01")
+        g_stale.add_argument("--reason", default="")
+
+        g_sync = glob.add_parser("sync", help="确认全局信息已同步（可选切换新版本路径）")
+        g_sync.add_argument("ref", metavar="A-01")
+        g_sync.add_argument("--location")
+        g_sync.add_argument("--node", dest="node_ref")
+        g_sync.add_argument("--note", default="")
+
+        g_pro = glob.add_parser("promote", help="将节点产物沉淀为全局信息（新建或更新为新版本）")
+        g_pro.add_argument("source", metavar="A-01")
+        g_pro.add_argument("--target", metavar="A-02", help="已有全局信息编号；留空则新建")
+        g_pro.add_argument("--title", default="")
+        g_pro.add_argument("--category", choices=ArtifactCategory.choices(), default="")
+        g_pro.add_argument("--summary", default="")
+        g_pro.add_argument("--note", default="")
         return p
 
     def _cmd_show(self, service: TaskService, args) -> None:
@@ -142,6 +204,56 @@ class InkloopCLI:
             print(service.artifacts.attach(args.target, args.location))
         else:
             print(service.artifacts.detach(args.ref))
+
+    def _cmd_global(self, service: TaskService, args) -> None:
+        if args.action == "list":
+            items = service.snapshot().artifacts
+            if args.stale:
+                items = [item for item in items if item.is_stale]
+            if args.json:
+                print(json.dumps([item.to_dict() for item in items], ensure_ascii=False, indent=2))
+            else:
+                lines = self.formatter._artifact_lines(items)
+                print("\n".join(lines) if lines else "暂无全局信息")
+        elif args.action == "add":
+            print(
+                service.artifacts.attach(
+                    "task",
+                    args.location,
+                    title=args.title,
+                    category=args.category,
+                    summary=args.summary,
+                    node_ref=args.node_ref,
+                    note=args.note,
+                )
+            )
+        elif args.action == "update":
+            print(
+                service.artifacts.update(
+                    args.ref,
+                    title=args.title,
+                    category=args.category,
+                    summary=args.summary,
+                    location=args.location,
+                    node_ref=args.node_ref,
+                    note=args.note,
+                )
+            )
+        elif args.action == "stale":
+            print(service.artifacts.mark_stale(args.ref, args.reason))
+        elif args.action == "sync":
+            print(service.artifacts.mark_synced(args.ref, args.location, args.node_ref, args.note))
+        elif args.action == "promote":
+            print(
+                service.artifacts.promote(
+                    args.source,
+                    target_ref=args.target,
+                    title=args.title,
+                    category=args.category,
+                    summary=args.summary,
+                    note=args.note,
+                )
+            )
 
     def _cmd_add(self, service: TaskService, args) -> None:
         print(service.add_node(args.title, args.body, args.status))

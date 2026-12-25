@@ -46,9 +46,16 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         self.cli("artifact", "add", "N-99", "docs/design.md", fail=True)
 
         data = json.loads(self.cli("show", "--json"))
-        self.assertEqual(data["artifacts"], [{"id": "A-01", "location": "docs/design.md"}])
+        self.assertEqual(len(data["artifacts"]), 1)
+        g1 = data["artifacts"][0]
+        self.assertEqual(g1["id"], "A-01")
+        self.assertEqual(g1["location"], "docs/design.md")
+        self.assertEqual(g1["freshness"], "current")
+        self.assertEqual(len(g1["revisions"]), 1)
+        self.assertEqual(g1["revisions"][0]["location"], "docs/design.md")
+        self.assertEqual(g1["revisions"][0]["note"], "初始登记")
         self.assertEqual(data["nodes"][0]["artifacts"], [{"id": "A-02", "location": "https://example.com/report"}])
-        self.assertIn("产物 A-01 docs/design.md", self.cli("show"))
+        self.assertIn("全局信息 A-01 docs/design.md", self.cli("show"))
 
         self.assertEqual(self.cli("artifact", "remove", "A-01"), "A-01")
         self.cli("artifact", "remove", "A-01", fail=True)
@@ -187,3 +194,223 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         # Removing task artifact works via API
         self.assertEqual(request("/api/artifacts/remove", json.dumps({"id": a_url}), **headers)[0], 200)
         self.assertEqual(request(f"/api/artifacts/{a_url}/meta")[0], 404)
+
+    def test_global_artifact_cli_and_evolution_lifecycle(self):
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "arch-v1.svg").write_text("<svg>v1</svg>", encoding="utf-8")
+        (docs / "arch-v2.svg").write_text("<svg>v2</svg>", encoding="utf-8")
+        (docs / "er-v1.svg").write_text("<svg>er1</svg>", encoding="utf-8")
+        (docs / "er-v2.svg").write_text("<svg>er2</svg>", encoding="utf-8")
+
+        g1 = self.cli(
+            "global",
+            "add",
+            "docs/arch-v1.svg",
+            "--title",
+            "系统架构图",
+            "--category",
+            "architecture",
+            "--summary",
+            "后端与前端整体分层",
+            "--node",
+            "N-01",
+            "--note",
+            "初版架构",
+        )
+        self.assertEqual(g1, "A-01")
+        self.assertEqual(self.cli("global", "list", "--stale"), "暂无全局信息")
+
+        listed = json.loads(self.cli("global", "list", "--json"))
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["title"], "系统架构图")
+        self.assertEqual(listed[0]["category"], "architecture")
+        self.assertEqual(listed[0]["updated_by_node"], "N-01")
+        self.assertEqual(listed[0]["revisions"][0]["note"], "初版架构")
+
+        # Metadata-only update does not append a new revision.
+        self.assertEqual(self.cli("global", "update", "A-01", "--summary", "更新后的说明"), "A-01")
+        after_meta = json.loads(self.cli("global", "list", "--json"))[0]
+        self.assertEqual(after_meta["summary"], "更新后的说明")
+        self.assertEqual(len(after_meta["revisions"]), 1)
+
+        # Mark stale and verify text + --stale filter + snapshot stale_artifacts.
+        self.assertEqual(self.cli("global", "stale", "A-01", "--reason", "新增全局视图模块"), "A-01")
+        show_text = self.cli("show")
+        self.assertIn("待更新全局信息: A-01", show_text)
+        self.assertIn("待更新 · 新增全局视图模块", show_text)
+        stale_items = json.loads(self.cli("global", "list", "--stale", "--json"))
+        self.assertEqual([i["id"] for i in stale_items], ["A-01"])
+
+        # Sync to a new version path: resets freshness, records node and appends revision.
+        self.assertEqual(
+            self.cli("global", "sync", "A-01", "--location", "docs/arch-v2.svg", "--node", "N-02", "--note", "补全双视图"),
+            "A-01",
+        )
+        synced = json.loads(self.cli("global", "list", "--json"))[0]
+        self.assertEqual(synced["location"], "docs/arch-v2.svg")
+        self.assertEqual(synced["freshness"], "current")
+        self.assertEqual(synced["stale_reason"], "")
+        self.assertEqual(synced["updated_by_node"], "N-02")
+        self.assertEqual([r["location"] for r in synced["revisions"]], ["docs/arch-v2.svg", "docs/arch-v1.svg"])
+
+        # Promote node artifact -> new global artifact (source node snapshot untouched).
+        node_er1 = self.cli("artifact", "add", "N-01", "docs/er-v1.svg")
+        self.assertEqual(node_er1, "A-02")
+        g_er = self.cli("global", "promote", "A-02", "--title", "数据库 ER 图", "--category", "schema")
+        self.assertEqual(g_er, "A-03")
+
+        # Promote second node artifact -> upgrades existing global A-03 as a new revision.
+        node_er2 = self.cli("artifact", "add", "N-02", "docs/er-v2.svg")
+        self.assertEqual(node_er2, "A-04")
+        self.assertEqual(self.cli("global", "promote", "A-04", "--target", "A-03", "--note", "新增演进历史表"), "A-03")
+
+        snap = json.loads(self.cli("show", "--json"))
+        self.assertEqual(snap["stale_artifacts"], [])
+        self.assertEqual(snap["nodes"][0]["artifacts"], [{"id": "A-02", "location": "docs/er-v1.svg"}])
+        self.assertEqual(snap["nodes"][1]["artifacts"], [{"id": "A-04", "location": "docs/er-v2.svg"}])
+        er_global = next(a for a in snap["artifacts"] if a["id"] == "A-03")
+        self.assertEqual(er_global["location"], "docs/er-v2.svg")
+        self.assertEqual(er_global["updated_by_node"], "N-02")
+        self.assertEqual([r["location"] for r in er_global["revisions"]], ["docs/er-v2.svg", "docs/er-v1.svg"])
+        self.assertEqual(er_global["revisions"][0]["note"], "新增演进历史表")
+
+        # Validation guards: node artifacts cannot be marked stale/synced/updated; global cannot be promoted.
+        self.cli("global", "stale", "A-02", fail=True)
+        self.cli("global", "sync", "A-02", fail=True)
+        self.cli("global", "update", "A-02", "--title", "bad", fail=True)
+        self.cli("global", "promote", "A-01", fail=True)
+        self.cli("global", "update", "A-03", "--location", "docs/arch-v2.svg", fail=True)
+
+    def test_http_global_artifact_api_and_revision_preview(self):
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "arch-v1.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><text>V1</text></svg>', encoding="utf-8")
+        (docs / "arch-v2.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><text>V2</text></svg>', encoding="utf-8")
+        (docs / "conv.md").write_text("# 代码规范\n", encoding="utf-8")
+
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        secret = Path(outside_dir.name) / "secret.txt"
+        secret.write_text("nope", encoding="utf-8")
+        (docs / "bad-link.txt").symlink_to(secret)
+
+        request = self.start_server()
+        token = json.loads(request("/api/task")[2])["token"]
+        headers = {"X-Inkloop": token}
+
+        # CSRF check on new endpoints
+        for route in ("/api/artifacts/update", "/api/artifacts/freshness", "/api/artifacts/promote"):
+            self.assertEqual(request(route, b"{}")[0], 403)
+
+        # Create two global artifacts
+        status, _, body = request(
+            "/api/artifacts",
+            json.dumps({
+                "target": "task",
+                "location": "docs/arch-v1.svg",
+                "title": "架构图",
+                "category": "architecture",
+                "summary": "初始版本",
+                "node": "N-01",
+            }),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        a1 = json.loads(body)["id"]
+
+        status, _, body = request(
+            "/api/artifacts",
+            json.dumps({"target": "task", "location": "docs/conv.md", "title": "规范", "category": "convention"}),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        a2 = json.loads(body)["id"]
+
+        # Duplicate location on update returns 409 Conflict
+        status, _, _ = request(
+            "/api/artifacts/update",
+            json.dumps({"id": a2, "location": "docs/arch-v1.svg"}),
+            **headers,
+        )
+        self.assertEqual(status, 409)
+
+        # Mark stale -> sync to v2
+        status, _, body = request(
+            "/api/artifacts/freshness",
+            json.dumps({"id": a1, "freshness": "stale", "reason": "架构变更"}),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(request("/api/task")[2])["stale_artifacts"], [a1])
+
+        status, _, body = request(
+            "/api/artifacts/freshness",
+            json.dumps({
+                "id": a1,
+                "freshness": "current",
+                "location": "docs/arch-v2.svg",
+                "node": "N-02",
+                "note": "升级到 v2",
+            }),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+
+        snap = json.loads(request("/api/task")[2])
+        art1 = next(a for a in snap["artifacts"] if a["id"] == a1)
+        self.assertEqual(len(art1["revisions"]), 2)
+        rev_v2_id = art1["revisions"][0]["id"]
+        rev_v1_id = art1["revisions"][1]["id"]
+
+        # Preview current (v2) vs historical revision (v1) via ?rev=
+        status, _, raw_cur = request(f"/api/artifacts/{a1}/raw")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<text>V2</text>", raw_cur)
+
+        status, _, meta_v1 = request(f"/api/artifacts/{a1}/meta?rev={rev_v1_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(meta_v1)["name"], "arch-v1.svg")
+
+        status, _, raw_v1 = request(f"/api/artifacts/{a1}/raw?rev={rev_v1_id}")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<text>V1</text>", raw_v1)
+
+        # Invalid or unknown rev parameter rejected cleanly
+        self.assertEqual(request(f"/api/artifacts/{a1}/meta?rev=abc")[0], 400)
+        self.assertEqual(request(f"/api/artifacts/{a1}/meta?rev=9999")[0], 404)
+        self.assertEqual(request(f"/api/artifacts/{a2}/meta?rev={rev_v2_id}")[0], 404)
+
+        # Symlink escape in a historical revision is still blocked (403)
+        status, _, body = request(
+            "/api/artifacts",
+            json.dumps({"target": "task", "location": "docs/bad-link.txt", "title": "越权测试"}),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        a_bad = json.loads(body)["id"]
+        bad_rev_id = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_bad)["revisions"][0]["id"]
+        self.assertEqual(request(f"/api/artifacts/{a_bad}/raw?rev={bad_rev_id}")[0], 403)
+
+        # Promote node artifact via HTTP API (invalid category rejects atomically before mutating target)
+        node_art = self.cli("artifact", "add", "N-01", "docs/arch-v1.svg")
+        status, _, _ = request(
+            "/api/artifacts/promote",
+            json.dumps({"id": node_art, "target": a2, "category": "invalid_cat"}),
+            **headers,
+        )
+        self.assertEqual(status, 400)
+        art2_after_fail = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a2)
+        self.assertEqual(art2_after_fail["location"], "docs/conv.md")
+
+        # Valid promote to existing target updates location & appends revision
+        status, _, body = request(
+            "/api/artifacts/promote",
+            json.dumps({"id": node_art, "target": a2, "title": "沉淀后的图", "note": "从 N-01 沉淀"}),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        art2_after = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a2)
+        self.assertEqual(art2_after["location"], "docs/arch-v1.svg")
+        self.assertEqual(art2_after["title"], "沉淀后的图")
+        self.assertEqual(len(art2_after["revisions"]), 2)

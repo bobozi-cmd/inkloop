@@ -23,7 +23,22 @@ CREATE TABLE IF NOT EXISTS reply (
 );
 CREATE TABLE IF NOT EXISTS artifact (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  node_id INTEGER REFERENCES node(id), location TEXT NOT NULL
+  node_id INTEGER REFERENCES node(id), location TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  freshness TEXT NOT NULL DEFAULT 'current' CHECK(freshness IN ('current','stale')),
+  stale_reason TEXT NOT NULL DEFAULT '',
+  updated_at TEXT,
+  updated_by_node INTEGER REFERENCES node(id)
+);
+CREATE TABLE IF NOT EXISTS artifact_revision (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  artifact_id INTEGER NOT NULL REFERENCES artifact(id) ON DELETE CASCADE,
+  location TEXT NOT NULL,
+  node_id INTEGER REFERENCES node(id),
+  note TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL
 );
 """
 
@@ -31,7 +46,7 @@ CREATE TABLE IF NOT EXISTS artifact (
 class Database:
     """Encapsulates SQLite connections, migrations, and transaction boundaries."""
 
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 7
 
     def __init__(self, path):
         self.path = Path(path)
@@ -102,6 +117,38 @@ class Database:
                         node_id INTEGER REFERENCES node(id), location TEXT NOT NULL
                     )""")
                     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS artifact_target ON artifact(IFNULL(node_id,0),location)")
+                if version < 7:
+                    art_cols = {r[1] for r in conn.execute("PRAGMA table_info(artifact)")}
+                    migrations = [
+                        ("title", "TEXT NOT NULL DEFAULT ''"),
+                        ("category", "TEXT NOT NULL DEFAULT ''"),
+                        ("summary", "TEXT NOT NULL DEFAULT ''"),
+                        ("freshness", "TEXT NOT NULL DEFAULT 'current' CHECK(freshness IN ('current','stale'))"),
+                        ("stale_reason", "TEXT NOT NULL DEFAULT ''"),
+                        ("updated_at", "TEXT"),
+                        ("updated_by_node", "INTEGER REFERENCES node(id)"),
+                    ]
+                    for col_name, col_def in migrations:
+                        if col_name not in art_cols:
+                            conn.execute(f"ALTER TABLE artifact ADD COLUMN {col_name} {col_def}")
+                    conn.execute("""CREATE TABLE IF NOT EXISTS artifact_revision (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        artifact_id INTEGER NOT NULL REFERENCES artifact(id) ON DELETE CASCADE,
+                        location TEXT NOT NULL,
+                        node_id INTEGER REFERENCES node(id),
+                        note TEXT NOT NULL DEFAULT '',
+                        created TEXT NOT NULL
+                    )""")
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS artifact_revision_art ON artifact_revision(artifact_id, id)"
+                    )
+                    conn.execute("""INSERT INTO artifact_revision(artifact_id, location, node_id, note, created)
+                                    SELECT a.id, a.location, a.updated_by_node, '', COALESCE(a.updated_at, '')
+                                    FROM artifact a
+                                    WHERE a.node_id IS NULL
+                                      AND NOT EXISTS (
+                                        SELECT 1 FROM artifact_revision r WHERE r.artifact_id = a.id
+                                      )""")
                     conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
         finally:
             conn.execute("PRAGMA legacy_alter_table=OFF")

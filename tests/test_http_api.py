@@ -40,6 +40,7 @@ class HttpApiTests(InkloopTestCase):
             "/js/canvas.js",
             "/js/panel.js",
             "/js/dialogs.js",
+            "/js/global-view.js",
             "/js/markdown.js",
             "/js/viewer.js",
             "/vendor/marked.esm.js",

@@ -145,6 +145,67 @@ _ACTION_LABELS = {
 }
 
 
+class ArtifactCategory(str, Enum):
+    ARCHITECTURE = "architecture"
+    SCHEMA = "schema"
+    CONVENTION = "convention"
+    WORKFLOW = "workflow"
+    REFERENCE = "reference"
+
+    @property
+    def label(self) -> str:
+        return _CATEGORY_LABELS[self]
+
+    @classmethod
+    def choices(cls) -> tuple:
+        return tuple(item.value for item in cls)
+
+    @classmethod
+    def parse_optional(cls, value) -> str:
+        if value is None or value == "":
+            return ""
+        if not isinstance(value, str):
+            raise ValidationError("无效的全局信息分类")
+        raw = value.strip()
+        if not raw:
+            return ""
+        try:
+            return cls(raw).value
+        except ValueError as exc:
+            raise ValidationError("无效的全局信息分类") from exc
+
+
+_CATEGORY_LABELS = {
+    ArtifactCategory.ARCHITECTURE: "架构与类图",
+    ArtifactCategory.SCHEMA: "数据模型 ER",
+    ArtifactCategory.CONVENTION: "目录与代码约束",
+    ArtifactCategory.WORKFLOW: "状态机与流程",
+    ArtifactCategory.REFERENCE: "参考资料",
+}
+
+
+class ArtifactFreshness(str, Enum):
+    CURRENT = "current"
+    STALE = "stale"
+
+    @property
+    def label(self) -> str:
+        return _FRESHNESS_LABELS[self]
+
+    @classmethod
+    def parse(cls, value: str) -> "ArtifactFreshness":
+        try:
+            return cls(value)
+        except ValueError as exc:
+            raise ValidationError("鲜活度只能是 current 或 stale") from exc
+
+
+_FRESHNESS_LABELS = {
+    ArtifactFreshness.CURRENT: "已同步",
+    ArtifactFreshness.STALE: "待更新",
+}
+
+
 def clean_text(value, limit: int = 8000) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError("内容不能为空")
@@ -180,14 +241,60 @@ class EntityRef:
 
 
 @dataclass
+class ArtifactRevision:
+    id: int
+    location: str
+    node_id: Optional[str] = None
+    note: str = ""
+    created: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "location": self.location,
+            "node_id": self.node_id,
+            "note": self.note,
+            "created": self.created,
+        }
+
+
+@dataclass
 class Artifact:
     id: str
     location: str
     node_id: Optional[str] = None
+    title: str = ""
+    category: str = ""
+    summary: str = ""
+    freshness: ArtifactFreshness = ArtifactFreshness.CURRENT
+    stale_reason: str = ""
+    updated_at: Optional[str] = None
+    updated_by_node: Optional[str] = None
+    revisions: list = field(default_factory=list)
 
     @property
     def is_web_url(self) -> bool:
         return urlsplit(self.location).scheme in ("http", "https")
+
+    @property
+    def is_global(self) -> bool:
+        return self.node_id is None
+
+    @property
+    def is_stale(self) -> bool:
+        return self.freshness == ArtifactFreshness.STALE
+
+    @property
+    def display_title(self) -> str:
+        if self.title:
+            return self.title
+        if self.is_web_url:
+            return self.location
+        return Path(self.location).name or self.location
+
+    @property
+    def category_label(self) -> str:
+        return ArtifactCategory(self.category).label if self.category else ""
 
     @staticmethod
     def normalize_location(location: str) -> str:
@@ -205,7 +312,20 @@ class Artifact:
         return rel.as_posix()
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "location": self.location}
+        if not self.is_global:
+            return {"id": self.id, "location": self.location}
+        return {
+            "id": self.id,
+            "location": self.location,
+            "title": self.title,
+            "category": self.category,
+            "summary": self.summary,
+            "freshness": self.freshness.value,
+            "stale_reason": self.stale_reason,
+            "updated_at": self.updated_at,
+            "updated_by_node": self.updated_by_node,
+            "revisions": [rev.to_dict() for rev in self.revisions],
+        }
 
 
 @dataclass
@@ -299,11 +419,16 @@ class TaskSnapshot:
     nodes: list = field(default_factory=list)
     pending: list = field(default_factory=list)
 
+    @property
+    def stale_artifacts(self) -> list:
+        return [item.id for item in self.artifacts if item.is_stale]
+
     def to_dict(self) -> dict:
         return {
             "title": self.title,
             "goal": self.goal,
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
+            "stale_artifacts": self.stale_artifacts,
             "nodes": [node.to_dict() for node in self.nodes],
             "pending": list(self.pending),
         }

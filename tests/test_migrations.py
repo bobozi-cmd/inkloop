@@ -68,4 +68,38 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(ref, "A-01")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+
+    def test_v3_and_v6_migration_seeds_global_artifact_revisions(self):
+        for old_version in (3, 6):
+            with self.subTest(old_version=old_version):
+                db = sqlite3.connect(self.project / ".inkloop/task.db")
+                self.addCleanup(db.close)
+                db.executescript(f"""
+                  DROP TABLE IF EXISTS artifact_revision;
+                  DROP TABLE IF EXISTS artifact;
+                  CREATE TABLE artifact (
+                      id INTEGER PRIMARY KEY,
+                      node_id INTEGER REFERENCES node(id),
+                      location TEXT NOT NULL
+                  );
+                  INSERT INTO artifact(id, node_id, location) VALUES (1, NULL, 'docs/arch.svg');
+                  INSERT INTO artifact(id, node_id, location) VALUES (2, 1, 'docs/node-spec.md');
+                  PRAGMA user_version={old_version};
+                """)
+                view = json.loads(self.cli("show", "--json"))
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+                self.assertEqual(len(view["artifacts"]), 1)
+                g1 = view["artifacts"][0]
+                self.assertEqual(g1["id"], "A-01")
+                self.assertEqual(g1["location"], "docs/arch.svg")
+                self.assertEqual(g1["freshness"], "current")
+                self.assertEqual(len(g1["revisions"]), 1)
+                self.assertEqual(g1["revisions"][0]["location"], "docs/arch.svg")
+
+                self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-02", "location": "docs/node-spec.md"}])
+                node_rev_count = db.execute("SELECT COUNT(*) FROM artifact_revision WHERE artifact_id=2").fetchone()[0]
+                self.assertEqual(node_rev_count, 0)

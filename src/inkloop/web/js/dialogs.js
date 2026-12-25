@@ -1,6 +1,5 @@
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, STAGE_HINTS, el, icon, shortcuts } from "./panel.js";
-import { STAGE_ORDER } from "./store.js";
 import { guessArtifactIcon } from "./viewer.js";
 
 export class DialogManager {
@@ -166,7 +165,7 @@ export class DialogManager {
 
   async _changeArtifact(url, data) {
     if (this.store.saving) return;
-    this.store.saving = true;
+    this.store.setSaving(true);
     $("#artifactError").textContent = "";
     const controls = this.artifactDialog.querySelectorAll("button,input");
     for (const input of controls) input.disabled = true;
@@ -179,7 +178,7 @@ export class DialogManager {
       $("#artifactError").textContent = err.message;
       return;
     } finally {
-      this.store.saving = false;
+      this.store.setSaving(false);
       for (const input of controls) input.disabled = false;
     }
     await this.actions.load();
@@ -208,25 +207,17 @@ export class DialogManager {
   }
 
   openDeleteNode(node) {
-    const downstream =
-      node.requirement_id && node.kind !== "implementation" && node.status !== "rejected"
-        ? this.store.task.nodes
-            .filter(
-              n =>
-                n.requirement_id === node.requirement_id &&
-                n.id !== node.id &&
-                (node.id === node.requirement_id || n.kind === "implementation")
-            )
-            .sort((a, b) => STAGE_ORDER.indexOf(a.kind) - STAGE_ORDER.indexOf(b.kind))
-        : [];
+    const downstream = this.store.getDeleteCascade(node);
     this._deleting = { type: "node", node };
     $("#deleteTitle").textContent = "删除这个节点？";
     $("#deleteText").textContent = downstream.length
       ? node.id +
         " 以及下游节点 " +
         downstream.map(n => n.id).join("、") +
-        " 和它们的评论都会从任务中移除。需要恢复时可运行 ./inkloop restore " +
+        " 和它们的评论都会从任务中移除。需要恢复时请先运行 ./inkloop restore " +
         node.id +
+        "，再按需分别恢复 " +
+        downstream.map(n => n.id).join("、") +
         "。"
       : node.id + "（" + node.title + "）及其评论都会从任务中移除。需要恢复时可运行 ./inkloop restore " + node.id + "。";
     this.confirmDelete.showModal();
@@ -283,21 +274,24 @@ export class DialogManager {
         Object.assign(values, { id: this._nodeMode.node.id, revision: this._nodeMode.node.revision, status });
       }
       const form = e.currentTarget;
-      this.store.saving = true;
+      const mode = this._nodeMode;
+      this.store.setSaving(true);
       for (const input of form.elements) input.disabled = true;
+      let saved = null;
       try {
         const result = await this.api.post(url, values, "保存失败，请稍后再试");
         await this.store.loading;
         this.nodeDialog.close();
-        const resetFilter = this._nodeMode.type !== "edit" || this._nodeMode.node.status !== values.status;
-        this.actions.onNodeSaved(result.id, this._nodeMode.type, resetFilter);
+        const resetFilter = mode.type !== "edit" || mode.node.status !== values.status;
+        saved = { id: result.id, modeType: mode.type, resetFilter };
       } catch (error) {
         $("#formError").textContent = error.message;
         return;
       } finally {
-        this.store.saving = false;
+        this.store.setSaving(false);
         for (const input of form.elements) input.disabled = false;
       }
+      this.actions.onNodeSaved(saved.id, saved.modeType, saved.resetFilter);
       await this.actions.load();
     };
 
@@ -310,7 +304,7 @@ export class DialogManager {
       e.preventDefault();
       if (this.store.saving || !this._rejectingNode) return;
       const form = e.currentTarget;
-      this.store.saving = true;
+      this.store.setSaving(true);
       for (const input of form.elements) input.disabled = true;
       $("#rejectError").textContent = "";
       try {
@@ -325,14 +319,14 @@ export class DialogManager {
         );
         await this.store.loading;
         this.rejectDialog.close();
-        this.actions.onRejected();
       } catch (error) {
         $("#rejectError").textContent = error.message;
         return;
       } finally {
-        this.store.saving = false;
+        this.store.setSaving(false);
         for (const input of form.elements) input.disabled = false;
       }
+      this.actions.onRejected();
       await this.actions.load();
     };
 

@@ -9,8 +9,8 @@ export class TaskStore {
     this.collapsed = collapsed;
     this.resolvedTab = false;
     this.filter = "all";
-    this.editing = null;
     this.saving = false;
+    this.isEditing = false;
     this.drafts = new Map();
     this._listeners = new Set();
   }
@@ -20,22 +20,39 @@ export class TaskStore {
     return () => this._listeners.delete(listener);
   }
 
-  notify() {
-    for (const listener of this._listeners) listener(this);
+  notify(reason = "change") {
+    for (const listener of this._listeners) listener(this, reason);
   }
 
   static isGroupBound(group) {
     return group[0].bound ?? group[0].kind === "node";
   }
 
-  setTask(nextTask, rawText) {
+  setTask(nextTask) {
     this.task = nextTask;
+    this.notify("task");
+  }
+
+  commitSnapshot(rawText) {
     this.previousRaw = rawText;
-    this.notify();
   }
 
   invalidateCache() {
     this.previousRaw = null;
+  }
+
+  setSaving(saving) {
+    const next = Boolean(saving);
+    if (this.saving === next) return;
+    this.saving = next;
+    this.notify("saving");
+  }
+
+  setEditing(editing) {
+    const next = Boolean(editing);
+    if (this.isEditing === next) return;
+    this.isEditing = next;
+    this.notify("editing");
   }
 
   saveDraft(nodeId, value) {
@@ -55,6 +72,7 @@ export class TaskStore {
     if (this.selectedId && currentDraft != null) this.saveDraft(this.selectedId, currentDraft);
     this.selectedId = id || "";
     this.resolvedTab = false;
+    this.notify("selection");
     return true;
   }
 
@@ -64,6 +82,21 @@ export class TaskStore {
 
   getSelectedNode() {
     return this.getNode(this.selectedId);
+  }
+
+  getDeleteCascade(node) {
+    if (!node || !node.requirement_id || !this.task?.nodes) return [];
+    if (node.id === node.requirement_id) {
+      return this.task.nodes
+        .filter(n => n.requirement_id === node.requirement_id && n.id !== node.id)
+        .sort((a, b) => STAGE_ORDER.indexOf(a.kind) - STAGE_ORDER.indexOf(b.kind));
+    }
+    if (node.kind === "design" && node.status !== "rejected") {
+      return this.task.nodes
+        .filter(n => n.requirement_id === node.requirement_id && n.id !== node.id && n.kind === "implementation")
+        .sort((a, b) => STAGE_ORDER.indexOf(a.kind) - STAGE_ORDER.indexOf(b.kind));
+    }
+    return [];
   }
 
   getGroups() {

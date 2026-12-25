@@ -89,23 +89,36 @@ export class InkloopApp {
   async load() {
     if (this.store.loading) return this.store.loading;
     this.store.loading = (async () => {
+      let raw;
+      let next = null;
       try {
-        const raw = await this.api.fetchTask();
+        raw = await this.api.fetchTask();
         if (raw !== this.store.previousRaw) {
-          const next = JSON.parse(raw);
-          this.api.setToken(next.token);
-          if (this.store.editing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen()) {
-            if (this.store.task) this.store.task.token = next.token;
-          } else {
-            this.store.setTask(next, raw);
-            this.render();
-          }
+          next = JSON.parse(raw);
         }
-        $("#live").textContent = "本地在线";
-        $("#live").className = "on";
       } catch {
         $("#live").textContent = "重新连接中";
         $("#live").className = "";
+        return;
+      }
+      $("#live").textContent = "本地在线";
+      $("#live").className = "on";
+      if (!next) return;
+      this.api.setToken(next.token);
+      if (this.store.isEditing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen()) {
+        if (this.store.task) this.store.task.token = next.token;
+        return;
+      }
+      const renderErrorMsg = "界面渲染失败，下一次刷新将自动重试。";
+      this.store.setTask(next);
+      try {
+        this.render();
+        this.store.commitSnapshot(raw);
+        if ($("#error").textContent === renderErrorMsg) $("#error").textContent = "";
+      } catch (err) {
+        this.store.invalidateCache();
+        $("#error").textContent = renderErrorMsg;
+        console.error(err);
       }
     })();
     await this.store.loading;
@@ -114,8 +127,7 @@ export class InkloopApp {
 
   async changeComment(item, action, body) {
     if (this.store.saving) return;
-    this.store.saving = true;
-    this.panel.syncComposer();
+    this.store.setSaving(true);
     $("#error").textContent = "";
     const node = this.store.selectedId;
     try {
@@ -124,7 +136,7 @@ export class InkloopApp {
         item ? { id: item.id, revision: item.revision, body } : { node, body }
       );
       if (action === "edit") {
-        this.store.editing.close();
+        this.panel.closeActiveEditor();
         if (body.trim() !== item.body) this.store.resolvedTab = false;
       }
       if (!item) {
@@ -136,11 +148,10 @@ export class InkloopApp {
       await this.store.loading;
     } catch (error) {
       $("#error").textContent = "未确认保存。" + error.message;
-      if (this.store.editing) $("#error").textContent += " 请先复制修改内容，再取消编辑以读取最新版。";
+      if (this.store.isEditing) $("#error").textContent += " 请先复制修改内容，再取消编辑以读取最新版。";
       return;
     } finally {
-      this.store.saving = false;
-      this.panel.syncComposer();
+      this.store.setSaving(false);
     }
     await this.load();
     if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
@@ -148,8 +159,7 @@ export class InkloopApp {
 
   async mutateNode(url, payload, errPrefix = "操作失败。") {
     if (this.store.saving) return null;
-    this.store.saving = true;
-    this.panel.syncComposer();
+    this.store.setSaving(true);
     $("#error").textContent = "";
     try {
       const result = await this.api.post(url, payload);
@@ -161,8 +171,7 @@ export class InkloopApp {
       $("#error").textContent = errPrefix + error.message;
       return null;
     } finally {
-      this.store.saving = false;
-      this.panel.syncComposer();
+      this.store.setSaving(false);
     }
   }
 
@@ -278,7 +287,7 @@ export class InkloopApp {
     this.composerField.oninput = () => this.panel.syncComposer();
     shortcuts(this.composerField, $("#composer"));
     $("#expandComposer").onclick = () => {
-      if (this.store.saving || this.store.editing || !this.store.selectedId) return;
+      if (this.store.saving || this.store.isEditing || !this.store.selectedId) return;
       this.textEditor.open({
         title: "发表评论 · " + this.store.selectedId,
         value: this.composerField.value,
@@ -293,14 +302,14 @@ export class InkloopApp {
         onSubmit: val => {
           this.composerField.value = val;
           this.panel.syncComposer();
-          if (!this.store.saving && !this.store.editing && val.trim()) this.changeComment(null, "", val);
+          if (!this.store.saving && !this.store.isEditing && val.trim()) this.changeComment(null, "", val);
         },
       });
     };
 
     $("#composer").onsubmit = e => {
       e.preventDefault();
-      if (!this.store.saving && !this.store.editing && this.composerField.value.trim()) {
+      if (!this.store.saving && !this.store.isEditing && this.composerField.value.trim()) {
         this.changeComment(null, "", this.composerField.value);
       }
     };

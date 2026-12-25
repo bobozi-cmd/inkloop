@@ -71,8 +71,11 @@ test("TaskStore groups requirement chains, computes bound progress, and preserve
   };
   let notified = 0;
   store.subscribe(() => notified++);
-  store.setTask(task, JSON.stringify(task));
+  store.setTask(task);
   assert.equal(notified, 1);
+  assert.equal(store.previousRaw, null);
+  store.commitSnapshot(JSON.stringify(task));
+  assert.equal(store.previousRaw, JSON.stringify(task));
 
   const groups = store.getGroups();
   assert.deepEqual(
@@ -84,6 +87,97 @@ test("TaskStore groups requirement chains, computes bound progress, and preserve
   assert.equal(store.selectNode("N-02", "draft for N-01"), true);
   assert.equal(store.getDraft("N-01"), "draft for N-01");
   assert.equal(store.selectNode("N-02"), false);
+});
+
+test("TaskStore snapshot cache retries same payload if render fails before commitSnapshot", () => {
+  const store = new TaskStore();
+  const raw = JSON.stringify({ title: "Demo", goal: "", artifacts: [], nodes: [] });
+  let attempts = 0;
+  let rendered = false;
+
+  const poll = shouldFail => {
+    if (raw === store.previousRaw) return;
+    const next = JSON.parse(raw);
+    store.setTask(next);
+    try {
+      attempts++;
+      if (shouldFail) throw new Error("boom");
+      rendered = true;
+      store.commitSnapshot(raw);
+    } catch {
+      store.invalidateCache();
+    }
+  };
+
+  poll(true);
+  assert.equal(attempts, 1);
+  assert.equal(rendered, false);
+  assert.equal(store.previousRaw, null);
+
+  poll(false);
+  assert.equal(attempts, 2);
+  assert.equal(rendered, true);
+  assert.equal(store.previousRaw, raw);
+
+  // Subsequent poll with identical payload is skipped once committed.
+  poll(false);
+  assert.equal(attempts, 2);
+});
+
+test("TaskStore.getDeleteCascade matches backend cascade rules including rejected roots", () => {
+  const store = new TaskStore();
+  const req = { id: "N-01", kind: "request", status: "rejected", requirement_id: "N-01", bound: false, comments: [] };
+  const des = { id: "N-02", kind: "design", status: "rejected", requirement_id: "N-01", bound: false, comments: [] };
+  const imp = { id: "N-03", kind: "implementation", status: "rejected", requirement_id: "N-01", bound: false, comments: [] };
+  const activeReq = { id: "N-04", kind: "request", status: "active", requirement_id: "N-04", bound: true, comments: [] };
+  const activeDes = { id: "N-05", kind: "design", status: "done", requirement_id: "N-04", bound: true, comments: [] };
+  const activeImp = { id: "N-06", kind: "implementation", status: "active", requirement_id: "N-04", bound: true, comments: [] };
+  const plain = { id: "N-07", kind: "node", status: "todo", requirement_id: null, bound: true, comments: [] };
+  store.setTask({ title: "Demo", goal: "", artifacts: [], nodes: [req, des, imp, activeReq, activeDes, activeImp, plain] });
+
+  // Deleting a rejected root requirement cascades to ALL downstream stages.
+  assert.deepEqual(
+    store.getDeleteCascade(req).map(n => n.id),
+    ["N-02", "N-03"]
+  );
+  // Deleting a rejected design does NOT cascade.
+  assert.deepEqual(store.getDeleteCascade(des), []);
+  // Deleting an active design cascades to its implementation.
+  assert.deepEqual(
+    store.getDeleteCascade(activeDes).map(n => n.id),
+    ["N-06"]
+  );
+  // Deleting an implementation or plain node has no cascade.
+  assert.deepEqual(store.getDeleteCascade(activeImp), []);
+  assert.deepEqual(store.getDeleteCascade(plain), []);
+});
+
+test("TaskStore.setSaving and setEditing notify subscribers so composer controls stay synced", () => {
+  const store = new TaskStore({ selectedId: "N-01" });
+  const events = [];
+  let expandDisabled = false;
+  store.subscribe((s, reason) => {
+    events.push(`${reason}:${s.saving}:${s.isEditing}`);
+    expandDisabled = s.saving || s.isEditing;
+  });
+
+  store.setSaving(true);
+  assert.equal(expandDisabled, true);
+  store.selectNode("N-02");
+  store.setSaving(false);
+  assert.equal(expandDisabled, false);
+
+  store.setEditing(true);
+  assert.equal(expandDisabled, true);
+  store.setEditing(false);
+  assert.equal(expandDisabled, false);
+  assert.deepEqual(events, [
+    "saving:true:false",
+    "selection:true:false",
+    "saving:false:false",
+    "editing:false:true",
+    "editing:false:false",
+  ]);
 });
 
 test("ApiClient attaches CSRF token header and parses errors", async () => {

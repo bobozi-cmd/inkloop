@@ -98,3 +98,15 @@ class ServiceLayerTests(InkloopTestCase):
 
         with self.assertRaises(ForbiddenError):
             files.resolve_path(Artifact(id="A-99", location="../outside.txt"))
+
+        # Rejecting a root requirement and then deleting it cascades to all downstream stages,
+        # while restore_node restores each stage individually.
+        service.requirements.reject("N-03", reason="不再需要")
+        deleted = service.delete_node("N-03")
+        self.assertEqual(deleted, ["N-03", "N-04", "N-05"])
+        self.assertEqual([n.id for n in service.snapshot().nodes], ["N-01", "N-02"])
+        service.restore_node("N-03")
+        self.assertEqual([n.id for n in service.snapshot().nodes], ["N-01", "N-02", "N-03"])
+        service.restore_node("N-04")
+        service.restore_node("N-05")
+        self.assertEqual([n.id for n in service.snapshot().nodes], ["N-01", "N-02", "N-03", "N-04", "N-05"])

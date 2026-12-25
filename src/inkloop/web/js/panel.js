@@ -43,22 +43,32 @@ export class NodePanelView {
     this.textEditor = textEditor;
     this.actions = actions;
     this.composerField = $("#composer textarea");
+    this._activeEditor = null;
+    this.store.subscribe((_store, reason) => {
+      if (reason === "saving" || reason === "editing" || reason === "selection") {
+        this.syncComposer();
+      }
+    });
   }
 
   leaveEditor() {
-    if (!this.store.editing) return true;
-    if (this.store.editing.area.value !== this.store.editing.item.body && !confirm("放弃未保存的评论修改？")) {
+    if (!this._activeEditor) return true;
+    if (this._activeEditor.area.value !== this._activeEditor.item.body && !confirm("放弃未保存的评论修改？")) {
       return false;
     }
-    this.store.editing.close();
+    this._activeEditor.close();
     return true;
+  }
+
+  closeActiveEditor() {
+    if (this._activeEditor) this._activeEditor.close();
   }
 
   syncComposer() {
     const submit = $("#composer button[type=submit]");
-    if (submit) submit.disabled = !this.composerField.value.trim() || this.store.saving || !!this.store.editing;
+    if (submit) submit.disabled = !this.composerField.value.trim() || this.store.saving || this.store.isEditing;
     const expand = $("#expandComposer");
-    if (expand) expand.disabled = this.store.saving || !!this.store.editing;
+    if (expand) expand.disabled = this.store.saving || this.store.isEditing;
   }
 
   createNodeCard(node, matches, bound, onSelect) {
@@ -148,20 +158,20 @@ export class NodePanelView {
     form.append(area, buttons);
     textEl.hidden = opsEl.hidden = true;
     textEl.after(form);
-    this.store.editing = {
+    this._activeEditor = {
       area,
       item,
       close: () => {
         form.remove();
         textEl.hidden = opsEl.hidden = false;
-        this.store.editing = null;
-        this.syncComposer();
+        this._activeEditor = null;
+        this.store.setEditing(false);
       },
     };
-    this.syncComposer();
+    this.store.setEditing(true);
     cancel.onclick = () => {
       if (!this.store.saving) {
-        this.store.editing.close();
+        this._activeEditor?.close();
         this.actions.load();
       }
     };

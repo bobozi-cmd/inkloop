@@ -137,3 +137,68 @@ class HttpApiTests(InkloopTestCase):
         self.assertEqual(mutate("restore", 5), 200)
         self.assertEqual(read()["nodes"][0]["comments"][0]["body"], "调整目标")
         self.assertEqual(request(path + "/delete", b"{}")[0], 403)
+
+    def test_dual_session_cascade_delete_conflict(self):
+        http = server(self.project / ".inkloop/task.db", 0)
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+
+        def request(path="/api/task", body=None, **headers):
+            conn = http_client("127.0.0.1", http.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        def read():
+            status, data = request()
+            self.assertEqual(status, 200)
+            return json.loads(data)
+
+        headers = {"X-Inkloop": read()["token"]}
+        # Session A creates requirement N-03 -> design N-04 and binds it to the task.
+        self.assertEqual(self.cli("requirement", "并发删除保护"), "N-03")
+        self.assertEqual(self.cli("stage", "N-03", "design", "--title", "设计"), "N-04")
+        self.assertEqual(self.cli("bind", "N-03"), "N-03")
+        n03_before = next(n for n in read()["nodes"] if n["id"] == "N-03")
+        self.assertEqual(n03_before["revision"], 2)
+
+        # User opens delete dialog seeing [N-03, N-04]. Meanwhile Session B stages N-05 via CLI.
+        self.assertEqual(self.cli("stage", "N-03", "implementation", "--title", "实现"), "N-05")
+        n03_after = next(n for n in read()["nodes"] if n["id"] == "N-03")
+        self.assertEqual(n03_after["revision"], 2)
+
+        # Invalid expected_deleted payloads are rejected with 400.
+        for bad in (None, [], "N-03", ["X-01"]):
+            self.assertEqual(
+                request(
+                    "/api/nodes/delete",
+                    json.dumps({"id": "N-03", "revision": 2, "expected_deleted": bad}),
+                    **headers,
+                )[0],
+                400,
+            )
+
+        # Session A confirms stale cascade scope [N-03, N-04] -> 409 Conflict, ZERO nodes deleted!
+        status, body = request(
+            "/api/nodes/delete",
+            json.dumps({"id": "N-03", "revision": 2, "expected_deleted": ["N-03", "N-04"]}),
+            **headers,
+        )
+        self.assertEqual(status, 409, body)
+        remaining_ids = [n["id"] for n in read()["nodes"]]
+        self.assertEqual(remaining_ids, ["N-01", "N-02", "N-03", "N-04", "N-05"])
+
+        # After refreshing and confirming the updated scope [N-03, N-04, N-05], deletion succeeds.
+        status, body = request(
+            "/api/nodes/delete",
+            json.dumps({"id": "N-03", "revision": 2, "expected_deleted": ["N-03", "N-04", "N-05"]}),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["deleted"], ["N-03", "N-04", "N-05"])
+        self.assertEqual([n["id"] for n in read()["nodes"]], ["N-01", "N-02"])

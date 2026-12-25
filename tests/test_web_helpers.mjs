@@ -195,6 +195,18 @@ test("ApiClient attaches CSRF token header and parses errors", async () => {
   const res = await client.post("/api/nodes/update", { id: "N-01" });
   assert.deepEqual(res, { id: "N-01" });
   assert.equal(captured.opts.headers["X-Inkloop"], "secret-token");
+
+  const conflictClient = new ApiClient(async () => ({
+    ok: false,
+    status: 409,
+    async json() {
+      return { error: "待删除节点范围已变化" };
+    },
+  }));
+  await assert.rejects(
+    () => conflictClient.post("/api/nodes/delete", { id: "N-03", revision: 2, expected_deleted: ["N-03", "N-04"] }),
+    err => err.status === 409 && err.message.includes("范围已变化")
+  );
 });
 
 test("parseDelimited parses CSV and TSV including quotes and multiline cells", () => {

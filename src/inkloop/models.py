@@ -392,8 +392,13 @@ class TaskService:
                         (row["requirement_id"],),
                     )
 
-    def delete_node(self, ref: str, revision: Optional[int] = None) -> list:
+    def delete_node(self, ref: str, revision: Optional[int] = None, expected_deleted: Optional[list] = None) -> list:
         node_ref = EntityRef.parse(ref, "N")
+        expected_set = None
+        if expected_deleted is not None:
+            if not isinstance(expected_deleted, list) or not expected_deleted:
+                raise ValidationError("待删除节点范围无效")
+            expected_set = {EntityRef.parse(item, "N").format() for item in expected_deleted}
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT id, revision, kind, status, requirement_id, bound FROM node WHERE id=? AND deleted=0",
@@ -418,6 +423,9 @@ class TaskService:
                         (req_id,),
                     ):
                         ids.append(child["id"])
+            actual_refs = [EntityRef("N", item).format() for item in ids]
+            if expected_set is not None and set(actual_refs) != expected_set:
+                raise ConflictError("待删除节点范围已变化，请刷新后重新确认")
             for item in ids:
                 conn.execute("UPDATE node SET deleted=1, revision=revision+1 WHERE id=?", (item,))
             if req_id is not None and row["id"] != req_id and row["kind"] == NodeKind.DESIGN.value:
@@ -432,7 +440,7 @@ class TaskService:
                         "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
                         (req_id, req_id),
                     )
-        return [EntityRef("N", item).format() for item in ids]
+        return actual_refs
 
     def restore_node(self, ref: str) -> str:
         node_ref = EntityRef.parse(ref, "N")

@@ -31,7 +31,7 @@ export class InkloopApp {
       actions: {
         load: () => this.load(),
         leaveEditor: () => this.panel.leaveEditor(),
-        deleteNode: node => this.deleteNode(node),
+        deleteNode: (node, expectedDeleted) => this.deleteNode(node, expectedDeleted),
         changeComment: (item, action, body) => this.changeComment(item, action, body),
         onNodeSaved: (id, modeType, resetFilter) => {
           if (resetFilter) {
@@ -175,9 +175,17 @@ export class InkloopApp {
     }
   }
 
-  async deleteNode(node) {
-    const result = await this.mutateNode("/api/nodes/delete", { id: node.id, revision: node.revision }, "未确认删除。");
-    if (!result) return;
+  async deleteNode(node, expectedDeleted = null) {
+    const payload = { id: node.id, revision: node.revision };
+    if (Array.isArray(expectedDeleted) && expectedDeleted.length) {
+      payload.expected_deleted = expectedDeleted;
+    }
+    const result = await this.mutateNode("/api/nodes/delete", payload, "未确认删除。");
+    if (!result) {
+      this.store.invalidateCache();
+      await this.load();
+      return;
+    }
     for (const id of result.deleted || [node.id]) this.store.clearDraft(id);
     if ((result.deleted || [node.id]).includes(this.store.selectedId)) this.choose("");
     await this.load();

@@ -21,7 +21,11 @@ export class ApiClient {
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw Error(data.error || fallbackError);
+    if (!response.ok) {
+      const err = Error(data.error || fallbackError);
+      err.status = response.status;
+      throw err;
+    }
     return data;
   }
 

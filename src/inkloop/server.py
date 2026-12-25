@@ -196,7 +196,10 @@ class InkloopServer:
 
     def _post_node_delete(self, data: dict):
         rev = _require_revision(data, "缺少节点版本")
-        removed = self.service.delete_node(data.get("id"), rev)
+        expected_deleted = data["expected_deleted"] if "expected_deleted" in data else None
+        if "expected_deleted" in data and expected_deleted is None:
+            raise ValidationError("待删除节点范围无效")
+        removed = self.service.delete_node(data.get("id"), rev, expected_deleted)
         return {"id": data["id"], "deleted": removed}, 200
 
     def _post_node_bind(self, data: dict):

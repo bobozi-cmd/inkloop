@@ -208,7 +208,8 @@ export class DialogManager {
 
   openDeleteNode(node) {
     const downstream = this.store.getDeleteCascade(node);
-    this._deleting = { type: "node", node };
+    const expectedDeleted = [node.id, ...downstream.map(n => n.id)];
+    this._deleting = { type: "node", node, expectedDeleted };
     $("#deleteTitle").textContent = "删除这个节点？";
     $("#deleteText").textContent = downstream.length
       ? node.id +
@@ -336,8 +337,11 @@ export class DialogManager {
     $("#deleteNow").onclick = () => {
       this.confirmDelete.close();
       if (!this._deleting) return;
-      if (this._deleting.type === "node") this.actions.deleteNode(this._deleting.node);
-      else this.actions.changeComment(this._deleting.item, "delete");
+      if (this._deleting.type === "node") {
+        this.actions.deleteNode(this._deleting.node, this._deleting.expectedDeleted);
+      } else {
+        this.actions.changeComment(this._deleting.item, "delete");
+      }
     };
   }
 }

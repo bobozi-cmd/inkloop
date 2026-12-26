@@ -4,6 +4,7 @@ from .db import Database
 from .files import ArtifactContent, ArtifactFileService, ArtifactMeta
 from .models import ArtifactService, CommentService, RequirementWorkflow, TaskService
 from .server import InkloopRequestHandler, InkloopServer, server
+from .skill_docs import SkillActionResult, SkillInstaller
 
 __all__ = [
     "ArtifactContent",
@@ -16,6 +17,8 @@ __all__ = [
     "InkloopRequestHandler",
     "InkloopServer",
     "RequirementWorkflow",
+    "SkillActionResult",
+    "SkillInstaller",
     "TaskFormatter",
     "TaskService",
     "main",

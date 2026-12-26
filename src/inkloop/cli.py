@@ -8,6 +8,7 @@ from .db import Database
 from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
 from .server import InkloopServer
+from .skill_docs import SkillInstaller
 
 
 class TaskFormatter:
@@ -194,6 +195,28 @@ class InkloopCLI:
         g_pro.add_argument("--category", default="", help=cat_help)
         g_pro.add_argument("--summary", default="")
         g_pro.add_argument("--note", default="")
+
+        skill = sub.add_parser("skill", help="安装、更新或卸载用户级 Inkloop Skill（不修改任何项目文件）").add_subparsers(
+            dest="action", required=True
+        )
+        s_inst = skill.add_parser("install", help="安装或更新用户级 Inkloop Skill")
+        s_inst.add_argument(
+            "--dir",
+            dest="skill_dir",
+            type=Path,
+            help="自定义用户级 skills 根目录（默认 ~/.agents/skills）",
+        )
+        s_inst.add_argument("--cmd", help="写入 Skill 的 inkloop 命令路径（默认使用本机当前可执行文件路径；相对路径会转为绝对路径）")
+        s_inst.add_argument("--json", action="store_true")
+
+        s_uninst = skill.add_parser("uninstall", help="卸载用户级 Inkloop Skill")
+        s_uninst.add_argument(
+            "--dir",
+            dest="skill_dir",
+            type=Path,
+            help="自定义用户级 skills 根目录（需与安装时传入的 --dir 一致，默认 ~/.agents/skills）",
+        )
+        s_uninst.add_argument("--json", action="store_true")
         return p
 
     def _cmd_show(self, service: TaskService, args) -> None:
@@ -303,6 +326,17 @@ class InkloopCLI:
         service.comments.apply_action(args.command, args.ref, getattr(args, "body", None))
         print(args.ref)
 
+    def _cmd_skill(self, args) -> None:
+        installer = SkillInstaller()
+        if args.action == "install":
+            result = installer.install(cmd=args.cmd, custom_dir=args.skill_dir)
+        else:
+            result = installer.uninstall(custom_dir=args.skill_dir)
+        if args.json:
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(result.format_line())
+
     def run(self, argv=None) -> None:
         args = self.parser.parse_args(argv)
         db = Database(args.project.resolve() / ".inkloop" / "task.db")
@@ -310,6 +344,9 @@ class InkloopCLI:
             if args.command == "init":
                 db.initialize(args.title, args.goal)
                 print("已创建任务", args.title)
+                return
+            if args.command == "skill":
+                self._cmd_skill(args)
                 return
             if not db.exists():
                 raise ValidationError("请先运行 inkloop init 任务名称")

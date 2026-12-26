@@ -1,6 +1,7 @@
 import http.client
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from threading import Thread
 
@@ -572,12 +573,16 @@ class ArtifactAndPreviewTests(InkloopTestCase):
             ],
         )
 
-        # Fix #2: Digest drift detection on historical revision preview + missing file 404
+        # Fix #2: Digest drift detection (verified / modified / unverified) + missing file 404
         b_rev_id = after_aba["revisions"][1]["id"]
+        meta_current = json.loads(request(f"/api/artifacts/{a_id}/meta")[2])
+        self.assertIsNone(meta_current["content_status"])
         meta_clean = json.loads(request(f"/api/artifacts/{a_id}/meta?rev={b_rev_id}")[2])
+        self.assertEqual(meta_clean["content_status"], "verified")
         self.assertFalse(meta_clean["content_changed"])
         (docs / "b.md").write_text("# B modified on disk\n", encoding="utf-8")
         meta_drifted = json.loads(request(f"/api/artifacts/{a_id}/meta?rev={b_rev_id}")[2])
+        self.assertEqual(meta_drifted["content_status"], "modified")
         self.assertTrue(meta_drifted["content_changed"])
         (docs / "b.md").unlink()
         self.assertEqual(request(f"/api/artifacts/{a_id}/meta?rev={b_rev_id}")[0], 404)
@@ -619,3 +624,67 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         c_stale_after = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == c_id)
         self.assertEqual(c_stale_after["updated_at"], stale_ts)
         self.assertEqual(c_stale_after["revision"], c_stale["revision"] + 1)
+
+    def test_update_location_and_v8_migrated_unverified_preview(self):
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "u1.md").write_text("u1 original", encoding="utf-8")
+        (docs / "u2.md").write_text("u2 original", encoding="utf-8")
+        (docs / "u3.md").write_text("u3 original", encoding="utf-8")
+
+        # Contrast test: global add --node N-01 -> update --location u2 -> sync --location u3
+        art_id = self.cli("global", "add", "docs/u1.md", "--title", "版本对照", "--node", "N-01")
+        # Pure metadata edit preserves N-01
+        self.cli("global", "update", art_id, "--title", "版本对照（改标题）")
+        after_title = json.loads(self.cli("global", "list", "--json"))[0]
+        self.assertEqual(after_title["updated_by_node"], "N-01")
+
+        # Path change via update without --node clears updated_by_node & leaves v2 node_id empty, matching sync
+        self.cli("global", "update", art_id, "--location", "docs/u2.md")
+        self.cli("global", "sync", art_id, "--location", "docs/u3.md")
+        after_seq = json.loads(self.cli("global", "list", "--json"))[0]
+        self.assertIsNone(after_seq["updated_by_node"])
+        self.assertEqual(
+            [(r["location"], r["version"], r["node_id"]) for r in after_seq["revisions"]],
+            [
+                ("docs/u3.md", 3, None),
+                ("docs/u2.md", 2, None),
+                ("docs/u1.md", 1, "N-01"),
+            ],
+        )
+
+        # v8 -> v9 migrated revision has empty content_sha256 -> preview reports content_status="unverified"
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          PRAGMA foreign_keys=OFF;
+          DROP TABLE artifact_revision;
+          CREATE TABLE artifact_revision (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              artifact_id INTEGER NOT NULL REFERENCES artifact(id) ON DELETE CASCADE,
+              location TEXT NOT NULL,
+              node_id INTEGER REFERENCES node(id),
+              note TEXT NOT NULL DEFAULT '',
+              created TEXT NOT NULL
+          );
+          INSERT INTO artifact_revision(artifact_id, location, node_id, note, created) VALUES
+            (1, 'docs/u1.md', 1, 'v1', '2026-01-01'),
+            (1, 'docs/u2.md', NULL, 'v2', '2026-01-02');
+          PRAGMA user_version=8;
+        """)
+        # Overwrite u1.md on disk before opening with v9 server
+        (docs / "u1.md").write_text("completely different content after v8", encoding="utf-8")
+
+        request = self.start_server()
+        snap = json.loads(request("/api/task")[2])
+        revs = snap["artifacts"][0]["revisions"]
+        v1_rev_id = next(r["id"] for r in revs if r["version"] == 1)
+        # Ensure migration kept content_sha256 empty (never backfilled with post-edit disk content)
+        stored_sha = db.execute("SELECT content_sha256 FROM artifact_revision WHERE id=?", (v1_rev_id,)).fetchone()[0]
+        self.assertEqual(stored_sha, "")
+
+        status, _, body = request(f"/api/artifacts/{art_id}/meta?rev={v1_rev_id}")
+        self.assertEqual(status, 200)
+        meta = json.loads(body)
+        self.assertEqual(meta["content_status"], "unverified")
+        self.assertFalse(meta["content_changed"])

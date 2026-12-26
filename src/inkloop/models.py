@@ -406,11 +406,14 @@ class ArtifactService:
                 raise ValidationError("仅全局信息支持编辑元信息与演进版本")
             if revision is not None and revision != row["revision"]:
                 raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
+            location_changed = new_loc is not None and new_loc != row["location"]
             resolved_node = row["updated_by_node"]
-            if node_ref is not None:
+            if location_changed:
                 resolved_node = self._resolve_node_id(conn, node_ref)
                 updates["updated_by_node"] = resolved_node
-            location_changed = new_loc is not None and new_loc != row["location"]
+            elif node_ref is not None:
+                resolved_node = self._resolve_node_id(conn, node_ref)
+                updates["updated_by_node"] = resolved_node
             sha256 = ""
             if location_changed:
                 sha256 = self._validate_local_file_readable(new_loc)
@@ -623,7 +626,7 @@ class ArtifactService:
             if not row:
                 return None
             location = row["location"]
-            expected_sha256 = ""
+            expected_sha256 = None
             if revision_id is not None:
                 rev = conn.execute(
                     "SELECT location, kind, content_sha256 FROM artifact_revision WHERE id=? AND artifact_id=?",

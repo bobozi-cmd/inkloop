@@ -352,10 +352,18 @@ export class FileViewerDialog {
     }
     if (token !== this._token) return;
 
-    if (rev && meta.content_changed) {
+    this.bannerEl.classList.remove("info");
+    if (rev && (meta.content_status === "modified" || meta.content_changed)) {
       this.bannerEl.replaceChildren(
         icon("alert"),
         el("span", "", "原文件已修改：磁盘上该路径的内容与发布此版本时不一致，当前展示的是最新文件内容（Inkloop 仅记录路径，不保存副本）。")
+      );
+      this.bannerEl.hidden = false;
+    } else if (rev && meta.content_status === "unverified") {
+      this.bannerEl.classList.add("info");
+      this.bannerEl.replaceChildren(
+        icon("alert"),
+        el("span", "", "无法核验此版本：该记录缺少发布时的内容摘要或校验失败，当前展示磁盘文件（Inkloop 仅记录路径，不保存副本）。")
       );
       this.bannerEl.hidden = false;
     }

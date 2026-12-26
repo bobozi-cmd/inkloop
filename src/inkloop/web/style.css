@@ -228,6 +228,8 @@ dialog label,#help code{display:block;font-size:13px}dialog label{margin:15px 0 
 .viewerHead,.editorHead{padding:14px 18px;border-bottom:1px solid var(--line);background:white;flex:none;gap:12px}
 .viewerBanner{display:flex;align-items:flex-start;gap:8px;padding:9px 18px;background:#fffbeb;border-bottom:1px solid #f5d89a;color:#92400e;font-size:12.5px;line-height:1.5;flex:none}
 .viewerBanner svg{width:15px;height:15px;margin-top:2px;color:#d97706;flex:none}
+.viewerBanner.info{background:#f1f5f9;border-bottom-color:#cbd5e1;color:#334155}
+.viewerBanner.info svg{color:#64748b}
 .viewerHeading{min-width:0;flex:1}
 .viewerHeading h2{font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .viewerBadge{font-size:11px;font-weight:600;padding:2px 7px;border-radius:5px;background:#e8f1ff;color:#235abd;flex:none}

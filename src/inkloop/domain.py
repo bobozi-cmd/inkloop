@@ -272,7 +272,7 @@ class Artifact:
     updated_by_node: Optional[str] = None
     revision: int = 0
     revisions: list = field(default_factory=list)
-    expected_sha256: str = ""
+    expected_sha256: Optional[str] = None
 
     @property
     def is_web_url(self) -> bool:

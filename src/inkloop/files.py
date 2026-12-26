@@ -60,6 +60,7 @@ class ArtifactMeta:
     previewable: bool
     reason: Optional[str]
     content_changed: bool = False
+    content_status: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -74,6 +75,7 @@ class ArtifactMeta:
             "previewable": self.previewable,
             "reason": self.reason,
             "content_changed": self.content_changed,
+            "content_status": self.content_status,
         }
 
 
@@ -219,11 +221,21 @@ class ArtifactFileService:
             previewable = True
             reason = None
         content_changed = False
-        if artifact.expected_sha256:
-            try:
-                content_changed = self.compute_sha256(resolved) != artifact.expected_sha256
-            except OSError:
-                content_changed = False
+        content_status = None
+        if artifact.expected_sha256 is not None:
+            if not artifact.expected_sha256:
+                content_status = "unverified"
+            else:
+                try:
+                    actual = self.compute_sha256(resolved)
+                except OSError:
+                    content_status = "unverified"
+                else:
+                    if actual == artifact.expected_sha256:
+                        content_status = "verified"
+                    else:
+                        content_status = "modified"
+                        content_changed = True
         return ArtifactMeta(
             id=artifact.id,
             location=artifact.location,
@@ -236,6 +248,7 @@ class ArtifactFileService:
             previewable=previewable,
             reason=reason,
             content_changed=content_changed,
+            content_status=content_status,
         )
 
     def read(self, artifact: Artifact, download: bool = False) -> ArtifactContent:

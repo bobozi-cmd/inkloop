@@ -104,6 +104,7 @@ export class FileViewerDialog {
     this.badgeEl = $("#viewerBadge");
     this.subEl = $("#viewerSub");
     this.actionsEl = $("#viewerActions");
+    this.bannerEl = $("#viewerBanner");
     this.bodyEl = $("#viewerBody");
     this.footEl = $("#viewerFoot");
     this.fullscreenBtn = $("#viewerFullscreen");
@@ -115,6 +116,8 @@ export class FileViewerDialog {
     this.closeBtn.onclick = () => this.dialog.close();
     this.dialog.onclose = () => {
       this._token++;
+      this.bannerEl.hidden = true;
+      this.bannerEl.replaceChildren();
       this.bodyEl.replaceChildren();
     };
   }
@@ -313,11 +316,14 @@ export class FileViewerDialog {
     const token = ++this._token;
     setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
     const baseName = artifact.title || location.split("/").pop() || location;
-    this.titleEl.textContent = rev ? `${baseName}（历史版本）` : baseName;
+    const verSuffix = rev?.version ? `v${rev.version}` : "历史版本";
+    this.titleEl.textContent = rev ? `${baseName}（${verSuffix}）` : baseName;
     this.badgeEl.textContent = "加载中";
     this.badgeEl.hidden = false;
     this.subEl.textContent = rev?.node_id ? `${location} · 同步于 ${rev.node_id}` : location;
     this.actionsEl.replaceChildren();
+    this.bannerEl.hidden = true;
+    this.bannerEl.replaceChildren();
     this.bodyEl.replaceChildren(el("div", "viewerState", "正在读取文件…"));
     this.footEl.textContent = artifact.id + " · " + location;
     if (!this.dialog.open) this.dialog.showModal();
@@ -336,12 +342,25 @@ export class FileViewerDialog {
     } catch (err) {
       if (token !== this._token) return;
       this.badgeEl.textContent = err.status === 404 ? "文件缺失" : "无法读取";
-      this.bodyEl.replaceChildren(this._renderFallback(err.message || "无法读取文件", location));
+      const missingTitle = rev && err.status === 404 ? "历史版本原文件已缺失" : err.message || "无法读取文件";
+      const missingDetail =
+        rev && err.status === 404
+          ? `${location} — 该路径文件已不存在或已被移动（Inkloop 仅记录路径，不保存文件副本）。`
+          : location;
+      this.bodyEl.replaceChildren(this._renderFallback(missingTitle, missingDetail));
       return;
     }
     if (token !== this._token) return;
 
-    this.badgeEl.textContent = (rev ? "历史 · " : "") + (KIND_LABELS[meta.kind] || "文件");
+    if (rev && meta.content_changed) {
+      this.bannerEl.replaceChildren(
+        icon("alert"),
+        el("span", "", "原文件已修改：磁盘上该路径的内容与发布此版本时不一致，当前展示的是最新文件内容（Inkloop 仅记录路径，不保存副本）。")
+      );
+      this.bannerEl.hidden = false;
+    }
+
+    this.badgeEl.textContent = (rev ? `${verSuffix} · ` : "") + (KIND_LABELS[meta.kind] || "文件");
     this.footEl.textContent = [meta.id, meta.location, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
     this.actionsEl.append(FileViewerDialog._downloadLink(meta.id, "下载", revId));
 
@@ -476,6 +495,8 @@ export class FileViewerDialog {
     this.badgeEl.hidden = !badge;
     this.subEl.textContent = subtitle;
     this.actionsEl.replaceChildren();
+    this.bannerEl.hidden = true;
+    this.bannerEl.replaceChildren();
     this.footEl.textContent = subtitle || title || "";
 
     let rawMode = false;

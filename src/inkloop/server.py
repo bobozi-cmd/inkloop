@@ -225,6 +225,7 @@ class InkloopServer:
                 node_ref=data["node"] if "node" in data else None,
                 note=data.get("note", ""),
                 revision=rev,
+                mode=data.get("mode"),
             )
         return {"id": ref, "freshness": freshness.value}, 200
 

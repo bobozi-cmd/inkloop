@@ -242,6 +242,9 @@ class ArtifactRevision:
     node_id: Optional[str] = None
     note: str = ""
     created: str = ""
+    kind: str = "version"
+    version: Optional[int] = None
+    content_sha256: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -250,6 +253,8 @@ class ArtifactRevision:
             "node_id": self.node_id,
             "note": self.note,
             "created": self.created,
+            "kind": self.kind,
+            "version": self.version,
         }
 
 
@@ -267,6 +272,7 @@ class Artifact:
     updated_by_node: Optional[str] = None
     revision: int = 0
     revisions: list = field(default_factory=list)
+    expected_sha256: str = ""
 
     @property
     def is_web_url(self) -> bool:

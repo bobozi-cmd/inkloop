@@ -271,31 +271,47 @@ test("TaskStore manages dual views and filters global info by preset and custom 
   assert.equal(store.findGlobalByLocation("docs/other.svg"), null);
 });
 
-test("classifyRevisions separates distinct file snapshots from in-place update records", () => {
-  // Single-path Markdown edited in-place twice -> 1 snapshot (v1 current), 1 check record
+test("classifyRevisions preserves immutable server versions across A->B->A and in-place checks", () => {
+  // Single-path Markdown edited in-place twice -> 1 version (v1), 1 check record
   const inPlace = classifyRevisions([
-    { id: 2, location: "docs/conv.md", note: "确认已更新" },
-    { id: 1, location: "docs/conv.md", note: "初始登记" },
+    { id: 2, location: "docs/conv.md", kind: "check", version: null, note: "确认已更新" },
+    { id: 1, location: "docs/conv.md", kind: "version", version: 1, note: "初始登记" },
   ]);
   assert.equal(inPlace.snapshotCount, 1);
-  assert.equal(inPlace.entries[0].isSnapshot, true);
-  assert.equal(inPlace.entries[0].versionNo, 1);
-  assert.equal(inPlace.entries[1].isSnapshot, false);
-  assert.equal(inPlace.entries[1].versionNo, null);
+  assert.equal(inPlace.entries[0].isSnapshot, false);
+  assert.equal(inPlace.entries[0].versionNo, null);
+  assert.equal(inPlace.entries[1].isSnapshot, true);
+  assert.equal(inPlace.entries[1].versionNo, 1);
 
-  // Diagram with v1, an in-place check on v1, then upgraded to v2 -> v2 (current), v1 (snapshot), check record
+  // A -> B -> A keeps B as v2 and assigns A as v3
+  const aba = classifyRevisions([
+    { id: 3, location: "docs/a.md", kind: "version", version: 3 },
+    { id: 2, location: "docs/b.md", kind: "version", version: 2 },
+    { id: 1, location: "docs/a.md", kind: "version", version: 1 },
+  ]);
+  assert.equal(aba.snapshotCount, 3);
+  assert.deepEqual(
+    aba.entries.map(e => [e.rev.location, e.isSnapshot, e.versionNo]),
+    [
+      ["docs/a.md", true, 3],
+      ["docs/b.md", true, 2],
+      ["docs/a.md", true, 1],
+    ]
+  );
+
+  // A -> in-place check -> B keeps original A as v1, check as null, B as v2
   const mixed = classifyRevisions([
-    { id: 3, location: "docs/arch-v2.svg", note: "发布新版本" },
-    { id: 2, location: "docs/arch-v1.svg", note: "确认已更新" },
-    { id: 1, location: "docs/arch-v1.svg", note: "初始登记" },
+    { id: 3, location: "docs/arch-v2.svg", kind: "version", version: 2 },
+    { id: 2, location: "docs/arch-v1.svg", kind: "check", version: null },
+    { id: 1, location: "docs/arch-v1.svg", kind: "version", version: 1 },
   ]);
   assert.equal(mixed.snapshotCount, 2);
   assert.deepEqual(
     mixed.entries.map(e => [e.isSnapshot, e.versionNo]),
     [
       [true, 2],
-      [true, 1],
       [false, null],
+      [true, 1],
     ]
   );
 

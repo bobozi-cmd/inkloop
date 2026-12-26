@@ -384,16 +384,24 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         self.assertEqual(request(f"/api/artifacts/{a1}/meta?rev=9999")[0], 404)
         self.assertEqual(request(f"/api/artifacts/{a2}/meta?rev={rev_v2_id}")[0], 404)
 
-        # Symlink escape in a historical revision is still blocked (403)
+        # Symlink escape in a historical revision (e.g., replaced on disk after attach) is still blocked (403)
+        (docs / "swap-link.txt").write_text("initial ok", encoding="utf-8")
         status, _, body = request(
             "/api/artifacts",
-            json.dumps({"target": "task", "location": "docs/bad-link.txt", "title": "越权测试"}),
+            json.dumps({"target": "task", "location": "docs/swap-link.txt", "title": "越权测试"}),
             **headers,
         )
         self.assertEqual(status, 200, body)
         a_bad = json.loads(body)["id"]
         bad_rev_id = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_bad)["revisions"][0]["id"]
+        (docs / "swap-link.txt").unlink()
+        (docs / "swap-link.txt").symlink_to(secret)
         self.assertEqual(request(f"/api/artifacts/{a_bad}/raw?rev={bad_rev_id}")[0], 403)
+        # Attaching a symlink escape directly as global artifact is also rejected (403)
+        self.assertEqual(
+            request("/api/artifacts", json.dumps({"target": "task", "location": "docs/bad-link.txt"}), **headers)[0],
+            403,
+        )
 
         # Promote node artifact via HTTP API (overlong/multiline category rejects atomically before mutating target)
         node_art = self.cli("artifact", "add", "N-01", "docs/arch-v1.svg")
@@ -507,3 +515,107 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         self.assertEqual(cur_final["title"], "新页面改标题")
         self.assertEqual(cur_final["location"], "docs/er-v2.svg")
         self.assertEqual(cur_final["revision"], 3)
+
+    def test_pr7_review_fixes_version_stability_digest_drift_missing_add_cli_node_and_timestamp(self):
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "a.md").write_text("# A v1\n", encoding="utf-8")
+        (docs / "b.md").write_text("# B v2\n", encoding="utf-8")
+
+        request = self.start_server()
+        token = json.loads(request("/api/task")[2])["token"]
+        headers = {"X-Inkloop": token}
+
+        # Fix #3: First-time missing global file is rejected on both Web API and CLI with zero leftover rows
+        self.assertEqual(
+            request("/api/artifacts", json.dumps({"target": "task", "location": "docs/missing.md"}), **headers)[0],
+            400,
+        )
+        self.cli("global", "add", "docs/missing.md", fail=True)
+        self.cli("artifact", "add", "task", "docs/missing.md", fail=True)
+        self.assertEqual(json.loads(request("/api/task")[2])["artifacts"], [])
+
+        # Fix #1 (A -> B -> A): Reusing an old path assigns immutable v3 and NEVER renumbers b.md (v2)
+        a_id = self.cli("global", "add", "docs/a.md", "--title", "架构说明", "--node", "N-01")
+        # ./docs/a.md normalized on server must be rejected when mode="version"
+        cur = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_id)
+        self.assertEqual(
+            request(
+                "/api/artifacts/freshness",
+                json.dumps({
+                    "id": a_id,
+                    "revision": cur["revision"],
+                    "freshness": "current",
+                    "mode": "version",
+                    "location": "./docs/a.md",
+                }),
+                **headers,
+            )[0],
+            400,
+        )
+        # Publish B (v2) via CLI WITHOUT --node (Fix #4: must NOT inherit N-01)
+        self.cli("global", "sync", a_id, "--location", "docs/b.md")
+        after_b = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_id)
+        self.assertIsNone(after_b["updated_by_node"])
+        self.assertIsNone(after_b["revisions"][0]["node_id"])
+        self.assertEqual(after_b["revisions"][1]["node_id"], "N-01")
+
+        # Re-publish A -> becomes v3, while B stays v2 and original A stays v1
+        self.cli("global", "sync", a_id, "--location", "docs/a.md", "--node", "N-02")
+        after_aba = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_id)
+        self.assertEqual(
+            [(r["location"], r["kind"], r["version"]) for r in after_aba["revisions"]],
+            [
+                ("docs/a.md", "version", 3),
+                ("docs/b.md", "version", 2),
+                ("docs/a.md", "version", 1),
+            ],
+        )
+
+        # Fix #2: Digest drift detection on historical revision preview + missing file 404
+        b_rev_id = after_aba["revisions"][1]["id"]
+        meta_clean = json.loads(request(f"/api/artifacts/{a_id}/meta?rev={b_rev_id}")[2])
+        self.assertFalse(meta_clean["content_changed"])
+        (docs / "b.md").write_text("# B modified on disk\n", encoding="utf-8")
+        meta_drifted = json.loads(request(f"/api/artifacts/{a_id}/meta?rev={b_rev_id}")[2])
+        self.assertTrue(meta_drifted["content_changed"])
+        (docs / "b.md").unlink()
+        self.assertEqual(request(f"/api/artifacts/{a_id}/meta?rev={b_rev_id}")[0], 404)
+
+        # Fix #1 (A -> in-place check -> B): original A stays v1, check stays check/None, new file gets v2
+        (docs / "c1.md").write_text("c1", encoding="utf-8")
+        (docs / "c2.md").write_text("c2", encoding="utf-8")
+        c_id = self.cli("global", "add", "docs/c1.md", "--title", "规范")
+        self.cli("global", "sync", c_id, "--note", "原地校对")
+        self.cli("global", "sync", c_id, "--location", "docs/c2.md", "--note", "换新文件")
+        c_item = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == c_id)
+        self.assertEqual(
+            [(r["location"], r["kind"], r["version"]) for r in c_item["revisions"]],
+            [
+                ("docs/c2.md", "version", 2),
+                ("docs/c1.md", "check", None),
+                ("docs/c1.md", "version", 1),
+            ],
+        )
+
+        # Fix #5: Editing title/category/summary does NOT overwrite updated_at, while still incrementing revision
+        orig_updated_at = c_item["updated_at"]
+        orig_rev = c_item["revision"]
+        status, _, _ = request(
+            "/api/artifacts/update",
+            json.dumps({"id": c_id, "revision": orig_rev, "title": "规范（仅改标题）", "summary": "补充说明"}),
+            **headers,
+        )
+        self.assertEqual(status, 200)
+        c_edited = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == c_id)
+        self.assertEqual(c_edited["updated_at"], orig_updated_at)
+        self.assertEqual(c_edited["revision"], orig_rev + 1)
+
+        # Stale timestamp is also preserved across pure metadata edits
+        self.cli("global", "stale", c_id, "--reason", "待同步")
+        c_stale = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == c_id)
+        stale_ts = c_stale["updated_at"]
+        self.cli("global", "update", c_id, "--category", "规范")
+        c_stale_after = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == c_id)
+        self.assertEqual(c_stale_after["updated_at"], stale_ts)
+        self.assertEqual(c_stale_after["revision"], c_stale["revision"] + 1)

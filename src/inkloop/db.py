@@ -39,7 +39,10 @@ CREATE TABLE IF NOT EXISTS artifact_revision (
   location TEXT NOT NULL,
   node_id INTEGER REFERENCES node(id),
   note TEXT NOT NULL DEFAULT '',
-  created TEXT NOT NULL
+  created TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'version' CHECK(kind IN ('version','check')),
+  version INTEGER,
+  content_sha256 TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -47,7 +50,7 @@ CREATE TABLE IF NOT EXISTS artifact_revision (
 class Database:
     """Encapsulates SQLite connections, migrations, and transaction boundaries."""
 
-    SCHEMA_VERSION = 8
+    SCHEMA_VERSION = 9
 
     def __init__(self, path):
         self.path = Path(path)
@@ -154,6 +157,38 @@ class Database:
                     art_cols = {r[1] for r in conn.execute("PRAGMA table_info(artifact)")}
                     if "revision" not in art_cols:
                         conn.execute("ALTER TABLE artifact ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+                if version < 9:
+                    rev_cols = {r[1] for r in conn.execute("PRAGMA table_info(artifact_revision)")}
+                    rev_migrations = [
+                        ("kind", "TEXT NOT NULL DEFAULT 'version' CHECK(kind IN ('version','check'))"),
+                        ("version", "INTEGER"),
+                        ("content_sha256", "TEXT NOT NULL DEFAULT ''"),
+                    ]
+                    for col_name, col_def in rev_migrations:
+                        if col_name not in rev_cols:
+                            conn.execute(f"ALTER TABLE artifact_revision ADD COLUMN {col_name} {col_def}")
+                    # Backfill immutable version numbers for existing revision rows (oldest -> newest per artifact)
+                    rows = conn.execute(
+                        "SELECT id, artifact_id, location, version FROM artifact_revision ORDER BY artifact_id, id ASC"
+                    ).fetchall()
+                    prev_by_art = {}
+                    ver_by_art = {}
+                    for r in rows:
+                        art_id = r["artifact_id"]
+                        prev_loc = prev_by_art.get(art_id)
+                        if prev_loc is None or r["location"] != prev_loc:
+                            ver_no = ver_by_art.get(art_id, 0) + 1
+                            ver_by_art[art_id] = ver_no
+                            conn.execute(
+                                "UPDATE artifact_revision SET kind='version', version=? WHERE id=?",
+                                (ver_no, r["id"]),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE artifact_revision SET kind='check', version=NULL WHERE id=?",
+                                (r["id"],),
+                            )
+                        prev_by_art[art_id] = r["location"]
                     conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
         finally:
             conn.execute("PRAGMA legacy_alter_table=OFF")

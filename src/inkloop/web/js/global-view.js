@@ -12,26 +12,37 @@ const PRESET_TONE = {
 };
 
 /**
- * Classifies artifact_revision rows (newest -> oldest) into distinct viewable
- * file versions vs in-place update check records so users never mistake an
- * in-place edit log for an archived content snapshot.
+ * Normalizes artifact_revision rows (newest -> oldest) using immutable
+ * server-assigned `kind` ('version' | 'check') and `version` numbers so
+ * reusing an old path or doing in-place checks never renumbers published versions.
  */
 export function classifyRevisions(revisions = []) {
-  const seenPaths = new Set();
-  const raw = revisions.map((rev, idx) => {
-    const isCurrent = idx === 0;
-    const isSnapshot = !seenPaths.has(rev.location);
-    seenPaths.add(rev.location);
-    return { rev, isCurrent, isSnapshot, versionNo: null };
-  });
-  let snapshotCount = raw.filter(entry => entry.isSnapshot).length;
-  let nextNo = snapshotCount;
-  for (const entry of raw) {
-    if (entry.isSnapshot) {
-      entry.versionNo = nextNo--;
-    }
+  const hasServerKind = revisions.some(rev => rev.kind === "version" || rev.kind === "check");
+  if (hasServerKind) {
+    let seenLatestVersion = false;
+    const entries = revisions.map(rev => {
+      const isSnapshot = rev.kind !== "check";
+      const isCurrent = isSnapshot && !seenLatestVersion;
+      if (isSnapshot) seenLatestVersion = true;
+      return { rev, isCurrent, isSnapshot, versionNo: isSnapshot ? rev.version : null };
+    });
+    const snapshotCount = entries.filter(entry => entry.isSnapshot).length;
+    return { entries, snapshotCount, totalCount: revisions.length };
   }
-  return { entries: raw, snapshotCount, totalCount: revisions.length };
+  // Fallback for legacy payloads without server-assigned kind/version
+  const chrono = [...revisions].reverse();
+  let prevLoc = null;
+  let nextNo = 0;
+  const annotated = chrono.map(rev => {
+    const isSnapshot = prevLoc === null || rev.location !== prevLoc;
+    prevLoc = rev.location;
+    if (isSnapshot) nextNo += 1;
+    return { rev, isCurrent: false, isSnapshot, versionNo: isSnapshot ? nextNo : null };
+  });
+  const entries = annotated.reverse();
+  const latestSnap = entries.find(e => e.isSnapshot);
+  if (latestSnap) latestSnap.isCurrent = true;
+  return { entries, snapshotCount: nextNo, totalCount: revisions.length };
 }
 
 export function defaultGlobalTitle(location) {

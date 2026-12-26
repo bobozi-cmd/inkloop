@@ -244,7 +244,7 @@ export class DialogManager {
     const locInput = $("#globalLocation");
     if (isVersion) {
       locInput.readOnly = false;
-      $("#globalLocationHint").textContent = "填写新版本文件路径；旧文件会自动保留为可查看的历史版本。";
+      $("#globalLocationHint").textContent = "填写新版本文件路径；Inkloop 仅记录旧路径，请保留原文件并避免覆盖。";
       $("#submitGlobal").textContent = "发布新版本";
       locInput.focus();
       locInput.select();
@@ -300,7 +300,7 @@ export class DialogManager {
       $("#globalCategory").value = item.category || "";
       $("#globalSummary").value = item.summary || "";
       $("#globalNote").value = "";
-      $("#globalLocationHint").textContent = "仅修改标题/分类/说明不会覆盖文件版本；修改路径时旧路径自动保留到历史版本。";
+      $("#globalLocationHint").textContent = "仅修改标题/分类/说明不会改动同步时间或文件版本；修改路径时 Inkloop 仅记录旧路径，请保留原文件并避免覆盖。";
       $("#submitGlobal").textContent = "保存修改";
     } else if (isSync) {
       const item = mode.item;
@@ -598,15 +598,12 @@ export class DialogManager {
       } else if (mode.type === "sync") {
         const item = mode.item;
         const nextLoc = $("#globalLocation").value.trim();
-        if (mode.submode === "version" && nextLoc === item.location) {
-          $("#globalError").textContent = "发布新版本请填写新的文件路径；如原地修改文件请切换到「确认已更新」。";
-          return;
-        }
         url = "/api/artifacts/freshness";
         payload = {
           id: item.id,
           revision: item.revision,
           freshness: "current",
+          mode: mode.submode || "check",
           node: $("#globalNode").value || "",
           note: $("#globalNote").value.trim(),
         };

@@ -1,4 +1,4 @@
-import { DEFAULT_GLOBAL_CATEGORIES } from "./global-view.js";
+import { DEFAULT_GLOBAL_CATEGORIES, classifyRevisions, defaultGlobalTitle } from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, STAGE_HINTS, el, icon, shortcuts } from "./panel.js";
 import { guessArtifactIcon } from "./viewer.js";
@@ -168,13 +168,23 @@ export class DialogManager {
       }
       const ops = el("div", "artifactOps");
       if (this._artifactTarget !== "task") {
-        const promote = el("button", "artifactAction promoteAction", "");
-        promote.type = "button";
-        promote.title = "沉淀为全局信息";
-        promote.setAttribute("aria-label", "沉淀为全局信息 " + item.location);
-        promote.append(icon("promote"));
-        promote.onclick = () => this.openGlobalPromote(item, this._artifactTarget);
-        ops.append(promote);
+        const existingGlobal = this.store.findGlobalByLocation(item.location);
+        if (existingGlobal) {
+          const inGlobal = el("button", "artifactPill inGlobalBtn", "已在全局 · 查看");
+          inGlobal.type = "button";
+          inGlobal.title = `已登记为 ${existingGlobal.id}，点击前往全局信息查看`;
+          inGlobal.onclick = () => {
+            this.artifactDialog.close();
+            this.actions.openGlobalView();
+          };
+          ops.append(inGlobal);
+        } else {
+          const promote = el("button", "artifactPill addGlobalBtn", "添加到全局");
+          promote.type = "button";
+          promote.title = "添加到全局信息（新建或作为已有信息的新版本）";
+          promote.onclick = () => this.openGlobalPromote(item, this._artifactTarget);
+          ops.append(promote);
+        }
       }
       if (!web) {
         const copy = el("button", "artifactAction", "");
@@ -200,7 +210,7 @@ export class DialogManager {
       row.append(link, ops);
       list.append(row);
     }
-    $("#artifactInfo").textContent = "点击本地文件在线预览，点向上箭头可沉淀为全局信息；移除关联不会删除原文件。";
+    $("#artifactInfo").textContent = "点击本地文件在线预览，可一键「添加到全局」；移除关联不会删除原文件。";
   }
 
   async _changeArtifact(url, data) {
@@ -225,6 +235,28 @@ export class DialogManager {
     this.artifactInput.focus();
   }
 
+  _setSyncSubmode(submode) {
+    if (!this._globalMode || this._globalMode.type !== "sync") return;
+    const isVersion = submode === "version";
+    this._globalMode.submode = isVersion ? "version" : "check";
+    $("#syncModeCheckBtn").setAttribute("aria-pressed", String(!isVersion));
+    $("#syncModeVersionBtn").setAttribute("aria-pressed", String(isVersion));
+    const locInput = $("#globalLocation");
+    if (isVersion) {
+      locInput.readOnly = false;
+      $("#globalLocationHint").textContent = "填写新版本文件路径；旧文件会自动保留为可查看的历史版本。";
+      $("#submitGlobal").textContent = "发布新版本";
+      locInput.focus();
+      locInput.select();
+    } else {
+      locInput.value = this._globalMode.item.location;
+      locInput.readOnly = true;
+      $("#globalLocationHint").textContent = "保持原路径不变，记录一次更新确认（历史正文由 Git 管理）。";
+      $("#submitGlobal").textContent = "确认已更新";
+    }
+    $("#globalError").textContent = "";
+  }
+
   _openGlobalModal(mode) {
     if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
     this._globalMode = mode;
@@ -233,8 +265,17 @@ export class DialogManager {
     const isSync = mode.type === "sync";
     const isPromote = mode.type === "promote";
 
+    const ctxEl = $("#globalSyncContext");
+    ctxEl.replaceChildren();
+    ctxEl.hidden = true;
+
+    $("#globalSyncModeWrap").hidden = !isSync;
     $("#globalTargetWrap").hidden = !isPromote;
-    $("#globalMetaFields").hidden = isSync;
+    $("#globalTitleWrap").hidden = isSync;
+    const moreDetails = $("#globalMoreDetails");
+    moreDetails.hidden = isSync;
+    moreDetails.classList.toggle("flatDetails", !isPromote);
+    moreDetails.open = !isPromote;
     $("#globalNodeWrap").hidden = isPromote;
     $("#globalNoteWrap").hidden = isEdit;
     $("#globalLocation").readOnly = isPromote;
@@ -249,50 +290,67 @@ export class DialogManager {
       $("#globalCategory").value = "";
       $("#globalSummary").value = "";
       $("#globalNote").value = "";
-      $("#globalLocationHint").textContent = "仅登记文件路径或链接，正文不存数据库；支持架构图、ER 图、目录约束等。";
+      $("#globalLocationHint").textContent = "仅登记文件路径或链接，正文保留在本地文件。";
       $("#submitGlobal").textContent = "添加全局信息";
     } else if (isEdit) {
       const item = mode.item;
-      $("#globalDialogTitle").textContent = "编辑全局信息 · " + item.id;
+      $("#globalDialogTitle").textContent = "编辑属性 · " + item.id;
       $("#globalLocation").value = item.location;
       $("#globalTitle").value = item.title || "";
       $("#globalCategory").value = item.category || "";
       $("#globalSummary").value = item.summary || "";
       $("#globalNote").value = "";
-      $("#globalLocationHint").textContent = "修改路径时，旧路径自动保留到演进历史，不影响历史节点快照。";
+      $("#globalLocationHint").textContent = "仅修改标题/分类/说明不会覆盖文件版本；修改路径时旧路径自动保留到历史版本。";
       $("#submitGlobal").textContent = "保存修改";
     } else if (isSync) {
       const item = mode.item;
-      $("#globalDialogTitle").textContent = (item.freshness === "stale" ? "标记已同步 · " : "更新版本 · ") + item.id;
+      $("#globalDialogTitle").textContent = `更新全局信息 · ${item.title || item.id}`;
+      if (item.freshness === "stale" && item.stale_reason) {
+        const reasonRow = el("div", "syncContextStale");
+        reasonRow.append(icon("alert"), el("span", "", "待更新原因：" + item.stale_reason));
+        ctxEl.append(reasonRow);
+      }
+      if (item.updated_by_node) {
+        const nodeObj = this.store.getNode(item.updated_by_node);
+        const refLabel = nodeObj ? `${item.updated_by_node} · ${nodeObj.title}` : item.updated_by_node;
+        ctxEl.append(el("div", "syncContextRef", "上次同步节点：" + refLabel));
+      }
+      ctxEl.hidden = !ctxEl.children.length;
       $("#globalLocation").value = item.location;
       $("#globalNote").value = "";
-      $("#globalLocationHint").textContent = "原地更新文档可保持原路径；若产出新版架构图/ER 图，请填新路径以保留旧快照进演进历史。";
-      $("#submitGlobal").textContent = "确认已同步";
+      this._setSyncSubmode("check");
     } else if (isPromote) {
       const item = mode.item;
       const targetSel = $("#globalTarget");
-      targetSel.replaceChildren(el("option", "", "新建一条全局信息"));
+      targetSel.replaceChildren(el("option", "", "新建全局信息"));
       targetSel.firstChild.value = "";
       for (const g of this.store.task.artifacts || []) {
-        const label = `${g.id} · ${g.title || g.location}`;
+        const label = `作为已有信息的新版本 · ${g.id} ${g.title || g.location}`;
         const opt = el("option", "", label);
         opt.value = g.id;
         targetSel.append(opt);
       }
       targetSel.value = "";
-      $("#globalDialogTitle").textContent = "沉淀为全局信息";
+      $("#globalDialogTitle").textContent = "添加到全局信息";
       $("#globalLocation").value = item.location;
-      $("#globalTitle").value = "";
+      $("#globalTitle").value = defaultGlobalTitle(item.location);
       $("#globalCategory").value = "";
       $("#globalSummary").value = "";
-      $("#globalNote").value = mode.sourceNodeId ? "沉淀自 " + mode.sourceNodeId : "";
-      $("#globalLocationHint").textContent = "原节点产物将作为历史快照保留不变；可新建全局项或更新已有全局项为新版本。";
-      $("#submitGlobal").textContent = "确认沉淀";
+      $("#globalNote").value = mode.sourceNodeId ? "来自 " + mode.sourceNodeId : "";
+      $("#globalLocationHint").textContent = "原节点产物将作为历史快照保留不变。";
+      $("#submitGlobal").textContent = "确认添加";
     }
 
     this._renderCategoryPresets();
     this.globalDialog.showModal();
-    (isPromote ? $("#globalTarget") : $("#globalLocation")).focus();
+    if (isSync) {
+      $("#globalNote").focus();
+    } else if (isPromote) {
+      $("#globalTitle").focus();
+      $("#globalTitle").select();
+    } else {
+      $("#globalLocation").focus();
+    }
   }
 
   _renderCategoryPresets() {
@@ -329,7 +387,7 @@ export class DialogManager {
   }
 
   openGlobalAdd() {
-    this._openGlobalModal({ type: "add", nodeId: this.store.selectedId });
+    this._openGlobalModal({ type: "add", nodeId: "" });
   }
 
   openGlobalEdit(item) {
@@ -337,7 +395,7 @@ export class DialogManager {
   }
 
   openGlobalSync(item) {
-    this._openGlobalModal({ type: "sync", item, nodeId: item.updated_by_node || this.store.selectedId });
+    this._openGlobalModal({ type: "sync", item, nodeId: "" });
   }
 
   openGlobalPromote(item, sourceNodeId) {
@@ -369,24 +427,25 @@ export class DialogManager {
       this.historyDialog.close();
       return;
     }
-    $("#historyTitle").textContent = `演进历史 · ${item.title || item.id}`;
+    const { entries, snapshotCount } = classifyRevisions(item.revisions || []);
+    $("#historyTitle").textContent = `${snapshotCount > 1 ? "历史版本" : "更新记录"} · ${item.title || item.id}`;
     $("#historySub").textContent = `${item.id} · 当前路径：${item.location}`;
     const list = $("#historyList");
     list.replaceChildren();
-    const revisions = item.revisions || [];
-    if (!revisions.length) {
+    if (!entries.length) {
       list.append(el("div", "artifactEmpty", "暂无历史记录。"));
       return;
     }
-    const total = revisions.length;
-    revisions.forEach((rev, idx) => {
-      const versionNo = total - idx;
-      const isCurrent = idx === 0;
-      const row = el("div", "historyRow" + (isCurrent ? " current" : ""));
+    for (const { rev, isCurrent, isSnapshot, versionNo } of entries) {
+      const row = el("div", "historyRow" + (isCurrent ? " current" : isSnapshot ? "" : " checkRecord"));
       const top = el("div", "row");
       const left = el("div", "inline");
-      left.append(el("span", "verBadge" + (isCurrent ? " current" : ""), `v${versionNo}`));
-      if (isCurrent) left.append(el("span", "curLabel", "当前版本"));
+      if (isSnapshot) {
+        left.append(el("span", "verBadge" + (isCurrent ? " current" : ""), `v${versionNo}`));
+        left.append(el("span", isCurrent ? "curLabel" : "snapLabel", isCurrent ? "当前版本" : "历史版本"));
+      } else {
+        left.append(el("span", "verBadge checkBadge", "更新记录"));
+      }
       if (rev.node_id) {
         const jump = el("button", "nodeJumpBtn", "同步于 " + rev.node_id);
         jump.type = "button";
@@ -398,16 +457,21 @@ export class DialogManager {
       }
       const right = el("div", "inline");
       if (rev.created) right.append(el("span", "globalTime", formatStamp(rev.created)));
-      const viewBtn = el("button", "viewerBtn", MarkdownRenderer.isWebUrl(rev.location) ? "打开链接" : "查看该版本");
-      viewBtn.type = "button";
-      viewBtn.onclick = () => this.viewer.openArtifact(item, rev);
-      right.append(viewBtn);
+      if (isSnapshot) {
+        const viewBtn = el("button", "viewerBtn", MarkdownRenderer.isWebUrl(rev.location) ? "打开链接" : "查看该版本");
+        viewBtn.type = "button";
+        viewBtn.onclick = () => this.viewer.openArtifact(item, rev);
+        right.append(viewBtn);
+      }
       top.append(left, right);
       row.append(top);
       row.append(el("div", "historyPath", rev.location));
       if (rev.note) row.append(el("div", "historyNote", rev.note));
+      if (!isSnapshot) {
+        row.append(el("div", "historyHint", "原文件维护记录（历史正文由 Git 管理）"));
+      }
       list.append(row);
-    });
+    }
   }
 
   openRemoveGlobal(item) {
@@ -475,6 +539,8 @@ export class DialogManager {
     };
 
     // Global artifact modal
+    $("#syncModeCheckBtn").onclick = () => this._setSyncSubmode("check");
+    $("#syncModeVersionBtn").onclick = () => this._setSyncSubmode("version");
     $("#globalCategory").oninput = () => this._syncCategoryPresetSelection();
     $("#globalTarget").onchange = e => {
       const chosen = (this.store.task?.artifacts || []).find(a => a.id === e.target.value);
@@ -482,6 +548,11 @@ export class DialogManager {
         $("#globalTitle").value = chosen.title || "";
         $("#globalCategory").value = chosen.category || "";
         $("#globalSummary").value = chosen.summary || "";
+        this._syncCategoryPresetSelection();
+      } else if (this._globalMode?.type === "promote") {
+        $("#globalTitle").value = defaultGlobalTitle(this._globalMode.item.location);
+        $("#globalCategory").value = "";
+        $("#globalSummary").value = "";
         this._syncCategoryPresetSelection();
       }
     };
@@ -507,34 +578,56 @@ export class DialogManager {
           note: $("#globalNote").value.trim(),
         };
       } else if (mode.type === "edit") {
+        const item = mode.item;
         url = "/api/artifacts/update";
-        payload = {
-          id: mode.item.id,
-          location: $("#globalLocation").value.trim(),
-          title: $("#globalTitle").value.trim(),
-          category: $("#globalCategory").value.trim(),
-          summary: $("#globalSummary").value.trim(),
-          node: $("#globalNode").value || "",
-        };
+        payload = { id: item.id, revision: item.revision };
+        const nextLoc = $("#globalLocation").value.trim();
+        const nextTitle = $("#globalTitle").value.trim();
+        const nextCat = $("#globalCategory").value.trim();
+        const nextSummary = $("#globalSummary").value.trim();
+        const nextNode = $("#globalNode").value || "";
+        if (nextLoc !== item.location) payload.location = nextLoc;
+        if (nextTitle !== (item.title || "")) payload.title = nextTitle;
+        if (nextCat !== (item.category || "")) payload.category = nextCat;
+        if (nextSummary !== (item.summary || "")) payload.summary = nextSummary;
+        if (nextNode !== (item.updated_by_node || "")) payload.node = nextNode;
+        if (Object.keys(payload).length <= 2) {
+          this.globalDialog.close();
+          return;
+        }
       } else if (mode.type === "sync") {
+        const item = mode.item;
+        const nextLoc = $("#globalLocation").value.trim();
+        if (mode.submode === "version" && nextLoc === item.location) {
+          $("#globalError").textContent = "发布新版本请填写新的文件路径；如原地修改文件请切换到「确认已更新」。";
+          return;
+        }
         url = "/api/artifacts/freshness";
         payload = {
-          id: mode.item.id,
+          id: item.id,
+          revision: item.revision,
           freshness: "current",
-          location: $("#globalLocation").value.trim(),
           node: $("#globalNode").value || "",
           note: $("#globalNote").value.trim(),
         };
+        if (mode.submode === "version") {
+          payload.location = nextLoc;
+        }
       } else if (mode.type === "promote") {
         url = "/api/artifacts/promote";
+        const targetId = $("#globalTarget").value || null;
         payload = {
           id: mode.item.id,
-          target: $("#globalTarget").value || null,
+          target: targetId,
           title: $("#globalTitle").value.trim(),
           category: $("#globalCategory").value.trim(),
           summary: $("#globalSummary").value.trim(),
           note: $("#globalNote").value.trim(),
         };
+        if (targetId) {
+          const targetObj = (this.store.task?.artifacts || []).find(a => a.id === targetId);
+          if (targetObj) payload.revision = targetObj.revision;
+        }
       }
       this.store.setSaving(true);
       $("#globalError").textContent = "";
@@ -572,6 +665,7 @@ export class DialogManager {
           "/api/artifacts/freshness",
           {
             id: this._staleItem.id,
+            revision: this._staleItem.revision,
             freshness: "stale",
             reason: $("#staleReason").value.trim(),
           },

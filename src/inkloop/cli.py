@@ -226,6 +226,7 @@ class InkloopCLI:
                     summary=args.summary,
                     node_ref=args.node_ref,
                     note=args.note,
+                    allow_existing=False,
                 )
             )
         elif args.action == "update":

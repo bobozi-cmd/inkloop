@@ -182,21 +182,25 @@ class InkloopServer:
             handler.send_data({"error": "保存失败，请稍后重试"}, code=503)
 
     def _post_artifact_attach(self, data: dict):
+        target = data.get("target")
         ref = self.service.artifacts.attach(
-            data.get("target"),
+            target,
             data.get("location"),
             title=data.get("title", ""),
             category=data.get("category", ""),
             summary=data.get("summary", ""),
             node_ref=data.get("node"),
             note=data.get("note", ""),
+            allow_existing=(target != "task"),
         )
         return {"id": ref}, 200
 
     def _post_artifact_remove(self, data: dict):
-        return {"id": self.service.artifacts.detach(data.get("id"))}, 200
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
+        return {"id": self.service.artifacts.detach(data.get("id"), revision=rev)}, 200
 
     def _post_artifact_update(self, data: dict):
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
         ref = self.service.artifacts.update(
             data.get("id"),
             title=data["title"] if "title" in data else None,
@@ -205,23 +209,27 @@ class InkloopServer:
             location=data["location"] if "location" in data else None,
             node_ref=data["node"] if "node" in data else None,
             note=data.get("note", ""),
+            revision=rev,
         )
         return {"id": ref}, 200
 
     def _post_artifact_freshness(self, data: dict):
         freshness = ArtifactFreshness.parse(data.get("freshness"))
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
         if freshness == ArtifactFreshness.STALE:
-            ref = self.service.artifacts.mark_stale(data.get("id"), data.get("reason", ""))
+            ref = self.service.artifacts.mark_stale(data.get("id"), data.get("reason", ""), revision=rev)
         else:
             ref = self.service.artifacts.mark_synced(
                 data.get("id"),
                 location=data["location"] if "location" in data else None,
                 node_ref=data["node"] if "node" in data else None,
                 note=data.get("note", ""),
+                revision=rev,
             )
         return {"id": ref, "freshness": freshness.value}, 200
 
     def _post_artifact_promote(self, data: dict):
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
         ref = self.service.artifacts.promote(
             data.get("id"),
             target_ref=data.get("target") or None,
@@ -229,6 +237,7 @@ class InkloopServer:
             category=data.get("category", ""),
             summary=data.get("summary", ""),
             note=data.get("note", ""),
+            revision=rev,
         )
         return {"id": ref}, 200
 

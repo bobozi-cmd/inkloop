@@ -68,11 +68,17 @@ export class TaskStore {
 
   getGlobalArtifacts(category = this.globalCategory, staleOnly = this.globalStaleOnly) {
     const list = this.task?.artifacts || [];
-    return list.filter(item => {
-      if (staleOnly && item.freshness !== "stale") return false;
-      if (category && category !== "all" && (item.category || "") !== category) return false;
-      return true;
-    });
+    return list
+      .filter(item => {
+        if (staleOnly && item.freshness !== "stale") return false;
+        if (category && category !== "all" && (item.category || "") !== category) return false;
+        return true;
+      })
+      .sort((a, b) => (b.freshness === "stale" ? 1 : 0) - (a.freshness === "stale" ? 1 : 0));
+  }
+
+  findGlobalByLocation(location) {
+    return (this.task?.artifacts || []).find(item => item.location === location) || null;
   }
 
   getStaleGlobalCount() {

@@ -11,6 +11,36 @@ const PRESET_TONE = {
   资料: "tone-reference",
 };
 
+/**
+ * Classifies artifact_revision rows (newest -> oldest) into distinct viewable
+ * file versions vs in-place update check records so users never mistake an
+ * in-place edit log for an archived content snapshot.
+ */
+export function classifyRevisions(revisions = []) {
+  const seenPaths = new Set();
+  const raw = revisions.map((rev, idx) => {
+    const isCurrent = idx === 0;
+    const isSnapshot = !seenPaths.has(rev.location);
+    seenPaths.add(rev.location);
+    return { rev, isCurrent, isSnapshot, versionNo: null };
+  });
+  let snapshotCount = raw.filter(entry => entry.isSnapshot).length;
+  let nextNo = snapshotCount;
+  for (const entry of raw) {
+    if (entry.isSnapshot) {
+      entry.versionNo = nextNo--;
+    }
+  }
+  return { entries: raw, snapshotCount, totalCount: revisions.length };
+}
+
+export function defaultGlobalTitle(location) {
+  if (!location || MarkdownRenderer.isWebUrl(location)) return "";
+  const base = location.split("/").pop() || "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
 function formatTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -41,6 +71,11 @@ export class GlobalInfoView {
       this.render();
     };
     this.addBtn.onclick = () => this.actions.openGlobalAdd();
+    document.addEventListener("click", e => {
+      for (const menu of this.gridEl.querySelectorAll(".cardMore[open]")) {
+        if (!menu.contains(e.target)) menu.open = false;
+      }
+    });
   }
 
   _flashToast(msg) {
@@ -79,19 +114,69 @@ export class GlobalInfoView {
     }
   }
 
+  _buildMoreMenu(item) {
+    const details = el("details", "cardMore");
+    const summary = el("summary", "gBtn iconBtn");
+    summary.title = "更多操作";
+    summary.setAttribute("aria-label", "更多操作 " + item.id);
+    summary.append(icon("more"));
+    details.append(summary);
+
+    const menu = el("div", "cardMoreMenu", "");
+    menu.setAttribute("role", "menu");
+
+    const pathEl = el("div", "cardMorePath", item.location);
+    pathEl.title = item.location;
+    menu.append(pathEl);
+
+    const editBtn = el("button", "moreMenuItem", "编辑属性");
+    editBtn.type = "button";
+    editBtn.prepend(icon("edit"));
+    editBtn.onclick = () => {
+      details.open = false;
+      this.actions.openGlobalEdit(item);
+    };
+
+    const copyBtn = el("button", "moreMenuItem", "复制路径");
+    copyBtn.type = "button";
+    copyBtn.prepend(icon("copy"));
+    copyBtn.onclick = async () => {
+      details.open = false;
+      try {
+        await navigator.clipboard.writeText(item.location);
+        this._flashToast("已复制：" + item.location);
+      } catch {
+        this._flashToast("请手动复制路径");
+      }
+    };
+
+    const removeBtn = el("button", "moreMenuItem dangerItem", "移除关联");
+    removeBtn.type = "button";
+    removeBtn.prepend(icon("trash"));
+    removeBtn.onclick = () => {
+      details.open = false;
+      this.actions.removeGlobal(item);
+    };
+
+    menu.append(editBtn, copyBtn, removeBtn);
+    details.append(menu);
+    return details;
+  }
+
   _buildCard(item) {
     const isStale = item.freshness === "stale";
     const isWeb = MarkdownRenderer.isWebUrl(item.location);
     const isImg = MarkdownRenderer.isImagePath(item.location);
     const title = item.title || (isWeb ? item.location : item.location.split("/").pop() || item.location);
     const revisions = item.revisions || [];
+    const { snapshotCount, totalCount } = classifyRevisions(revisions);
 
     const card = el("article", "globalCard" + (isStale ? " isStale" : ""));
 
     if (isImg) {
       const thumbBtn = el("button", "globalThumb");
       thumbBtn.type = "button";
-      thumbBtn.title = "点击放大查看";
+      thumbBtn.title = "点击放大查看 · " + item.location;
       const img = el("img");
       const latestRevId = revisions[0]?.id ?? null;
       img.src = ApiClient.artifactUrl(item.id, "raw", { revId: latestRevId });
@@ -119,6 +204,7 @@ export class GlobalInfoView {
     body.append(topRow);
 
     const headBtn = el(isWeb ? "a" : "button", "globalTitle");
+    headBtn.title = item.location;
     headBtn.append(icon(guessArtifactIcon(item.location)), el("span", "", title));
     if (isWeb) {
       headBtn.href = item.location;
@@ -134,76 +220,51 @@ export class GlobalInfoView {
       body.append(el("p", "globalSummary", item.summary));
     }
 
-    if (isStale && item.stale_reason) {
-      const note = el("div", "staleNotice");
-      note.append(icon("alert"), el("span", "", "待更新：" + item.stale_reason));
-      body.append(note);
-    }
-
-    body.append(el("div", "globalPath", item.location));
-
     const prov = el("div", "globalProv");
     if (item.updated_by_node) {
-      const nodeLink = el("button", "nodeJumpBtn", "同步于 " + item.updated_by_node);
+      const nodeObj = this.store.getNode(item.updated_by_node);
+      const nodeLabel = nodeObj ? `${item.updated_by_node} · ${nodeObj.title}` : item.updated_by_node;
+      const nodeLink = el("button", "nodeJumpBtn", "上次同步 " + nodeLabel);
       nodeLink.type = "button";
       nodeLink.onclick = () => this.actions.jumpToNode(item.updated_by_node);
       prov.append(nodeLink);
     }
     if (item.updated_at) {
-      prov.append(el("span", "globalTime", formatTime(item.updated_at)));
-    }
-    if (revisions.length) {
-      const histBtn = el("button", "historyLinkBtn", `演进历史 (${revisions.length})`);
-      histBtn.type = "button";
-      histBtn.prepend(icon("history"));
-      histBtn.onclick = () => this.actions.openGlobalHistory(item);
-      prov.append(histBtn);
+      const prefix = isStale ? "标记待更新 " : item.updated_by_node ? "" : "上次同步 ";
+      prov.append(el("span", "globalTime", prefix + formatTime(item.updated_at)));
     }
     if (prov.children.length) body.append(prov);
 
+    if (isStale && item.stale_reason) {
+      const note = el("div", "staleNotice");
+      note.append(icon("alert"), el("span", "", "待更新原因：" + item.stale_reason));
+      body.append(note);
+    }
+
     const foot = el("div", "globalActions");
-    const syncBtn = el("button", isStale ? "gBtn primaryBtn" : "gBtn", isStale ? "标记已同步" : "更新版本");
+    const syncBtn = el("button", isStale ? "gBtn primaryBtn" : "gBtn", isStale ? "确认更新" : "更新");
     syncBtn.type = "button";
     syncBtn.prepend(icon("refresh"));
     syncBtn.onclick = () => this.actions.openGlobalSync(item);
     foot.append(syncBtn);
 
     if (!isStale) {
-      const staleBtn = el("button", "gBtn warnBtn", "标待更新");
+      const staleBtn = el("button", "gBtn warnBtn", "标记待更新");
       staleBtn.type = "button";
       staleBtn.onclick = () => this.actions.openGlobalStale(item);
       foot.append(staleBtn);
     }
 
-    const editBtn = el("button", "gBtn iconBtn", "");
-    editBtn.type = "button";
-    editBtn.title = "编辑元信息";
-    editBtn.setAttribute("aria-label", "编辑全局信息 " + item.id);
-    editBtn.append(icon("edit"));
-    editBtn.onclick = () => this.actions.openGlobalEdit(item);
+    if (totalCount) {
+      const histLabel = snapshotCount > 1 ? `历史版本 (${snapshotCount})` : `更新记录 (${totalCount})`;
+      const histBtn = el("button", "gBtn", histLabel);
+      histBtn.type = "button";
+      histBtn.prepend(icon("history"));
+      histBtn.onclick = () => this.actions.openGlobalHistory(item);
+      foot.append(histBtn);
+    }
 
-    const copyBtn = el("button", "gBtn iconBtn", "");
-    copyBtn.type = "button";
-    copyBtn.title = "复制路径";
-    copyBtn.setAttribute("aria-label", "复制路径 " + item.location);
-    copyBtn.append(icon("copy"));
-    copyBtn.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(item.location);
-        this._flashToast("已复制：" + item.location);
-      } catch {
-        this._flashToast("请手动复制路径");
-      }
-    };
-
-    const removeBtn = el("button", "gBtn iconBtn dangerBtn", "");
-    removeBtn.type = "button";
-    removeBtn.title = "移除全局关联（不删除文件）";
-    removeBtn.setAttribute("aria-label", "移除全局信息 " + item.id);
-    removeBtn.append(icon("trash"));
-    removeBtn.onclick = () => this.actions.removeGlobal(item);
-
-    foot.append(editBtn, copyBtn, removeBtn);
+    foot.append(this._buildMoreMenu(item));
     body.append(foot);
 
     card.append(body);

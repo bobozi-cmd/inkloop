@@ -68,7 +68,7 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(ref, "A-01")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
 
     def test_v3_and_v6_migration_seeds_global_artifact_revisions(self):
         for old_version in (3, 6):
@@ -88,7 +88,7 @@ class MigrationTests(InkloopTestCase):
                   PRAGMA user_version={old_version};
                 """)
                 view = json.loads(self.cli("show", "--json"))
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -97,9 +97,37 @@ class MigrationTests(InkloopTestCase):
                 self.assertEqual(g1["id"], "A-01")
                 self.assertEqual(g1["location"], "docs/arch.svg")
                 self.assertEqual(g1["freshness"], "current")
+                self.assertEqual(g1["revision"], 0)
                 self.assertEqual(len(g1["revisions"]), 1)
                 self.assertEqual(g1["revisions"][0]["location"], "docs/arch.svg")
 
                 self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-02", "location": "docs/node-spec.md"}])
                 node_rev_count = db.execute("SELECT COUNT(*) FROM artifact_revision WHERE artifact_id=2").fetchone()[0]
                 self.assertEqual(node_rev_count, 0)
+
+    def test_v7_to_v8_migration_adds_artifact_revision_column(self):
+        self.cli("global", "add", "docs/arch.svg", "--title", "架构图")
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          PRAGMA foreign_keys=OFF;
+          ALTER TABLE artifact RENAME TO artifact_v7;
+          CREATE TABLE artifact (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              node_id INTEGER REFERENCES node(id), location TEXT NOT NULL,
+              title TEXT NOT NULL DEFAULT '',
+              category TEXT NOT NULL DEFAULT '',
+              summary TEXT NOT NULL DEFAULT '',
+              freshness TEXT NOT NULL DEFAULT 'current' CHECK(freshness IN ('current','stale')),
+              stale_reason TEXT NOT NULL DEFAULT '',
+              updated_at TEXT,
+              updated_by_node INTEGER REFERENCES node(id)
+          );
+          INSERT INTO artifact SELECT id, node_id, location, title, category, summary, freshness, stale_reason, updated_at, updated_by_node FROM artifact_v7;
+          DROP TABLE artifact_v7;
+          PRAGMA user_version=7;
+        """)
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(view["artifacts"][0]["revision"], 0)
+        self.assertEqual(view["artifacts"][0]["title"], "架构图")

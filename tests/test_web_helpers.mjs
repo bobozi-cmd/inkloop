@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ApiClient } from "../src/inkloop/web/js/api.js";
+import { classifyRevisions, defaultGlobalTitle } from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
 import { TaskStore } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
@@ -261,10 +262,46 @@ test("TaskStore manages dual views and filters global info by preset and custom 
   assert.deepEqual(events, ["task", "view", "view"]);
 
   assert.equal(store.getStaleGlobalCount(), 2);
-  assert.deepEqual(store.getGlobalArtifacts("all", false).map(a => a.id), ["A-01", "A-02", "A-03"]);
+  // Stale items sort first while preserving relative order
+  assert.deepEqual(store.getGlobalArtifacts("all", false).map(a => a.id), ["A-02", "A-03", "A-01"]);
   assert.deepEqual(store.getGlobalArtifacts("接口", false).map(a => a.id), ["A-02"]);
   assert.deepEqual(store.getGlobalArtifacts("all", true).map(a => a.id), ["A-02", "A-03"]);
   assert.deepEqual(store.getGlobalArtifacts("设计", true), []);
+  assert.equal(store.findGlobalByLocation("docs/arch.svg")?.id, "A-01");
+  assert.equal(store.findGlobalByLocation("docs/other.svg"), null);
+});
+
+test("classifyRevisions separates distinct file snapshots from in-place update records", () => {
+  // Single-path Markdown edited in-place twice -> 1 snapshot (v1 current), 1 check record
+  const inPlace = classifyRevisions([
+    { id: 2, location: "docs/conv.md", note: "确认已更新" },
+    { id: 1, location: "docs/conv.md", note: "初始登记" },
+  ]);
+  assert.equal(inPlace.snapshotCount, 1);
+  assert.equal(inPlace.entries[0].isSnapshot, true);
+  assert.equal(inPlace.entries[0].versionNo, 1);
+  assert.equal(inPlace.entries[1].isSnapshot, false);
+  assert.equal(inPlace.entries[1].versionNo, null);
+
+  // Diagram with v1, an in-place check on v1, then upgraded to v2 -> v2 (current), v1 (snapshot), check record
+  const mixed = classifyRevisions([
+    { id: 3, location: "docs/arch-v2.svg", note: "发布新版本" },
+    { id: 2, location: "docs/arch-v1.svg", note: "确认已更新" },
+    { id: 1, location: "docs/arch-v1.svg", note: "初始登记" },
+  ]);
+  assert.equal(mixed.snapshotCount, 2);
+  assert.deepEqual(
+    mixed.entries.map(e => [e.isSnapshot, e.versionNo]),
+    [
+      [true, 2],
+      [true, 1],
+      [false, null],
+    ]
+  );
+
+  assert.equal(defaultGlobalTitle("docs/architecture/n13-backend-uml.svg"), "n13-backend-uml");
+  assert.equal(defaultGlobalTitle("AGENTS.md"), "AGENTS");
+  assert.equal(defaultGlobalTitle("https://example.com/spec"), "");
 });
 
 test("ApiClient.artifactUrl builds query params for revision previews and downloads", () => {

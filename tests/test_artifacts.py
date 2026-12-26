@@ -418,3 +418,92 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         self.assertEqual(art2_after["location"], "docs/arch-v1.svg")
         self.assertEqual(art2_after["title"], "沉淀后的图")
         self.assertEqual(len(art2_after["revisions"]), 2)
+
+    def test_global_p1_guards_concurrency_duplicate_create_and_missing_file(self):
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "er-v1.svg").write_text("<svg>er1</svg>", encoding="utf-8")
+        (docs / "er-v2.svg").write_text("<svg>er2</svg>", encoding="utf-8")
+
+        request = self.start_server()
+        token = json.loads(request("/api/task")[2])["token"]
+        headers = {"X-Inkloop": token}
+
+        # P1-2: Duplicate global add via API or promote-as-new returns 409 and never mutates existing A-01
+        status, _, body = request(
+            "/api/artifacts",
+            json.dumps({"target": "task", "location": "docs/er-v1.svg", "title": "原 ER 图", "category": "设计"}),
+            **headers,
+        )
+        self.assertEqual(status, 200, body)
+        a1 = json.loads(body)["id"]
+
+        status, _, _ = request(
+            "/api/artifacts",
+            json.dumps({"target": "task", "location": "docs/er-v1.svg", "title": "覆盖尝试", "category": "规范"}),
+            **headers,
+        )
+        self.assertEqual(status, 409)
+        self.cli("global", "add", "docs/er-v1.svg", "--title", "CLI覆盖尝试", fail=True)
+
+        node_er = self.cli("artifact", "add", "N-01", "docs/er-v1.svg")
+        status, _, _ = request(
+            "/api/artifacts/promote",
+            json.dumps({"id": node_er, "title": "新建覆盖尝试", "category": "规范"}),
+            **headers,
+        )
+        self.assertEqual(status, 409)
+        cur = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a1)
+        self.assertEqual(cur["title"], "原 ER 图")
+        self.assertEqual(cur["category"], "设计")
+        self.assertEqual(cur["revision"], 0)
+
+        # P1-3: Missing local file cannot be marked synced or switched via update
+        self.assertEqual(
+            request("/api/artifacts/freshness", json.dumps({"id": a1, "revision": 0, "freshness": "stale", "reason": "待改"}), **headers)[0],
+            200,
+        )
+        status, _, body = request(
+            "/api/artifacts/freshness",
+            json.dumps({"id": a1, "revision": 1, "freshness": "current", "location": "docs/not-found.svg"}),
+            **headers,
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(
+            request("/api/artifacts/update", json.dumps({"id": a1, "revision": 1, "location": "docs/not-found.svg"}), **headers)[0],
+            400,
+        )
+        # Still stale after rejected sync
+        cur_after_missing = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a1)
+        self.assertEqual(cur_after_missing["freshness"], "stale")
+        self.assertEqual(cur_after_missing["revision"], 1)
+
+        # P1-1: Concurrent Agent sync increments revision -> stale Web edit gets 409 Conflict instead of overwriting
+        self.cli("global", "sync", a1, "--location", "docs/er-v2.svg", "--node", "N-02")
+        status, _, _ = request(
+            "/api/artifacts/update",
+            json.dumps({"id": a1, "revision": 1, "title": "旧页面改标题"}),
+            **headers,
+        )
+        self.assertEqual(status, 409)
+        # Stale remove and stale freshness also get 409
+        self.assertEqual(request("/api/artifacts/remove", json.dumps({"id": a1, "revision": 1}), **headers)[0], 409)
+        self.assertEqual(
+            request("/api/artifacts/freshness", json.dumps({"id": a1, "revision": 1, "freshness": "stale"}), **headers)[0],
+            409,
+        )
+
+        # Fresh edit with updated revision=2 succeeds without touching location
+        cur_v2 = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a1)
+        self.assertEqual(cur_v2["revision"], 2)
+        self.assertEqual(cur_v2["location"], "docs/er-v2.svg")
+        status, _, _ = request(
+            "/api/artifacts/update",
+            json.dumps({"id": a1, "revision": 2, "title": "新页面改标题"}),
+            **headers,
+        )
+        self.assertEqual(status, 200)
+        cur_final = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a1)
+        self.assertEqual(cur_final["title"], "新页面改标题")
+        self.assertEqual(cur_final["location"], "docs/er-v2.svg")
+        self.assertEqual(cur_final["revision"], 3)

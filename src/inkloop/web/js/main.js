@@ -41,6 +41,7 @@ export class InkloopApp {
         removeGlobalArtifact: item => this.removeGlobalArtifact(item),
         changeComment: (item, action, body) => this.changeComment(item, action, body),
         jumpToNode: nodeId => this.jumpToNode(nodeId),
+        openGlobalView: () => this.setView("global"),
         onNodeSaved: (id, modeType, resetFilter) => {
           if (resetFilter) {
             this.store.filter = "all";
@@ -239,7 +240,11 @@ export class InkloopApp {
   }
 
   async removeGlobalArtifact(item) {
-    const result = await this.mutateNode("/api/artifacts/remove", { id: item.id }, "移除失败。");
+    const result = await this.mutateNode(
+      "/api/artifacts/remove",
+      { id: item.id, revision: item.revision },
+      "移除失败。"
+    );
     if (result) await this.load();
   }
 

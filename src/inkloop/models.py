@@ -21,6 +21,7 @@ from .domain import (
     ValidationError,
     clean_text,
 )
+from .files import ArtifactFileService
 
 
 def _active_stages(conn, req_id: int) -> dict:
@@ -301,6 +302,21 @@ class ArtifactService:
             raise NotFoundError("关联节点不存在")
         return parsed.number
 
+    def _validate_local_file_readable(self, location: str) -> None:
+        probe = Artifact(id="A-00", location=location)
+        if probe.is_web_url:
+            return
+        files = ArtifactFileService(self.db.project_root)
+        try:
+            target = files.resolve_path(probe)
+        except NotFoundError as exc:
+            raise ValidationError("目标文件不存在，无法标记为已同步") from exc
+        try:
+            with target.open("rb") as fh:
+                fh.read(1)
+        except OSError as exc:
+            raise ValidationError("目标文件无法读取，无法标记为已同步") from exc
+
     def attach(
         self,
         target: str,
@@ -310,6 +326,7 @@ class ArtifactService:
         summary: str = "",
         node_ref: Optional[str] = None,
         note: str = "",
+        allow_existing: bool = True,
     ) -> str:
         node_id = None if target == "task" else EntityRef.parse(target, "N").number
         normalized = Artifact.normalize_location(location)
@@ -329,23 +346,14 @@ class ArtifactService:
                 (node_id, normalized),
             ).fetchone()
             if existing:
-                if node_id is None and any([clean_title, clean_cat, clean_summary, source_node_id is not None]):
-                    updates = {"updated_at": now}
-                    if clean_title:
-                        updates["title"] = clean_title
-                    if clean_cat:
-                        updates["category"] = clean_cat
-                    if clean_summary:
-                        updates["summary"] = clean_summary
-                    if source_node_id is not None:
-                        updates["updated_by_node"] = source_node_id
-                    cols = ", ".join(f"{k}=?" for k in updates)
-                    conn.execute(f"UPDATE artifact SET {cols} WHERE id=?", (*updates.values(), existing[0]))
-                return EntityRef("A", existing[0]).format()
+                existing_ref = EntityRef("A", existing[0]).format()
+                if node_id is None and not allow_existing:
+                    raise ConflictError(f"路径已被全局信息 {existing_ref} 登记，请直接编辑或更新该条目")
+                return existing_ref
             if node_id is None:
                 result = conn.execute(
-                    """INSERT INTO artifact(node_id, location, title, category, summary, freshness, stale_reason, updated_at, updated_by_node)
-                       VALUES(NULL, ?, ?, ?, ?, 'current', '', ?, ?)""",
+                    """INSERT INTO artifact(node_id, location, title, category, summary, freshness, stale_reason, updated_at, updated_by_node, revision)
+                       VALUES(NULL, ?, ?, ?, ?, 'current', '', ?, ?, 0)""",
                     (normalized, clean_title, clean_cat, clean_summary, now, source_node_id),
                 )
                 art_id = result.lastrowid
@@ -366,6 +374,7 @@ class ArtifactService:
         location: Optional[str] = None,
         node_ref: Optional[str] = None,
         note: str = "",
+        revision: Optional[int] = None,
     ) -> str:
         parsed = EntityRef.parse(ref, "A")
         updates = {}
@@ -386,12 +395,15 @@ class ArtifactService:
                 raise NotFoundError("关联不存在")
             if row["node_id"] is not None:
                 raise ValidationError("仅全局信息支持编辑元信息与演进版本")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
             resolved_node = row["updated_by_node"]
             if node_ref is not None:
                 resolved_node = self._resolve_node_id(conn, node_ref)
                 updates["updated_by_node"] = resolved_node
             location_changed = new_loc is not None and new_loc != row["location"]
             if location_changed:
+                self._validate_local_file_readable(new_loc)
                 dup = conn.execute(
                     "SELECT id FROM artifact WHERE node_id IS NULL AND location=? AND id<>?",
                     (new_loc, parsed.number),
@@ -403,7 +415,7 @@ class ArtifactService:
                 updates["stale_reason"] = ""
             updates["updated_at"] = now
             cols = ", ".join(f"{k}=?" for k in updates)
-            conn.execute(f"UPDATE artifact SET {cols} WHERE id=?", (*updates.values(), parsed.number))
+            conn.execute(f"UPDATE artifact SET {cols}, revision=revision+1 WHERE id=?", (*updates.values(), parsed.number))
             if location_changed:
                 conn.execute(
                     "INSERT INTO artifact_revision(artifact_id, location, node_id, note, created) VALUES(?,?,?,?,?)",
@@ -411,18 +423,20 @@ class ArtifactService:
                 )
         return parsed.format()
 
-    def mark_stale(self, ref: str, reason: str = "") -> str:
+    def mark_stale(self, ref: str, reason: str = "", revision: Optional[int] = None) -> str:
         parsed = EntityRef.parse(ref, "A")
         clean_reason = self._clean_optional(reason, 400, "待更新原因")
         now = datetime.now(timezone.utc).isoformat()
         with self.db.transaction() as conn:
-            row = conn.execute("SELECT id, node_id FROM artifact WHERE id=?", (parsed.number,)).fetchone()
+            row = conn.execute("SELECT id, node_id, revision FROM artifact WHERE id=?", (parsed.number,)).fetchone()
             if not row:
                 raise NotFoundError("关联不存在")
             if row["node_id"] is not None:
                 raise ValidationError("仅全局信息支持标记待更新")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
             conn.execute(
-                "UPDATE artifact SET freshness='stale', stale_reason=?, updated_at=? WHERE id=?",
+                "UPDATE artifact SET freshness='stale', stale_reason=?, updated_at=?, revision=revision+1 WHERE id=?",
                 (clean_reason, now, parsed.number),
             )
         return parsed.format()
@@ -433,6 +447,7 @@ class ArtifactService:
         location: Optional[str] = None,
         node_ref: Optional[str] = None,
         note: str = "",
+        revision: Optional[int] = None,
     ) -> str:
         parsed = EntityRef.parse(ref, "A")
         new_loc = Artifact.normalize_location(location) if location is not None and location != "" else None
@@ -444,8 +459,11 @@ class ArtifactService:
                 raise NotFoundError("关联不存在")
             if row["node_id"] is not None:
                 raise ValidationError("仅全局信息支持同步版本")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
             resolved_node = self._resolve_node_id(conn, node_ref) if node_ref is not None else row["updated_by_node"]
             final_loc = new_loc or row["location"]
+            self._validate_local_file_readable(final_loc)
             if final_loc != row["location"]:
                 dup = conn.execute(
                     "SELECT id FROM artifact WHERE node_id IS NULL AND location=? AND id<>?",
@@ -455,13 +473,13 @@ class ArtifactService:
                     raise ConflictError(f"路径已被全局信息 {EntityRef('A', dup[0]).format()} 使用")
             conn.execute(
                 """UPDATE artifact
-                   SET location=?, freshness='current', stale_reason='', updated_at=?, updated_by_node=?
+                   SET location=?, freshness='current', stale_reason='', updated_at=?, updated_by_node=?, revision=revision+1
                    WHERE id=?""",
                 (final_loc, now, resolved_node, parsed.number),
             )
             conn.execute(
                 "INSERT INTO artifact_revision(artifact_id, location, node_id, note, created) VALUES(?,?,?,?,?)",
-                (parsed.number, final_loc, resolved_node, clean_note or "已同步", now),
+                (parsed.number, final_loc, resolved_node, clean_note or ("发布新版本" if final_loc != row["location"] else "确认已更新"), now),
             )
         return parsed.format()
 
@@ -473,6 +491,7 @@ class ArtifactService:
         category: str = "",
         summary: str = "",
         note: str = "",
+        revision: Optional[int] = None,
     ) -> str:
         clean_title = self._clean_optional(title, 120, "标题")
         clean_cat = ArtifactCategory.parse_optional(category)
@@ -483,7 +502,8 @@ class ArtifactService:
             raise NotFoundError("来源产物不存在")
         if src.is_global:
             raise ValidationError("该产物已是全局信息")
-        default_note = clean_note or f"沉淀自 {src.node_id}"
+        self._validate_local_file_readable(src.location)
+        default_note = clean_note or f"来自 {src.node_id}"
         if target_ref:
             target_parsed = EntityRef.parse(target_ref, "A")
             now = datetime.now(timezone.utc).isoformat()
@@ -493,6 +513,8 @@ class ArtifactService:
                     raise NotFoundError("目标全局信息不存在")
                 if row["node_id"] is not None:
                     raise ValidationError("目标必须是全局信息")
+                if revision is not None and revision != row["revision"]:
+                    raise ConflictError("目标全局信息已被其他会话更新，请刷新后再操作")
                 resolved_node = self._resolve_node_id(conn, src.node_id)
                 if src.location != row["location"]:
                     dup = conn.execute(
@@ -515,7 +537,10 @@ class ArtifactService:
                 if clean_summary:
                     updates["summary"] = clean_summary
                 cols = ", ".join(f"{k}=?" for k in updates)
-                conn.execute(f"UPDATE artifact SET {cols} WHERE id=?", (*updates.values(), target_parsed.number))
+                conn.execute(
+                    f"UPDATE artifact SET {cols}, revision=revision+1 WHERE id=?",
+                    (*updates.values(), target_parsed.number),
+                )
                 conn.execute(
                     "INSERT INTO artifact_revision(artifact_id, location, node_id, note, created) VALUES(?,?,?,?,?)",
                     (target_parsed.number, src.location, resolved_node, default_note, now),
@@ -529,13 +554,18 @@ class ArtifactService:
             summary=clean_summary,
             node_ref=src.node_id,
             note=default_note,
+            allow_existing=False,
         )
 
-    def detach(self, ref: str) -> str:
+    def detach(self, ref: str, revision: Optional[int] = None) -> str:
         parsed = EntityRef.parse(ref, "A")
         with self.db.transaction() as conn:
-            if not conn.execute("DELETE FROM artifact WHERE id=?", (parsed.number,)).rowcount:
+            row = conn.execute("SELECT id, revision FROM artifact WHERE id=?", (parsed.number,)).fetchone()
+            if not row:
                 raise NotFoundError("关联不存在")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
+            conn.execute("DELETE FROM artifact WHERE id=?", (parsed.number,))
         return parsed.format()
 
     def get(self, ref: str, revision_id: Optional[int] = None) -> Optional[Artifact]:
@@ -572,6 +602,7 @@ class ArtifactService:
             updated_by_node=EntityRef("N", row["updated_by_node"]).format()
             if row["updated_by_node"] is not None
             else None,
+            revision=row["revision"],
         )
 
 
@@ -785,6 +816,7 @@ class TaskService:
                     updated_by_node=EntityRef("N", row["updated_by_node"]).format()
                     if row["updated_by_node"] is not None
                     else None,
+                    revision=row["revision"],
                     revisions=revisions_by_art.get(row["id"], []) if row["node_id"] is None else [],
                 )
                 if row["node_id"] is None:

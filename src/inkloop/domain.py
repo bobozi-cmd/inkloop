@@ -265,6 +265,7 @@ class Artifact:
     stale_reason: str = ""
     updated_at: Optional[str] = None
     updated_by_node: Optional[str] = None
+    revision: int = 0
     revisions: list = field(default_factory=list)
 
     @property
@@ -319,6 +320,7 @@ class Artifact:
             "stale_reason": self.stale_reason,
             "updated_at": self.updated_at,
             "updated_by_node": self.updated_by_node,
+            "revision": self.revision,
             "revisions": [rev.to_dict() for rev in self.revisions],
         }
 

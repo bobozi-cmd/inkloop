@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS artifact (
   freshness TEXT NOT NULL DEFAULT 'current' CHECK(freshness IN ('current','stale')),
   stale_reason TEXT NOT NULL DEFAULT '',
   updated_at TEXT,
-  updated_by_node INTEGER REFERENCES node(id)
+  updated_by_node INTEGER REFERENCES node(id),
+  revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS artifact_revision (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,7 +47,7 @@ CREATE TABLE IF NOT EXISTS artifact_revision (
 class Database:
     """Encapsulates SQLite connections, migrations, and transaction boundaries."""
 
-    SCHEMA_VERSION = 7
+    SCHEMA_VERSION = 8
 
     def __init__(self, path):
         self.path = Path(path)
@@ -149,6 +150,10 @@ class Database:
                                       AND NOT EXISTS (
                                         SELECT 1 FROM artifact_revision r WHERE r.artifact_id = a.id
                                       )""")
+                if version < 8:
+                    art_cols = {r[1] for r in conn.execute("PRAGMA table_info(artifact)")}
+                    if "revision" not in art_cols:
+                        conn.execute("ALTER TABLE artifact ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
                     conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
         finally:
             conn.execute("PRAGMA legacy_alter_table=OFF")

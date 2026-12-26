@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -120,7 +121,7 @@ class SkillInstallTests(unittest.TestCase):
 
         res_rel = json.loads(self.run_cli("skill", "install", "--cmd", "./inkloop", "--json", cwd=ROOT))
         self.assertEqual(res_rel["status"], "created")
-        self.assertEqual(res_rel["command"], str(ROOT / "inkloop"))
+        self.assertEqual(shlex.split(res_rel["command"]), [str(ROOT / "inkloop")])
         agents_skill = self.fake_home / ".agents/skills/inkloop/SKILL.md"
         match = re.search(r"`([^`]+ show --json)`", agents_skill.read_text(encoding="utf-8"))
         self.assertIsNotNone(match)
@@ -149,9 +150,12 @@ class SkillInstallTests(unittest.TestCase):
         self.assertTrue(agents_skill.is_file())
 
     def test_security_and_unmanaged_skill_guards(self):
-        # Rejects invalid --cmd values.
+        # Rejects invalid --cmd values, including expanded paths whose directory contains backticks.
         for bad_cmd in ("", "   ", "inkloop\nrm -rf /", "ink`id`loop"):
             self.run_cli("skill", "install", "--cmd", bad_cmd, fail=True)
+        bad_cwd = self.base / "dir`bad`"
+        bad_cwd.mkdir()
+        self.run_cli("skill", "install", "--cmd", "./inkloop", cwd=bad_cwd, fail=True)
 
         # Refuses to overwrite or delete an unmanaged hand-written inkloop/SKILL.md.
         custom = self.base / "user-skills"

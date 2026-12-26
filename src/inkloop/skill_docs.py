@@ -28,8 +28,6 @@ def format_cli_command(raw: Optional[str], cwd: Optional[Path] = None) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError("命令路径不能为空")
     cleaned = value.strip()
-    if len(cleaned) > 512 or any(ord(ch) < 32 for ch in cleaned) or "`" in cleaned:
-        raise ValidationError("命令路径必须是 512 字以内的单行文本，且不能包含反引号")
     has_path_sep = "/" in cleaned or os.sep in cleaned or (os.altsep is not None and os.altsep in cleaned)
     if has_path_sep or cleaned.startswith("~"):
         expanded = os.path.expanduser(cleaned)
@@ -37,6 +35,8 @@ def format_cli_command(raw: Optional[str], cwd: Optional[Path] = None) -> str:
             base = Path.cwd() if cwd is None else Path(cwd)
             expanded = os.path.join(str(base), expanded)
         cleaned = os.path.normpath(expanded)
+    if len(cleaned) > 512 or any(ord(ch) < 32 for ch in cleaned) or "`" in cleaned:
+        raise ValidationError("命令路径必须是 512 字以内的单行文本，且不能包含反引号")
     return shlex.quote(cleaned)
 
 

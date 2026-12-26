@@ -1,6 +1,7 @@
 """Object-oriented local artifact inspection and safe read-only preview service."""
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -58,6 +59,8 @@ class ArtifactMeta:
     limit: Optional[int]
     previewable: bool
     reason: Optional[str]
+    content_changed: bool = False
+    content_status: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -71,6 +74,8 @@ class ArtifactMeta:
             "limit": self.limit,
             "previewable": self.previewable,
             "reason": self.reason,
+            "content_changed": self.content_changed,
+            "content_status": self.content_status,
         }
 
 
@@ -174,6 +179,17 @@ class ArtifactFileService:
             return "text", "text/plain"
         return "binary", "application/octet-stream"
 
+    @staticmethod
+    def compute_sha256(resolved: Path) -> str:
+        digest = hashlib.sha256()
+        with resolved.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def inspect(self, artifact: Artifact) -> ArtifactMeta:
         if artifact.is_web_url:
             return ArtifactMeta(
@@ -187,6 +203,7 @@ class ArtifactFileService:
                 limit=None,
                 previewable=False,
                 reason=None,
+                content_changed=False,
             )
         resolved = self.resolve_path(artifact)
         stat = resolved.stat()
@@ -203,6 +220,22 @@ class ArtifactFileService:
         else:
             previewable = True
             reason = None
+        content_changed = False
+        content_status = None
+        if artifact.expected_sha256 is not None:
+            if not artifact.expected_sha256:
+                content_status = "unverified"
+            else:
+                try:
+                    actual = self.compute_sha256(resolved)
+                except OSError:
+                    content_status = "unverified"
+                else:
+                    if actual == artifact.expected_sha256:
+                        content_status = "verified"
+                    else:
+                        content_status = "modified"
+                        content_changed = True
         return ArtifactMeta(
             id=artifact.id,
             location=artifact.location,
@@ -214,6 +247,8 @@ class ArtifactFileService:
             limit=limit or None,
             previewable=previewable,
             reason=reason,
+            content_changed=content_changed,
+            content_status=content_status,
         )
 
     def read(self, artifact: Artifact, download: bool = False) -> ArtifactContent:

@@ -15,6 +15,12 @@
 <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
 <symbol id="fit" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
 <symbol id="tree" viewBox="0 0 24 24"><rect x="2" y="9" width="6" height="6" rx="1"/><rect x="16" y="3" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/><path d="M8 12h4m4-6h-4v12h4"/></symbol>
+<symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></symbol>
+<symbol id="history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2"/></symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.3L3 16m0 5v-5h5M3 12a9 9 0 0 1 15.5-6.3L21 8m0-5v5h-5"/></symbol>
+<symbol id="alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 8v5m0 3.5h.01"/></symbol>
+<symbol id="promote" viewBox="0 0 24 24"><path d="M12 19V5m0 0-5 5m5-5 5 5M5 4h14"/></symbol>
+<symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
 <symbol id="edit" viewBox="0 0 24 24"><path d="m4 15 12-12 5 5-12 12-6 1zM14 5l5 5"/></symbol>
 <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
 <symbol id="resolve" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="m8 12 3 3 5-6"/></symbol>
@@ -35,11 +41,14 @@
 </svg>
 <header><nav>
 <div class="brand"><svg viewBox="0 0 40 40" class="logo" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#3367e8"/><path d="M8.5 24c5-11.5 11.5-16 15-13 4.8 4.3-5.2 21-9.2 17.6-4.1-3.5 5-14.7 12.4-14.7 7.2 0 6.1 11.8-3.8 14.6" stroke="white" fill="none" stroke-width="3.2" stroke-linecap="round"/></svg>Inkloop</div>
-<div class="viewName"><svg><use href="#tree"/></svg>任务图</div>
+<div class="viewSwitch" role="tablist" aria-label="视图切换">
+  <button id="viewGraphBtn" type="button" aria-pressed="true"><svg><use href="#tree"/></svg><span>任务图</span></button>
+  <button id="viewGlobalBtn" type="button" aria-pressed="false"><svg><use href="#layers"/></svg><span>全局信息</span><span id="globalCount"></span><span id="globalStaleBadge" class="staleBadge" hidden></span></button>
+</div>
 <select id="filter" aria-label="筛选节点"><option value="all">全部节点</option><option value="pending">待回复</option><option value="active">进行中</option><option value="todo">待开始</option><option value="blocked">受阻</option><option value="done">已完成</option><option value="rejected">已否决</option></select>
-<div class="navright"><button id="taskArtifacts" aria-label="任务产物" title="任务产物" disabled><svg><use href="#clip"/></svg><span>任务产物</span><span id="taskTotal"></span></button><button class="primary" id="newReq" disabled><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>新建需求</button><span id="live" role="status">连接中</span><button id="guide" aria-label="CLI 指南"><svg><use href="#terminal"/></svg><span>CLI 指南</span></button></div>
+<div class="navright"><button class="primary" id="newReq" disabled><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>新建需求</button><span id="live" role="status">连接中</span><button id="guide" aria-label="CLI 指南"><svg><use href="#terminal"/></svg><span>CLI 指南</span></button></div>
 </nav></header>
-<main>
+<main id="graphView">
 <section class="canvas" aria-label="任务图">
   <div id="stage">
     <svg id="links" aria-hidden="true"></svg>
@@ -74,6 +83,27 @@
   </div>
 </aside>
 </main>
+<section id="globalView" class="globalView" aria-label="全局信息" hidden>
+  <div class="globalInner">
+    <div class="globalHead row">
+      <h2>全局信息</h2>
+      <div class="inline">
+        <span id="globalToast" class="globalToast" role="status"></span>
+        <button id="addGlobalBtn" type="button" class="primary"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg>添加全局信息</button>
+      </div>
+    </div>
+    <div class="globalBar row">
+      <div id="globalCategories" class="globalCats" role="group" aria-label="分类筛选"></div>
+      <button id="globalStaleToggle" type="button" class="staleToggle" aria-pressed="false"><svg><use href="#alert"/></svg><span>仅看待更新</span><span id="globalStaleToggleCount" class="catCount">0</span></button>
+    </div>
+    <div id="globalGrid" class="globalGrid"></div>
+    <div id="globalEmpty" class="globalEmpty" hidden>
+      <svg><use href="#layers"/></svg>
+      <strong id="globalEmptyTitle"></strong>
+      <p id="globalEmptyDesc"></p>
+    </div>
+  </div>
+</section>
 <dialog id="artifactDialog" aria-labelledby="artifactTitle">
   <div class="row"><h2 id="artifactTitle"></h2><button id="closeArtifacts" aria-label="关闭产物"><svg><use href="#close"/></svg></button></div>
   <p id="artifactOwner"></p>
@@ -84,6 +114,66 @@
   <div id="artifactError" class="warning" role="alert"></div>
   <div id="artifactList"></div>
   <small id="artifactInfo" role="status"></small>
+</dialog>
+<dialog id="globalDialog" aria-labelledby="globalDialogTitle">
+  <form id="globalForm">
+    <h2 id="globalDialogTitle">添加全局信息</h2>
+    <div id="globalSyncContext" class="syncContext" hidden></div>
+    <div id="globalSyncModeWrap" hidden>
+      <div class="syncModeTabs" role="group" aria-label="更新方式">
+        <button id="syncModeCheckBtn" type="button" aria-pressed="true">确认已更新</button>
+        <button id="syncModeVersionBtn" type="button" aria-pressed="false">发布新版本</button>
+      </div>
+    </div>
+    <div id="globalTargetWrap" hidden>
+      <label for="globalTarget">添加方式</label>
+      <select id="globalTarget"></select>
+    </div>
+    <div id="globalLocationWrap">
+      <label for="globalLocation">文件路径或网址</label>
+      <input id="globalLocation" required maxlength="2048" placeholder="例如 docs/architecture/inkloop-er-diagram.svg">
+      <small id="globalLocationHint" class="fieldHint"></small>
+    </div>
+    <div id="globalTitleWrap">
+      <label for="globalTitle">标题（选填）</label>
+      <input id="globalTitle" maxlength="120" placeholder="例如 SQLite 数据库 ER 图 / 代码目录约束">
+    </div>
+    <details id="globalMoreDetails" class="moreDetails" open>
+      <summary id="globalMoreSummary">更多选项（分类、说明）</summary>
+      <div id="globalExtraMeta">
+        <label for="globalCategory">分类（选填）</label>
+        <input id="globalCategory" maxlength="32" placeholder="可选：设计 / 规范 / 资料，或自定义短标签">
+        <div id="globalCatPresets" class="catPresets" role="group" aria-label="常用分类"></div>
+        <label for="globalSummary">说明 / 更新触发条件（选填）</label>
+        <textarea id="globalSummary" rows="2" maxlength="500" placeholder="例如：修改 db.py 或核心表结构后需同步更新"></textarea>
+      </div>
+    </details>
+    <div id="globalNodeWrap">
+      <label for="globalNode">关联本次节点（选填）</label>
+      <select id="globalNode"></select>
+    </div>
+    <div id="globalNoteWrap">
+      <label for="globalNote">本次更新说明（选填）</label>
+      <input id="globalNote" maxlength="400" placeholder="例如：补入演进历史表与并发版本校验">
+    </div>
+    <div id="globalError" class="warning" role="alert"></div>
+    <div class="buttons"><button id="cancelGlobal" type="button">取消</button><button id="submitGlobal" class="primary">保存</button></div>
+  </form>
+</dialog>
+<dialog id="staleDialog" aria-labelledby="staleHeading">
+  <form id="staleForm">
+    <h2 id="staleHeading">标记待更新</h2>
+    <p id="staleText"></p>
+    <label for="staleReason">待更新原因（选填）</label>
+    <textarea id="staleReason" rows="3" maxlength="400" placeholder="例如：N-20 新增认领字段，待补入 ER 图与目录说明…"></textarea>
+    <div id="staleError" class="warning" role="alert"></div>
+    <div class="buttons"><button id="cancelStale" type="button">取消</button><button id="confirmStale" class="primary">标记待更新</button></div>
+  </form>
+</dialog>
+<dialog id="historyDialog" aria-labelledby="historyTitle">
+  <div class="row"><h2 id="historyTitle">演进历史</h2><button id="closeHistory" aria-label="关闭演进历史"><svg><use href="#close"/></svg></button></div>
+  <p id="historySub" class="historySub"></p>
+  <div id="historyList" class="historyList"></div>
 </dialog>
 <dialog id="viewerDialog" aria-labelledby="viewerTitle">
   <div class="viewerHead row">
@@ -97,6 +187,7 @@
       <button id="viewerClose" type="button" class="viewerIconBtn" title="关闭" aria-label="关闭查看器"><svg><use href="#close"/></svg></button>
     </div>
   </div>
+  <div id="viewerBanner" class="viewerBanner" hidden></div>
   <div id="viewerBody" class="viewerBody"></div>
   <div id="viewerFoot" class="viewerFoot"></div>
 </dialog>
@@ -167,10 +258,10 @@
 <label>为需求或任务节点添加设计/实现阶段</label><code>./inkloop stage N-05 design --body "设计方案"</code>
 <label>将已有设计的需求纳入/移出当前任务</label><code>./inkloop bind N-05</code>
 <label>否决需求或当前设计（可重开）</label><code>./inkloop reject N-05 --reason "原因"</code>
-<label>删除或恢复节点与评论</label><code>./inkloop delete N-05</code>
-<label>关联产物（整个任务用 task 替换节点编号）</label><code>./inkloop artifact add N-01 docs/design.md</code>
-<label>查看所有节点和讨论</label><code>./inkloop show</code>
-<label>让 Agent 获取结构化信息</label><code>./inkloop show --json</code>
+<label>登记全局信息（常用分类：设计/规范/资料，支持自定义）</label><code>./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "ER 图" --category 设计</code>
+<label>标记全局信息待更新 / 同步新版本</label><code>./inkloop global sync A-15 --location docs/architecture/n25-er.svg --node N-25</code>
+<label>节点产物关联与沉淀为全局</label><code>./inkloop artifact add N-01 docs/design.md</code>
+<label>查看所有节点、全局信息与讨论</label><code>./inkloop show --json</code>
 <label>回复一条评论（替换为实际编号）</label><code>./inkloop reply C-01 "已按意见修改"</code>
 <label>更新节点状态</label><code id="example"></code>
 </dialog>

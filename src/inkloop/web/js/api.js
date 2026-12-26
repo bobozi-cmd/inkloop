@@ -8,6 +8,14 @@ export class ApiClient {
     this.token = token || null;
   }
 
+  static artifactUrl(id, endpoint, { revId = null, download = false } = {}) {
+    const params = new URLSearchParams();
+    if (revId != null) params.set("rev", String(revId));
+    if (download) params.set("download", "1");
+    const qs = params.toString();
+    return "/api/artifacts/" + encodeURIComponent(id) + "/" + endpoint + (qs ? "?" + qs : "");
+  }
+
   async fetchTask() {
     const response = await this._fetch("/api/task");
     if (!response.ok) throw Error("无法连接本地服务");
@@ -29,8 +37,8 @@ export class ApiClient {
     return data;
   }
 
-  async fetchArtifactMeta(id) {
-    const response = await this._fetch("/api/artifacts/" + encodeURIComponent(id) + "/meta");
+  async fetchArtifactMeta(id, revId = null) {
+    const response = await this._fetch(ApiClient.artifactUrl(id, "meta", { revId }));
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const err = Error(data.error || "无法读取文件信息");
@@ -40,8 +48,8 @@ export class ApiClient {
     return data;
   }
 
-  async fetchArtifactText(id) {
-    const response = await this._fetch("/api/artifacts/" + encodeURIComponent(id) + "/raw");
+  async fetchArtifactText(id, revId = null) {
+    const response = await this._fetch(ApiClient.artifactUrl(id, "raw", { revId }));
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       const err = Error(data.error || "无法读取文件内容");

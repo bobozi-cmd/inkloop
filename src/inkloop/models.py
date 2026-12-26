@@ -5,6 +5,9 @@ from typing import Optional
 from .db import Database
 from .domain import (
     Artifact,
+    ArtifactCategory,
+    ArtifactFreshness,
+    ArtifactRevision,
     Comment,
     CommentAction,
     ConflictError,
@@ -18,6 +21,7 @@ from .domain import (
     ValidationError,
     clean_text,
 )
+from .files import ArtifactFileService
 
 
 def _active_stages(conn, req_id: int) -> dict:
@@ -273,51 +277,381 @@ class CommentService:
 
 
 class ArtifactService:
-    """Manages task and node artifact associations."""
+    """Manages task-level global living artifacts, evolution history, and node attachments."""
 
     def __init__(self, db: Database):
         self.db = db
 
-    def attach(self, target: str, location: str) -> str:
+    @staticmethod
+    def _clean_optional(value, limit: int, label: str) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValidationError(f"{label}必须是文本")
+        text = value.strip()
+        if len(text) > limit:
+            raise ValidationError(f"{label}不能超过 {limit} 字")
+        return text
+
+    @staticmethod
+    def _resolve_node_id(conn, node_ref: Optional[str]) -> Optional[int]:
+        if node_ref is None or node_ref == "":
+            return None
+        parsed = EntityRef.parse(node_ref, "N")
+        if not conn.execute("SELECT 1 FROM node WHERE id=? AND deleted=0", (parsed.number,)).fetchone():
+            raise NotFoundError("关联节点不存在")
+        return parsed.number
+
+    def _validate_local_file_readable(self, location: str) -> str:
+        probe = Artifact(id="A-00", location=location)
+        if probe.is_web_url:
+            return ""
+        files = ArtifactFileService(self.db.project_root)
+        try:
+            target = files.resolve_path(probe)
+        except NotFoundError as exc:
+            raise ValidationError("目标文件不存在，无法登记或标记为已同步") from exc
+        try:
+            return files.compute_sha256(target)
+        except OSError as exc:
+            raise ValidationError("目标文件无法读取，无法登记或标记为已同步") from exc
+
+    @staticmethod
+    def _next_version(conn, artifact_id: int) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM artifact_revision WHERE artifact_id=? AND kind='version'",
+            (artifact_id,),
+        ).fetchone()
+        return row[0]
+
+    def attach(
+        self,
+        target: str,
+        location: str,
+        title: str = "",
+        category: str = "",
+        summary: str = "",
+        node_ref: Optional[str] = None,
+        note: str = "",
+        allow_existing: bool = True,
+    ) -> str:
         node_id = None if target == "task" else EntityRef.parse(target, "N").number
         normalized = Artifact.normalize_location(location)
+        clean_title = self._clean_optional(title, 120, "标题")
+        clean_cat = ArtifactCategory.parse_optional(category)
+        clean_summary = self._clean_optional(summary, 500, "说明")
+        clean_note = self._clean_optional(note, 400, "同步说明")
+        now = datetime.now(timezone.utc).isoformat()
         with self.db.transaction() as conn:
             if node_id is not None and not conn.execute(
                 "SELECT 1 FROM node WHERE id=? AND deleted=0", (node_id,)
             ).fetchone():
                 raise NotFoundError("节点不存在")
+            source_node_id = self._resolve_node_id(conn, node_ref) if node_id is None else None
             existing = conn.execute(
                 "SELECT id FROM artifact WHERE node_id IS ? AND location=?",
                 (node_id, normalized),
             ).fetchone()
             if existing:
-                return EntityRef("A", existing[0]).format()
+                existing_ref = EntityRef("A", existing[0]).format()
+                if node_id is None and not allow_existing:
+                    raise ConflictError(f"路径已被全局信息 {existing_ref} 登记，请直接编辑或更新该条目")
+                return existing_ref
+            if node_id is None:
+                sha256 = self._validate_local_file_readable(normalized)
+                result = conn.execute(
+                    """INSERT INTO artifact(node_id, location, title, category, summary, freshness, stale_reason, updated_at, updated_by_node, revision)
+                       VALUES(NULL, ?, ?, ?, ?, 'current', '', ?, ?, 0)""",
+                    (normalized, clean_title, clean_cat, clean_summary, now, source_node_id),
+                )
+                art_id = result.lastrowid
+                conn.execute(
+                    """INSERT INTO artifact_revision(artifact_id, location, node_id, note, created, kind, version, content_sha256)
+                       VALUES(?,?,?,?,?,'version',1,?)""",
+                    (art_id, normalized, source_node_id, clean_note or "初始登记", now, sha256),
+                )
+                return EntityRef("A", art_id).format()
             result = conn.execute("INSERT INTO artifact(node_id,location) VALUES(?,?)", (node_id, normalized))
             return EntityRef("A", result.lastrowid).format()
 
-    def detach(self, ref: str) -> str:
+    def update(
+        self,
+        ref: str,
+        title: Optional[str] = None,
+        category: Optional[str] = None,
+        summary: Optional[str] = None,
+        location: Optional[str] = None,
+        node_ref: Optional[str] = None,
+        note: str = "",
+        revision: Optional[int] = None,
+    ) -> str:
         parsed = EntityRef.parse(ref, "A")
+        updates = {}
+        if title is not None:
+            updates["title"] = self._clean_optional(title, 120, "标题")
+        if category is not None:
+            updates["category"] = ArtifactCategory.parse_optional(category)
+        if summary is not None:
+            updates["summary"] = self._clean_optional(summary, 500, "说明")
+        new_loc = Artifact.normalize_location(location) if location is not None else None
+        clean_note = self._clean_optional(note, 400, "同步说明")
+        if not updates and new_loc is None and node_ref is None:
+            raise ValidationError("请至少指定一项需要更新的字段")
+        now = datetime.now(timezone.utc).isoformat()
         with self.db.transaction() as conn:
-            if not conn.execute("DELETE FROM artifact WHERE id=?", (parsed.number,)).rowcount:
+            row = conn.execute("SELECT * FROM artifact WHERE id=?", (parsed.number,)).fetchone()
+            if not row:
                 raise NotFoundError("关联不存在")
+            if row["node_id"] is not None:
+                raise ValidationError("仅全局信息支持编辑元信息与演进版本")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
+            location_changed = new_loc is not None and new_loc != row["location"]
+            resolved_node = row["updated_by_node"]
+            if location_changed:
+                resolved_node = self._resolve_node_id(conn, node_ref)
+                updates["updated_by_node"] = resolved_node
+            elif node_ref is not None:
+                resolved_node = self._resolve_node_id(conn, node_ref)
+                updates["updated_by_node"] = resolved_node
+            sha256 = ""
+            if location_changed:
+                sha256 = self._validate_local_file_readable(new_loc)
+                dup = conn.execute(
+                    "SELECT id FROM artifact WHERE node_id IS NULL AND location=? AND id<>?",
+                    (new_loc, parsed.number),
+                ).fetchone()
+                if dup:
+                    raise ConflictError(f"路径已被全局信息 {EntityRef('A', dup[0]).format()} 使用")
+                updates["location"] = new_loc
+                updates["freshness"] = ArtifactFreshness.CURRENT.value
+                updates["stale_reason"] = ""
+                updates["updated_at"] = now
+            if updates:
+                cols = ", ".join(f"{k}=?" for k in updates)
+                conn.execute(f"UPDATE artifact SET {cols}, revision=revision+1 WHERE id=?", (*updates.values(), parsed.number))
+            else:
+                conn.execute("UPDATE artifact SET revision=revision+1 WHERE id=?", (parsed.number,))
+            if location_changed:
+                next_ver = self._next_version(conn, parsed.number)
+                conn.execute(
+                    """INSERT INTO artifact_revision(artifact_id, location, node_id, note, created, kind, version, content_sha256)
+                       VALUES(?,?,?,?,?,'version',?,?)""",
+                    (parsed.number, new_loc, resolved_node, clean_note or "更新版本路径", now, next_ver, sha256),
+                )
         return parsed.format()
 
-    def get(self, ref: str) -> Optional[Artifact]:
+    def mark_stale(self, ref: str, reason: str = "", revision: Optional[int] = None) -> str:
+        parsed = EntityRef.parse(ref, "A")
+        clean_reason = self._clean_optional(reason, 400, "待更新原因")
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT id, node_id, revision FROM artifact WHERE id=?", (parsed.number,)).fetchone()
+            if not row:
+                raise NotFoundError("关联不存在")
+            if row["node_id"] is not None:
+                raise ValidationError("仅全局信息支持标记待更新")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
+            conn.execute(
+                "UPDATE artifact SET freshness='stale', stale_reason=?, updated_at=?, revision=revision+1 WHERE id=?",
+                (clean_reason, now, parsed.number),
+            )
+        return parsed.format()
+
+    def mark_synced(
+        self,
+        ref: str,
+        location: Optional[str] = None,
+        node_ref: Optional[str] = None,
+        note: str = "",
+        revision: Optional[int] = None,
+        mode: Optional[str] = None,
+    ) -> str:
+        parsed = EntityRef.parse(ref, "A")
+        if mode is not None and mode not in ("check", "version"):
+            raise ValidationError("无效的更新模式")
+        new_loc = Artifact.normalize_location(location) if location is not None and location != "" else None
+        clean_note = self._clean_optional(note, 400, "同步说明")
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM artifact WHERE id=?", (parsed.number,)).fetchone()
+            if not row:
+                raise NotFoundError("关联不存在")
+            if row["node_id"] is not None:
+                raise ValidationError("仅全局信息支持同步版本")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
+            if mode == "version" and (new_loc is None or new_loc == row["location"]):
+                raise ValidationError("发布新版本请填写新的文件路径；如原地修改文件请切换到「确认已更新」")
+            if mode == "check" and new_loc is not None and new_loc != row["location"]:
+                raise ValidationError("确认已更新不能更改文件路径；如需关联新文件请切换到「发布新版本」")
+            resolved_node = self._resolve_node_id(conn, node_ref)
+            final_loc = new_loc or row["location"]
+            sha256 = self._validate_local_file_readable(final_loc)
+            is_new_version = final_loc != row["location"]
+            if is_new_version:
+                dup = conn.execute(
+                    "SELECT id FROM artifact WHERE node_id IS NULL AND location=? AND id<>?",
+                    (final_loc, parsed.number),
+                ).fetchone()
+                if dup:
+                    raise ConflictError(f"路径已被全局信息 {EntityRef('A', dup[0]).format()} 使用")
+            conn.execute(
+                """UPDATE artifact
+                   SET location=?, freshness='current', stale_reason='', updated_at=?, updated_by_node=?, revision=revision+1
+                   WHERE id=?""",
+                (final_loc, now, resolved_node, parsed.number),
+            )
+            if is_new_version:
+                next_ver = self._next_version(conn, parsed.number)
+                conn.execute(
+                    """INSERT INTO artifact_revision(artifact_id, location, node_id, note, created, kind, version, content_sha256)
+                       VALUES(?,?,?,?,?,'version',?,?)""",
+                    (parsed.number, final_loc, resolved_node, clean_note or "发布新版本", now, next_ver, sha256),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO artifact_revision(artifact_id, location, node_id, note, created, kind, version, content_sha256)
+                       VALUES(?,?,?,?,?,'check',NULL,'')""",
+                    (parsed.number, final_loc, resolved_node, clean_note or "确认已更新", now),
+                )
+        return parsed.format()
+
+    def promote(
+        self,
+        source_ref: str,
+        target_ref: Optional[str] = None,
+        title: str = "",
+        category: str = "",
+        summary: str = "",
+        note: str = "",
+        revision: Optional[int] = None,
+    ) -> str:
+        clean_title = self._clean_optional(title, 120, "标题")
+        clean_cat = ArtifactCategory.parse_optional(category)
+        clean_summary = self._clean_optional(summary, 500, "说明")
+        clean_note = self._clean_optional(note, 400, "同步说明")
+        src = self.get(source_ref)
+        if not src:
+            raise NotFoundError("来源产物不存在")
+        if src.is_global:
+            raise ValidationError("该产物已是全局信息")
+        sha256 = self._validate_local_file_readable(src.location)
+        default_note = clean_note or f"来自 {src.node_id}"
+        if target_ref:
+            target_parsed = EntityRef.parse(target_ref, "A")
+            now = datetime.now(timezone.utc).isoformat()
+            with self.db.transaction() as conn:
+                row = conn.execute("SELECT * FROM artifact WHERE id=?", (target_parsed.number,)).fetchone()
+                if not row:
+                    raise NotFoundError("目标全局信息不存在")
+                if row["node_id"] is not None:
+                    raise ValidationError("目标必须是全局信息")
+                if revision is not None and revision != row["revision"]:
+                    raise ConflictError("目标全局信息已被其他会话更新，请刷新后再操作")
+                resolved_node = self._resolve_node_id(conn, src.node_id)
+                is_new_version = src.location != row["location"]
+                if is_new_version:
+                    dup = conn.execute(
+                        "SELECT id FROM artifact WHERE node_id IS NULL AND location=? AND id<>?",
+                        (src.location, target_parsed.number),
+                    ).fetchone()
+                    if dup:
+                        raise ConflictError(f"路径已被全局信息 {EntityRef('A', dup[0]).format()} 使用")
+                updates = {
+                    "location": src.location,
+                    "freshness": ArtifactFreshness.CURRENT.value,
+                    "stale_reason": "",
+                    "updated_at": now,
+                    "updated_by_node": resolved_node,
+                }
+                if clean_title:
+                    updates["title"] = clean_title
+                if clean_cat:
+                    updates["category"] = clean_cat
+                if clean_summary:
+                    updates["summary"] = clean_summary
+                cols = ", ".join(f"{k}=?" for k in updates)
+                conn.execute(
+                    f"UPDATE artifact SET {cols}, revision=revision+1 WHERE id=?",
+                    (*updates.values(), target_parsed.number),
+                )
+                if is_new_version:
+                    next_ver = self._next_version(conn, target_parsed.number)
+                    conn.execute(
+                        """INSERT INTO artifact_revision(artifact_id, location, node_id, note, created, kind, version, content_sha256)
+                           VALUES(?,?,?,?,?,'version',?,?)""",
+                        (target_parsed.number, src.location, resolved_node, default_note, now, next_ver, sha256),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO artifact_revision(artifact_id, location, node_id, note, created, kind, version, content_sha256)
+                           VALUES(?,?,?,?,?,'check',NULL,'')""",
+                        (target_parsed.number, src.location, resolved_node, default_note, now),
+                    )
+            return target_parsed.format()
+        return self.attach(
+            "task",
+            src.location,
+            title=clean_title,
+            category=clean_cat,
+            summary=clean_summary,
+            node_ref=src.node_id,
+            note=default_note,
+            allow_existing=False,
+        )
+
+    def detach(self, ref: str, revision: Optional[int] = None) -> str:
+        parsed = EntityRef.parse(ref, "A")
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT id, revision FROM artifact WHERE id=?", (parsed.number,)).fetchone()
+            if not row:
+                raise NotFoundError("关联不存在")
+            if revision is not None and revision != row["revision"]:
+                raise ConflictError("该全局信息已被其他会话更新，请刷新后再操作")
+            conn.execute("DELETE FROM artifact WHERE id=?", (parsed.number,))
+        return parsed.format()
+
+    def get(self, ref: str, revision_id: Optional[int] = None) -> Optional[Artifact]:
         parsed = EntityRef.parse(ref, "A")
         with self.db.read_only() as conn:
             row = conn.execute(
-                """SELECT a.id, a.node_id, a.location
+                """SELECT a.*
                    FROM artifact a
                    LEFT JOIN node n ON n.id = a.node_id
                    WHERE a.id=? AND (a.node_id IS NULL OR n.deleted=0)""",
                 (parsed.number,),
             ).fetchone()
-        if not row:
-            return None
+            if not row:
+                return None
+            location = row["location"]
+            expected_sha256 = None
+            if revision_id is not None:
+                rev = conn.execute(
+                    "SELECT location, kind, content_sha256 FROM artifact_revision WHERE id=? AND artifact_id=?",
+                    (revision_id, parsed.number),
+                ).fetchone()
+                if not rev:
+                    return None
+                location = rev["location"]
+                if rev["kind"] == "version":
+                    expected_sha256 = rev["content_sha256"] or ""
         return Artifact(
             id=EntityRef("A", row["id"]).format(),
-            location=row["location"],
+            location=location,
             node_id=EntityRef("N", row["node_id"]).format() if row["node_id"] is not None else None,
+            title=row["title"],
+            category=row["category"],
+            summary=row["summary"],
+            freshness=ArtifactFreshness(row["freshness"]),
+            stale_reason=row["stale_reason"],
+            updated_at=row["updated_at"],
+            updated_by_node=EntityRef("N", row["updated_by_node"]).format()
+            if row["updated_by_node"] is not None
+            else None,
+            revision=row["revision"],
+            expected_sha256=expected_sha256,
         )
 
 
@@ -501,13 +835,41 @@ class TaskService:
                 if req_id is not None:
                     chains.setdefault(req_id, []).append(node)
 
-            for row in conn.execute("SELECT id, node_id, location FROM artifact ORDER BY id"):
+            revisions_by_art: dict[int, list[ArtifactRevision]] = {}
+            for rev in conn.execute(
+                "SELECT id, artifact_id, location, node_id, note, created, kind, version, content_sha256 FROM artifact_revision ORDER BY id DESC"
+            ):
+                revisions_by_art.setdefault(rev["artifact_id"], []).append(
+                    ArtifactRevision(
+                        id=rev["id"],
+                        location=rev["location"],
+                        node_id=EntityRef("N", rev["node_id"]).format() if rev["node_id"] is not None else None,
+                        note=rev["note"],
+                        created=rev["created"],
+                        kind=rev["kind"],
+                        version=rev["version"],
+                        content_sha256=rev["content_sha256"],
+                    )
+                )
+
+            for row in conn.execute("SELECT * FROM artifact ORDER BY id"):
                 if row["node_id"] is not None and row["node_id"] not in nodes:
                     continue
                 artifact = Artifact(
                     id=EntityRef("A", row["id"]).format(),
                     location=row["location"],
                     node_id=EntityRef("N", row["node_id"]).format() if row["node_id"] is not None else None,
+                    title=row["title"],
+                    category=row["category"],
+                    summary=row["summary"],
+                    freshness=ArtifactFreshness(row["freshness"]),
+                    stale_reason=row["stale_reason"],
+                    updated_at=row["updated_at"],
+                    updated_by_node=EntityRef("N", row["updated_by_node"]).format()
+                    if row["updated_by_node"] is not None
+                    else None,
+                    revision=row["revision"],
+                    revisions=revisions_by_art.get(row["id"], []) if row["node_id"] is None else [],
                 )
                 if row["node_id"] is None:
                     snap.artifacts.append(artifact)

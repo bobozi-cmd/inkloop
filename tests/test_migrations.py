@@ -68,4 +68,94 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(ref, "A-01")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+
+    def test_v3_and_v6_migration_seeds_global_artifact_revisions(self):
+        for old_version in (3, 6):
+            with self.subTest(old_version=old_version):
+                db = sqlite3.connect(self.project / ".inkloop/task.db")
+                self.addCleanup(db.close)
+                db.executescript(f"""
+                  DROP TABLE IF EXISTS artifact_revision;
+                  DROP TABLE IF EXISTS artifact;
+                  CREATE TABLE artifact (
+                      id INTEGER PRIMARY KEY,
+                      node_id INTEGER REFERENCES node(id),
+                      location TEXT NOT NULL
+                  );
+                  INSERT INTO artifact(id, node_id, location) VALUES (1, NULL, 'docs/arch.svg');
+                  INSERT INTO artifact(id, node_id, location) VALUES (2, 1, 'docs/node-spec.md');
+                  PRAGMA user_version={old_version};
+                """)
+                view = json.loads(self.cli("show", "--json"))
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+                self.assertEqual(len(view["artifacts"]), 1)
+                g1 = view["artifacts"][0]
+                self.assertEqual(g1["id"], "A-01")
+                self.assertEqual(g1["location"], "docs/arch.svg")
+                self.assertEqual(g1["freshness"], "current")
+                self.assertEqual(g1["revision"], 0)
+                self.assertEqual(len(g1["revisions"]), 1)
+                self.assertEqual(g1["revisions"][0]["location"], "docs/arch.svg")
+                self.assertEqual(g1["revisions"][0]["kind"], "version")
+                self.assertEqual(g1["revisions"][0]["version"], 1)
+
+                self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-02", "location": "docs/node-spec.md"}])
+                node_rev_count = db.execute("SELECT COUNT(*) FROM artifact_revision WHERE artifact_id=2").fetchone()[0]
+                self.assertEqual(node_rev_count, 0)
+
+    def test_v7_and_v8_migration_backfills_revision_kinds_and_immutable_versions(self):
+        (self.project / "docs").mkdir()
+        (self.project / "docs/arch.svg").write_text("<svg/>", encoding="utf-8")
+        self.cli("global", "add", "docs/arch.svg", "--title", "架构图")
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          PRAGMA foreign_keys=OFF;
+          DROP TABLE artifact_revision;
+          CREATE TABLE artifact_revision (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              artifact_id INTEGER NOT NULL REFERENCES artifact(id) ON DELETE CASCADE,
+              location TEXT NOT NULL,
+              node_id INTEGER REFERENCES node(id),
+              note TEXT NOT NULL DEFAULT '',
+              created TEXT NOT NULL
+          );
+          INSERT INTO artifact_revision(artifact_id, location, node_id, note, created) VALUES
+            (1, 'docs/a.md', 1, 'v1', '2026-01-01'),
+            (1, 'docs/a.md', NULL, '原地维护', '2026-01-02'),
+            (1, 'docs/b.md', 2, 'v2', '2026-01-03'),
+            (1, 'docs/a.md', NULL, '切回 a', '2026-01-04');
+          ALTER TABLE artifact RENAME TO artifact_v7;
+          CREATE TABLE artifact (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              node_id INTEGER REFERENCES node(id), location TEXT NOT NULL,
+              title TEXT NOT NULL DEFAULT '',
+              category TEXT NOT NULL DEFAULT '',
+              summary TEXT NOT NULL DEFAULT '',
+              freshness TEXT NOT NULL DEFAULT 'current' CHECK(freshness IN ('current','stale')),
+              stale_reason TEXT NOT NULL DEFAULT '',
+              updated_at TEXT,
+              updated_by_node INTEGER REFERENCES node(id)
+          );
+          INSERT INTO artifact SELECT id, node_id, location, title, category, summary, freshness, stale_reason, updated_at, updated_by_node FROM artifact_v7;
+          DROP TABLE artifact_v7;
+          PRAGMA user_version=7;
+        """)
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+        art = view["artifacts"][0]
+        self.assertEqual(art["revision"], 0)
+        self.assertEqual(art["title"], "架构图")
+        self.assertEqual(
+            [(r["location"], r["kind"], r["version"]) for r in art["revisions"]],
+            [
+                ("docs/a.md", "version", 3),
+                ("docs/b.md", "version", 2),
+                ("docs/a.md", "check", None),
+                ("docs/a.md", "version", 1),
+            ],
+        )

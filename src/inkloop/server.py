@@ -7,7 +7,7 @@ import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
 from .db import Database
-from .domain import CommentAction, InkloopError, NotFoundError, ValidationError
+from .domain import ArtifactFreshness, CommentAction, InkloopError, NotFoundError, ValidationError
 from .files import ArtifactFileService
 from .models import TaskService
 
@@ -19,6 +19,7 @@ ASSETS = {
     "/js/api.js": ("js/api.js", "text/javascript"),
     "/js/store.js": ("js/store.js", "text/javascript"),
     "/js/canvas.js": ("js/canvas.js", "text/javascript"),
+    "/js/global-view.js": ("js/global-view.js", "text/javascript"),
     "/js/panel.js": ("js/panel.js", "text/javascript"),
     "/js/dialogs.js": ("js/dialogs.js", "text/javascript"),
     "/js/markdown.js": ("js/markdown.js", "text/javascript"),
@@ -107,6 +108,9 @@ class InkloopServer:
         self._post_routes = {
             "/api/artifacts": self._post_artifact_attach,
             "/api/artifacts/remove": self._post_artifact_remove,
+            "/api/artifacts/update": self._post_artifact_update,
+            "/api/artifacts/freshness": self._post_artifact_freshness,
+            "/api/artifacts/promote": self._post_artifact_promote,
             "/api/requirements": self._post_requirement_create,
             "/api/requirements/stage": self._post_requirement_stage,
             "/api/nodes/update": self._post_node_update,
@@ -141,12 +145,19 @@ class InkloopServer:
         ref, action = self._parse_artifact_route(route)
         if ref:
             try:
-                artifact = self.service.artifacts.get(ref)
+                query = parse_qs(parsed.query)
+                rev_id = None
+                if "rev" in query and query["rev"][0] != "":
+                    raw_rev = query["rev"][0]
+                    if not raw_rev.isascii() or not raw_rev.isdigit():
+                        raise ValidationError("版本号无效")
+                    rev_id = int(raw_rev)
+                artifact = self.service.artifacts.get(ref, revision_id=rev_id)
                 if not artifact:
                     raise NotFoundError("产物不存在")
                 if action == "meta":
                     return handler.send_data(self.files.inspect(artifact).to_dict())
-                download = parse_qs(parsed.query).get("download", ["0"])[0] == "1"
+                download = query.get("download", ["0"])[0] == "1"
                 content = self.files.read(artifact, download=download)
                 return handler.send_raw(content.data, content.content_type, content.csp, content.disposition)
             except InkloopError as exc:
@@ -171,10 +182,65 @@ class InkloopServer:
             handler.send_data({"error": "保存失败，请稍后重试"}, code=503)
 
     def _post_artifact_attach(self, data: dict):
-        return {"id": self.service.artifacts.attach(data.get("target"), data.get("location"))}, 200
+        target = data.get("target")
+        ref = self.service.artifacts.attach(
+            target,
+            data.get("location"),
+            title=data.get("title", ""),
+            category=data.get("category", ""),
+            summary=data.get("summary", ""),
+            node_ref=data.get("node"),
+            note=data.get("note", ""),
+            allow_existing=(target != "task"),
+        )
+        return {"id": ref}, 200
 
     def _post_artifact_remove(self, data: dict):
-        return {"id": self.service.artifacts.detach(data.get("id"))}, 200
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
+        return {"id": self.service.artifacts.detach(data.get("id"), revision=rev)}, 200
+
+    def _post_artifact_update(self, data: dict):
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
+        ref = self.service.artifacts.update(
+            data.get("id"),
+            title=data["title"] if "title" in data else None,
+            category=data["category"] if "category" in data else None,
+            summary=data["summary"] if "summary" in data else None,
+            location=data["location"] if "location" in data else None,
+            node_ref=data["node"] if "node" in data else None,
+            note=data.get("note", ""),
+            revision=rev,
+        )
+        return {"id": ref}, 200
+
+    def _post_artifact_freshness(self, data: dict):
+        freshness = ArtifactFreshness.parse(data.get("freshness"))
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
+        if freshness == ArtifactFreshness.STALE:
+            ref = self.service.artifacts.mark_stale(data.get("id"), data.get("reason", ""), revision=rev)
+        else:
+            ref = self.service.artifacts.mark_synced(
+                data.get("id"),
+                location=data["location"] if "location" in data else None,
+                node_ref=data["node"] if "node" in data else None,
+                note=data.get("note", ""),
+                revision=rev,
+                mode=data.get("mode"),
+            )
+        return {"id": ref, "freshness": freshness.value}, 200
+
+    def _post_artifact_promote(self, data: dict):
+        rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
+        ref = self.service.artifacts.promote(
+            data.get("id"),
+            target_ref=data.get("target") or None,
+            title=data.get("title", ""),
+            category=data.get("category", ""),
+            summary=data.get("summary", ""),
+            note=data.get("note", ""),
+            revision=rev,
+        )
+        return {"id": ref}, 200
 
     def _post_requirement_create(self, data: dict):
         return self.service.requirements.create_requirement(data.get("title"), data.get("body", "")), 201

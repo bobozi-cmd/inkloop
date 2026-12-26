@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .agent_docs import AgentGuideInstaller
 from .db import Database
 from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
@@ -194,6 +195,18 @@ class InkloopCLI:
         g_pro.add_argument("--category", default="", help=cat_help)
         g_pro.add_argument("--summary", default="")
         g_pro.add_argument("--note", default="")
+
+        agent = sub.add_parser("agent", help="向目标项目安装或移除 AGENTS.md / CLAUDE.md 协作约定").add_subparsers(
+            dest="action", required=True
+        )
+        a_inst = agent.add_parser("install", help="写入或更新目标项目的 Inkloop 助手约定段落")
+        a_inst.add_argument("--cmd", help="写入指令中的 inkloop 命令路径（默认使用本机当前可执行文件路径）")
+        a_inst.add_argument("--claude", action="store_true", help="同时在 CLAUDE.md 中添加 @AGENTS.md 引用")
+        a_inst.add_argument("--json", action="store_true")
+
+        a_uninst = agent.add_parser("uninstall", help="仅移除目标项目中 Inkloop 托管的约定段落")
+        a_uninst.add_argument("--claude", action="store_true", help="同时移除 CLAUDE.md 中由 Inkloop 写入的引用")
+        a_uninst.add_argument("--json", action="store_true")
         return p
 
     def _cmd_show(self, service: TaskService, args) -> None:
@@ -303,6 +316,17 @@ class InkloopCLI:
         service.comments.apply_action(args.command, args.ref, getattr(args, "body", None))
         print(args.ref)
 
+    def _cmd_agent(self, args) -> None:
+        installer = AgentGuideInstaller(args.project)
+        if args.action == "install":
+            results = installer.install(cmd=args.cmd, with_claude=args.claude)
+        else:
+            results = installer.uninstall(with_claude=args.claude)
+        if args.json:
+            print(json.dumps([item.to_dict() for item in results], ensure_ascii=False, indent=2))
+        else:
+            print("\n".join(item.format_line() for item in results))
+
     def run(self, argv=None) -> None:
         args = self.parser.parse_args(argv)
         db = Database(args.project.resolve() / ".inkloop" / "task.db")
@@ -310,6 +334,9 @@ class InkloopCLI:
             if args.command == "init":
                 db.initialize(args.title, args.goal)
                 print("已创建任务", args.title)
+                return
+            if args.command == "agent":
+                self._cmd_agent(args)
                 return
             if not db.exists():
                 raise ValidationError("请先运行 inkloop init 任务名称")

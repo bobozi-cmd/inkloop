@@ -21,9 +21,24 @@ project=/path/to/project
 
 ## 怎样让编程助手接手？
 
-让能运行命令的助手在目标项目根目录工作。可以把下面这段放进该项目的助手指令文件，例如 `AGENTS.md`。把 `/path/to/inkloop/inkloop` 换成本机 Inkloop 可执行文件的绝对路径。
+让能运行命令的助手在目标项目根目录工作。在 Inkloop 目录运行下面的命令，把通用协作约定一键写入目标项目的 `AGENTS.md`：
 
-> 如果当前目录有 `.inkloop/task.db`，先运行 `/path/to/inkloop/inkloop show --json`。从 `pending` 找到待回复的评论，结合所属节点和已有回复理解问题。只处理本次委托范围内的反馈。验证后用 `/path/to/inkloop/inkloop reply C-01 "处理结果"` 回复原评论，把编号和正文换成实际内容。
+```sh
+./inkloop --project "$project" agent install
+```
+
+这条命令在目标项目还没初始化 `.inkloop/task.db` 时也能运行。它会做三件事：
+
+- 默认把本机 Inkloop 可执行文件的路径写进指令里，助手不用配置 `PATH` 就能直接运行；如果准备把 `AGENTS.md` 提交到团队仓库，并且成员本机已把 `inkloop` 加入 `PATH`，可以加上 `--cmd inkloop`。
+- 只写入读取任务、处理需求阶段、同步全局信息、回复评论和核实 PR/MR 已合入后再标完成等通用约定，不会带入 Inkloop 仓库自己的开发规则。
+- 目标项目没有 `AGENTS.md` 时新建文件；已有文件时保留原文并追加在末尾；重复运行只更新 `<!-- inkloop:agent:start -->` 和 `<!-- inkloop:agent:end -->` 之间的段落。
+
+如果使用会读取 `CLAUDE.md` 的工具，加上 `--claude` 会一并在 `CLAUDE.md` 中加入 `@AGENTS.md` 引用（已有引用则不重复写入）。需要移除时运行下面的命令，只删掉 Inkloop 写入的段落，保留文件里的其他内容：
+
+```sh
+./inkloop --project "$project" agent install --claude
+./inkloop --project "$project" agent uninstall --claude
+```
 
 `show` 适合在终端阅读，加上 `--json` 便于程序处理。读取不会清空待回复列表。下面是几个常用操作，示例里的编号都以你看到的为准。
 

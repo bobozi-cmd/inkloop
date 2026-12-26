@@ -40,6 +40,6 @@ cd inkloop
 
 服务只监听本机。按 Ctrl+C 停止，下次在同一目录运行 `./inkloop serve` 就能继续。这个仓库已忽略 `.inkloop/`，换台电脑重新克隆不会带上讨论记录。
 
-想在自己的项目里用 Inkloop，或了解怎样提需求、关联文件、找回评论，请看[使用指南](docs/usage.md)。
+想把这套约定一键装进其他项目的 `AGENTS.md`（或 `CLAUDE.md`），在 Inkloop 目录运行 `./inkloop --project /path/to/project agent install` 即可。更多用法请看[使用指南](docs/usage.md)。
 
 [MIT 许可证](LICENSE)

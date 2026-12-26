@@ -199,7 +199,7 @@ class InkloopCLI:
         skill = sub.add_parser("skill", help="安装、更新或卸载用户级 Inkloop Skill（不修改任何项目文件）").add_subparsers(
             dest="action", required=True
         )
-        s_inst = skill.add_parser("install", help="安装或更新用户级 Inkloop Skill（按需显式调用）")
+        s_inst = skill.add_parser("install", help="安装或更新用户级 Inkloop Skill")
         s_inst.add_argument(
             "--target",
             action="append",

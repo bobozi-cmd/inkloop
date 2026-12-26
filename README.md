@@ -40,6 +40,6 @@ cd inkloop
 
 服务只监听本机。按 Ctrl+C 停止，下次在同一目录运行 `./inkloop serve` 就能继续。这个仓库已忽略 `.inkloop/`，换台电脑重新克隆不会带上讨论记录。
 
-想在不同项目里按需调用 Inkloop，先在 Inkloop 目录运行一次 `./inkloop skill install` 安装用户级 Skill（不改动任何项目的 `AGENTS.md` 或 `CLAUDE.md`，只在你明确提到 Inkloop 或 `$inkloop` 时启用），再按需在各项目目录初始化任务。详细步骤请看[使用指南](docs/usage.md)。
+想在不同项目里使用 Inkloop，先在 Inkloop 目录运行一次 `./inkloop skill install` 安装用户级 Skill（不改动任何项目的 `AGENTS.md` 或 `CLAUDE.md`），再按需在各项目目录初始化任务。详细步骤请看[使用指南](docs/usage.md)。
 
 [MIT 许可证](LICENSE)

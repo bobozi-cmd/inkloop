@@ -67,13 +67,13 @@ class SkillInstallTests(unittest.TestCase):
         self.assertFalse((proj_b / "AGENTS.md").exists())
         self.assertFalse((proj_b / "CLAUDE.md").exists())
 
-        # Verify Skill content enforces explicit invocation only and omits Inkloop-repo-only rules.
+        # Verify Skill content is concise, omits Inkloop-repo-only rules and defensive trigger boilerplate.
         skill_text = codex_skill.read_text(encoding="utf-8")
         self.assertIn("name: inkloop", skill_text)
-        self.assertIn("$inkloop", skill_text)
-        self.assertIn("用 Inkloop 看看待回复的评论", skill_text)
-        self.assertIn("看看评论", skill_text)
+        self.assertIn("description:", skill_text)
         self.assertIn(".inkloop/task.db", skill_text)
+        self.assertNotIn("Do NOT trigger", skill_text)
+        self.assertNotIn("触发条件", skill_text)
         self.assertNotIn("重启本机", skill_text)
         self.assertNotIn("serve", skill_text)
 

@@ -37,15 +37,9 @@ project=/path/to/project
 - 默认把本机当前 `inkloop` 可执行文件路径写进 Skill，助手在任意项目根目录都能直接运行；如果已把 `inkloop` 加入 `PATH`，可用 `--cmd inkloop`。
 - 重复运行 `skill install` 只会更新 Inkloop 自己托管的 `SKILL.md`，不会覆盖用户手写的同名技能；需要卸载时运行 `./inkloop skill uninstall`。
 
-### 2. 在目标项目里按需显式调用
+### 2. 在目标项目里使用
 
-Skill 安装后，进入任意已通过 `init` 初始化过任务的项目根目录，**明确要求助手使用 Inkloop**，例如：
-
-> 用 Inkloop 看看待回复的评论。
-
-或在支持 Skill 快捷调用的工具里输入 `$inkloop`。
-
-**触发边界**：这个 Skill 只在用户明确提到 Inkloop 或显式调用 `$inkloop` 时启用。单说「看看评论」或项目目录里存在 `.inkloop/task.db` 都不会自动触发，也不需要在目标项目里添加项目级自动触发规则。命令默认读取当前工作目录的 `.inkloop/task.db`，因此装一次就能在不同项目间切换使用。
+Skill 安装后，进入任意已通过 `init` 初始化过任务的项目根目录，直接让助手通过 Inkloop 读取或回复任务即可，例如「用 Inkloop 看看待回复的评论」或 `$inkloop`。命令默认读取当前工作目录的 `.inkloop/task.db`，因此装一次就能在不同项目间切换使用。
 
 ```sh
 # 仅装到指定助手目录，或改用 PATH 中的命令名

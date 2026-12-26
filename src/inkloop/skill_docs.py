@@ -40,25 +40,18 @@ def format_cli_command(raw: Optional[str]) -> str:
 
 
 def render_skill_markdown(cmd: str) -> str:
-    """Render the standalone, explicit-invocation-only Inkloop SKILL.md."""
+    """Render the standalone Inkloop SKILL.md."""
     return (
         "\n".join(
             [
                 "---",
                 f"name: {SKILL_NAME}",
-                'description: Use ONLY when the user explicitly asks to use Inkloop (e.g., "用 Inkloop 看看待回复的评论", "用 Inkloop 记一下", or "$inkloop"). Do NOT trigger merely because the user says "看看评论" or because `.inkloop/task.db` exists in the current directory.',
+                "description: 通过本地 Inkloop CLI 读取并更新当前项目的任务节点、独立需求、待回复评论与全局信息。",
                 "---",
                 SKILL_MARKER,
                 "# Inkloop 协作指南",
                 "",
-                "## 触发条件（仅显式调用）",
-                "",
-                "- **只在用户明确提到 Inkloop 或显式调用 `$inkloop` 时启用本技能**（例如「用 Inkloop 看看待回复的评论」「用 Inkloop 提个需求」「`$inkloop`」）。",
-                "- **不要自动触发**：用户单说「看看评论」「查一下任务」，或当前目录里恰好存在 `.inkloop/task.db`，都不应触发本技能，也不需要在目标项目里添加自动触发规则。",
-                "",
-                "## 工作目录与命令",
-                "",
-                "以下命令默认读写**当前工作目录**下的 `.inkloop/task.db`（也可以在子命令前加 `--project /path/to/project` 指定其他项目）：",
+                "以下命令默认读写当前工作目录下的 `.inkloop/task.db`（也可以在子命令前加 `--project /path/to/project` 指定其他项目）：",
                 "",
                 f"- 读取当前项目的任务、待回复评论与全局信息（没有 `.inkloop/task.db` 时不要为了阅读而运行 `init`）：`{cmd} show --json`。",
                 f"- 处理独立需求时，按 `requirement_id` 关联需求、设计和实现，用 `kind` 区分阶段、`bound` 区分是否已纳入当前任务。按需用 `{cmd} stage N-01 design --body \"...\"` 添加设计、经用户确认后用 `{cmd} bind N-01` 纳入任务再添加 `implementation`，支持 `{cmd} reject N-01 --reason \"...\"` 否决需求或当前设计；未确认的想法不要擅自绑定或标为完成。",

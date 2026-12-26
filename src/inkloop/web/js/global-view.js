@@ -52,14 +52,23 @@ export function defaultGlobalTitle(location) {
   return dot > 0 ? base.slice(0, dot) : base;
 }
 
+export function normalizeLocalArtifactPath(location) {
+  const raw = (location || "").trim();
+  if (!raw || MarkdownRenderer.isWebUrl(raw)) return raw;
+  if (raw.startsWith("/") || raw.includes("\\")) return raw;
+  const parts = [];
+  for (const seg of raw.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") return raw;
+    parts.push(seg);
+  }
+  return parts.length ? parts.join("/") : raw;
+}
+
 export function isLocationChanged(origLocation, nextLocation) {
   const raw = (nextLocation || "").trim();
-  if (!raw || raw === origLocation) return false;
-  if (MarkdownRenderer.isWebUrl(raw) || MarkdownRenderer.isWebUrl(origLocation)) {
-    return raw !== origLocation;
-  }
-  const normalized = MarkdownRenderer.normalizePath(raw);
-  return (normalized ?? raw) !== origLocation;
+  if (!raw) return false;
+  return normalizeLocalArtifactPath(raw) !== normalizeLocalArtifactPath(origLocation);
 }
 
 export function buildGlobalEditPayload(item, { location, title, category, summary, node }) {

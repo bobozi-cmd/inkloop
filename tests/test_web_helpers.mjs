@@ -7,6 +7,7 @@ import {
   classifyRevisions,
   defaultGlobalTitle,
   isLocationChanged,
+  normalizeLocalArtifactPath,
 } from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
 import { TaskStore } from "../src/inkloop/web/js/store.js";
@@ -395,6 +396,27 @@ test("buildGlobalEditPayload sends final node on path change (blank, same node, 
       node: "N-02",
     }),
     { id: "A-01", revision: 2, location: "docs/j.md", node: "N-02" }
+  );
+
+  // Special literal characters (#, ?, %20) match backend Path.as_posix() instead of Markdown URL parsing
+  assert.equal(normalizeLocalArtifactPath("./C#开发规范.md"), "C#开发规范.md");
+  assert.equal(normalizeLocalArtifactPath("docs//./a?v=1#top.md"), "docs/a?v=1#top.md");
+  assert.equal(isLocationChanged("C#开发规范.md", "./C#开发规范.md"), false);
+  assert.deepEqual(
+    buildGlobalEditPayload(
+      { ...item, location: "C#开发规范.md", updated_by_node: "N-01" },
+      { location: "./C#开发规范.md", title: "新标题", category: "设计", summary: "", node: "N-01" }
+    ),
+    { id: "A-01", revision: 2, title: "新标题" }
+  );
+
+  assert.equal(isLocationChanged("图 1.md", "图%201.md"), true);
+  assert.deepEqual(
+    buildGlobalEditPayload(
+      { ...item, location: "图 1.md", updated_by_node: "N-01" },
+      { location: "图%201.md", title: "新标题", category: "设计", summary: "", node: "" }
+    ),
+    { id: "A-01", revision: 2, location: "图%201.md", node: "", title: "新标题" }
   );
 });
 

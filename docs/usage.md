@@ -1,0 +1,122 @@
+# Inkloop 使用指南
+
+第一次试用可以先跟着[首页的例子](../README.md)留一条评论。下面从已经克隆好的 Inkloop 目录开始。
+
+## 怎么用在自己的项目里？
+
+假设你要给另一个项目整理文档。把 `/path/to/project` 换成那个项目的实际路径，在 Inkloop 目录里运行下面的命令。
+
+```sh
+project=/path/to/project
+./inkloop --project "$project" init "整理项目文档" --goal "让第一次使用的人能独立启动服务"
+./inkloop --project "$project" add "补充启动说明" --status active
+./inkloop --project "$project" serve --port 7843
+```
+
+打开 <http://127.0.0.1:7843/>，你会看到「补充启动说明」。任务保存在目标项目的 `.inkloop/task.db`。一个目录有一个当前任务，后续用 `add` 增加节点。已有任务时跳过 `init`，直接启动服务即可。默认端口是 7842，多个项目同时运行时各用一个端口。
+
+下文用 `./inkloop show` 这样的简写，默认读取当前目录。在其他项目上操作时，**每条命令都要指定同一个项目**，例如 `./inkloop --project "$project" show`。换了终端要重新设置 `project`。
+
+如果目标项目用 Git，建议把 `.inkloop/` 加到它的 `.gitignore`。服务只供本机可信用户使用。编程助手能看到你让它读取的任务和讨论，请勿把密码或密钥写进去。
+
+## 怎样让编程助手接手？
+
+让能运行命令的助手在目标项目根目录工作。在 Inkloop 目录运行下面的命令，把通用协作约定一键写入目标项目的 `AGENTS.md`：
+
+```sh
+./inkloop --project "$project" agent install
+```
+
+这条命令在目标项目还没初始化 `.inkloop/task.db` 时也能运行。它会做三件事：
+
+- 默认把本机 Inkloop 可执行文件的路径写进指令里，助手不用配置 `PATH` 就能直接运行；如果准备把 `AGENTS.md` 提交到团队仓库，并且成员本机已把 `inkloop` 加入 `PATH`，可以加上 `--cmd inkloop`。
+- 只写入读取任务、处理需求阶段、同步全局信息、回复评论和核实 PR/MR 已合入后再标完成等通用约定，不会带入 Inkloop 仓库自己的开发规则。
+- 目标项目没有 `AGENTS.md` 时新建文件；已有文件时保留原文并追加在末尾；重复运行只更新 `<!-- inkloop:agent:start -->` 和 `<!-- inkloop:agent:end -->` 之间的段落。
+
+如果使用会读取 `CLAUDE.md` 的工具，加上 `--claude` 会一并在 `CLAUDE.md` 中加入 `@AGENTS.md` 引用（已有引用则不重复写入）。需要移除时运行下面的命令，只删掉 Inkloop 写入的段落，保留文件里的其他内容：
+
+```sh
+./inkloop --project "$project" agent install --claude
+./inkloop --project "$project" agent uninstall --claude
+```
+
+`show` 适合在终端阅读，加上 `--json` 便于程序处理。读取不会清空待回复列表。下面是几个常用操作，示例里的编号都以你看到的为准。
+
+| 想做的事 | 命令 | 结果 |
+| --- | --- | --- |
+| 留言 | `./inkloop comment N-01 "启动需要哪个版本的 Python？"` | 返回评论编号，如 `C-01` |
+| 回复 | `./inkloop reply C-01 "需要 Python 3.9 或更高版本。"` | 评论移出待回复列表，讨论仍然开放 |
+| 确认已解决 | `./inkloop resolve C-01` | 讨论移到「已解决」，节点进度不变 |
+| 记录任务完成 | `./inkloop update N-01 --status done --body "已在启动说明中注明 Python 版本"` | 更新节点状态和说明 |
+
+节点可以标为待开始（`todo`）、进行中（`active`）、受阻（`blocked`）或已完成（`done`）。
+
+## 写错或误删了评论怎么办？
+
+在任务图里点节点，右侧就能看到讨论。用 ⌘ 或 Ctrl 加 Enter 发送。切换节点时会保留当前页面的草稿，刷新网页会丢失尚未发送的内容。
+
+- 点铅笔修改评论，或运行 `./inkloop edit C-01 "还需要安装哪些包？"`。原来的回复会保留，修改后的开放评论会再次进入待回复列表。如果另一窗口先保存了修改，网页会提示冲突并保留你的草稿。
+- 已解决的问题又出现了，在「已解决」里点「重新打开」，或运行 `./inkloop reopen C-01`。
+- 点垃圾桶并确认，或运行 `./inkloop delete C-01`，会隐藏整条讨论。用 `./inkloop restore C-01` 可以连同回复一起恢复。
+
+## 有个想法，能先讨论吗？
+
+点「新建需求」，只写标题就能保存。需求会出现在画布上方，暂时不计入当前任务进度。也可以用命令行。下面假设项目里已有一个节点，新需求返回 `N-02`。
+
+```sh
+./inkloop requirement "提供离线版使用指南"
+./inkloop stage N-02 design --body "随项目附一份 Markdown 文档，图片用相对路径"
+```
+
+看过设计，决定要做了，再点「纳入当前任务」。如果在命令行操作，先运行下面的 `bind`。网页上已经纳入的，直接从第二行开始。
+
+```sh
+./inkloop bind N-02
+./inkloop stage N-02 implementation --body "整理文档并检查离线链接"
+./inkloop show --json
+```
+
+纳入后设计会标为已完成，整条需求只算一个交付项。把实现标为已完成，需求也会完成。在 JSON 里，`kind` 区分普通节点（`node`）、需求（`request`）、设计（`design`）和实现（`implementation`）。同一条需求用 `requirement_id` 关联各阶段，`parent_id` 指向上一步，`bound` 表示是否已纳入任务。
+
+### 如果改变主意
+
+- 还没添加实现，可以点「移出任务」，或用 `./inkloop unbind N-02` 把需求放回独立区。
+- 想换个方案，选中设计点「否决当前设计」。例如设计编号为 `N-03` 时，用 `./inkloop reject N-03 --reason "图片也要能单独下载"`。需求仍然保留，可以重新添加设计。已有实现时不能直接否决设计。
+- 整个需求都不做了，选「否决需求」，或运行 `./inkloop reject N-02`。需求和关联阶段会移出当前任务。要重新讨论，可以用 `./inkloop reopen N-02` 重新打开需求。
+- 删除需求或有效设计时，下游节点也可能一起隐藏。先看网页确认框里的编号。误删时先用 `./inkloop restore N-02` 恢复需求，再按设计、实现的顺序分别恢复需要的节点。
+
+## 架构图更新了，旧图去哪找？
+
+只想记录某次工作的结果，在节点侧栏的「产物」里添加项目相对路径或 HTTP(S) 链接。要让大家从顶栏找到最新版本，点「添加到全局」。可以选择新建一项，或把这份文件作为已有条目的新版本。
+
+例如，项目里已有 `docs/arch-v1.svg`。先把它关联到节点，再把它添加到「全局信息」。假设两条命令依次返回 `A-01` 和 `A-02`，前者属于节点，后者用来跟踪最新版。
+
+```sh
+./inkloop artifact add N-01 docs/arch-v1.svg
+./inkloop global promote A-01 --title "架构图" --category 设计
+```
+
+架构变了，先点「标记待更新」，写下要改的地方。画好新图后另存为 `docs/arch-v2.svg`，点「确认更新」，选「发布新版本」。对应的命令如下。
+
+```sh
+./inkloop global stale A-02 --reason "图里还缺少导出模块"
+./inkloop global list --stale
+./inkloop global sync A-02 --location docs/arch-v2.svg --note "补上导出模块"
+```
+
+现在「全局信息」打开的是新图，原节点仍指向旧图。点「历史版本」可以回看。**请保留旧文件**，Inkloop 记录路径，不会备份文件内容。覆盖原图后，历史记录无法还原旧内容。对于一直在同一路径维护的文档，省略 `--location` 就能记录一次同步。
+
+- 直接登记全局文件可以用 `./inkloop global add docs/guide.md --title "使用指南" --category 资料`。文件需要已存在。分类可以选「设计」「规范」「资料」，也可以自定义。
+- 网页能预览图片、SVG、Markdown、代码、文本、CSV、TSV 和 PDF。外部链接在新标签页打开。评论和节点说明支持 Markdown，内嵌的本地图片需要先关联为产物。
+- `./inkloop artifact remove A-01` 只移除关联，磁盘文件还在。如果移除的是全局条目，它的更新记录也会一起删除。
+
+## 怎么跑测试？
+
+在 Inkloop 仓库根目录运行下面两条命令。Python 测试使用临时项目，部分测试要监听本机随机端口。前端测试需要 Node.js，可以使用 Node.js 22.15。
+
+```sh
+python3 -m unittest discover -s tests -v
+node --test tests/test_web_helpers.mjs
+```
+
+查看全部命令用 `./inkloop --help`，查看单个命令的参数用 `./inkloop global sync --help` 这样的形式。

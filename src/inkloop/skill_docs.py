@@ -1,5 +1,6 @@
 """Idempotent installer for the user-level Inkloop Skill (SKILL.md)."""
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -9,15 +10,8 @@ from .domain import ForbiddenError, ValidationError
 
 SKILL_NAME = "inkloop"
 SKILL_MARKER = "<!-- inkloop:skill:managed -->"
+DEFAULT_SKILLS_REL = Path(".agents") / "skills"
 INKLOOP_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-SKILL_TARGETS = {
-    "agents": (".agents", ".agents/skills"),
-    "codex": (".codex", ".codex/skills"),
-    "claude": (".claude", ".claude/skills"),
-    "antigravity": (".gemini/antigravity", ".gemini/antigravity/skills"),
-}
-TARGET_CHOICES = ("auto", "all", *SKILL_TARGETS.keys())
 
 
 def default_cli_command() -> str:
@@ -28,14 +22,21 @@ def default_cli_command() -> str:
     return shutil.which("inkloop") or "inkloop"
 
 
-def format_cli_command(raw: Optional[str]) -> str:
-    """Validate and shell-quote the Inkloop command written into SKILL.md."""
+def format_cli_command(raw: Optional[str], cwd: Optional[Path] = None) -> str:
+    """Validate, normalize relative paths to absolute paths, and shell-quote the command."""
     value = default_cli_command() if raw is None else raw
     if not isinstance(value, str) or not value.strip():
         raise ValidationError("命令路径不能为空")
     cleaned = value.strip()
     if len(cleaned) > 512 or any(ord(ch) < 32 for ch in cleaned) or "`" in cleaned:
         raise ValidationError("命令路径必须是 512 字以内的单行文本，且不能包含反引号")
+    has_path_sep = "/" in cleaned or os.sep in cleaned or (os.altsep is not None and os.altsep in cleaned)
+    if has_path_sep or cleaned.startswith("~"):
+        expanded = os.path.expanduser(cleaned)
+        if not os.path.isabs(expanded):
+            base = Path.cwd() if cwd is None else Path(cwd)
+            expanded = os.path.join(str(base), expanded)
+        cleaned = os.path.normpath(expanded)
     return shlex.quote(cleaned)
 
 
@@ -68,13 +69,12 @@ def render_skill_markdown(cmd: str) -> str:
 
 @dataclass(frozen=True)
 class SkillActionResult:
-    target: str
     path: str
     status: str
     command: Optional[str] = None
 
     def to_dict(self) -> dict:
-        data = {"target": self.target, "path": self.path, "status": self.status}
+        data = {"path": self.path, "status": self.status}
         if self.command is not None:
             data["command"] = self.command
         return data
@@ -98,51 +98,11 @@ class SkillInstaller:
     def __init__(self, home_dir: Optional[Path] = None):
         self.home_dir = (Path.home() if home_dir is None else Path(home_dir)).expanduser().resolve()
 
-    def resolve_roots(
-        self,
-        targets: Optional[list] = None,
-        custom_dir: Optional[Path] = None,
-        for_uninstall: bool = False,
-    ) -> list:
-        """Resolve (target_name, skills_root_path) pairs."""
+    def resolve_root(self, custom_dir: Optional[Path] = None) -> Path:
+        """Return the skills root directory (default ~/.agents/skills, or explicit --dir)."""
         if custom_dir is not None:
-            if targets:
-                raise ValidationError("--dir 不能与 --target 同时使用")
-            return [("custom", Path(custom_dir).expanduser().resolve())]
-
-        requested = list(targets or ["auto"])
-        for item in requested:
-            if item not in TARGET_CHOICES:
-                raise ValidationError(f"不支持的 Skill 安装目标：{item}")
-
-        if "all" in requested:
-            names = list(SKILL_TARGETS.keys())
-        elif "auto" in requested:
-            if for_uninstall:
-                names = [
-                    name
-                    for name, (_, rel_skills) in SKILL_TARGETS.items()
-                    if (self.home_dir / rel_skills / SKILL_NAME / "SKILL.md").exists()
-                ]
-                if not names:
-                    names = [
-                        name
-                        for name, (probe, _) in SKILL_TARGETS.items()
-                        if (self.home_dir / probe).exists()
-                    ] or ["agents"]
-            else:
-                names = [
-                    name
-                    for name, (probe, _) in SKILL_TARGETS.items()
-                    if (self.home_dir / probe).exists()
-                ] or ["agents"]
-        else:
-            names = []
-            for name in requested:
-                if name not in names:
-                    names.append(name)
-
-        return [(name, (self.home_dir / SKILL_TARGETS[name][1]).resolve()) for name in names]
+            return Path(custom_dir).expanduser().resolve()
+        return (self.home_dir / DEFAULT_SKILLS_REL).resolve()
 
     @staticmethod
     def _safe_skill_paths(skills_root: Path) -> tuple:
@@ -150,16 +110,12 @@ class SkillInstaller:
             raise ValidationError(f"{skills_root} 不是目录，无法安装 Skill")
         skill_dir = skills_root / SKILL_NAME
         if skill_dir.is_symlink():
-            resolved_dir = skill_dir.resolve(strict=False)
-            if not resolved_dir.is_relative_to(skills_root):
-                raise ForbiddenError(f"{skill_dir} 指向技能目录之外，已拒绝修改")
+            raise ForbiddenError(f"{skill_dir} 是软链接，已拒绝修改")
         if skill_dir.exists() and not skill_dir.is_dir():
             raise ValidationError(f"{skill_dir} 不是目录，无法安装 Skill")
         skill_file = skill_dir / "SKILL.md"
         if skill_file.is_symlink():
-            resolved_file = skill_file.resolve(strict=False)
-            if not resolved_file.is_relative_to(skills_root):
-                raise ForbiddenError(f"{skill_file} 指向技能目录之外，已拒绝修改")
+            raise ForbiddenError(f"{skill_file} 是软链接，已拒绝修改")
         if skill_file.exists() and not skill_file.is_file():
             raise ValidationError(f"{skill_file} 不是普通文件，无法修改")
         return skill_dir, skill_file
@@ -167,49 +123,36 @@ class SkillInstaller:
     def install(
         self,
         cmd: Optional[str] = None,
-        targets: Optional[list] = None,
         custom_dir: Optional[Path] = None,
-    ) -> list:
-        formatted_cmd = format_cli_command(cmd)
+        cwd: Optional[Path] = None,
+    ) -> SkillActionResult:
+        formatted_cmd = format_cli_command(cmd, cwd=cwd)
         content = render_skill_markdown(formatted_cmd)
-        results = []
-        for target_name, skills_root in self.resolve_roots(targets=targets, custom_dir=custom_dir, for_uninstall=False):
-            skill_dir, skill_file = self._safe_skill_paths(skills_root)
-            if skill_file.exists():
-                existing = skill_file.read_text(encoding="utf-8")
-                if SKILL_MARKER not in existing:
-                    raise ValidationError(
-                        f"{skill_file} 已存在且不是由 Inkloop 托管的 Skill，已拒绝覆盖；请先手动检查或移除"
-                    )
-                if existing == content:
-                    results.append(SkillActionResult(target_name, str(skill_file), "unchanged", command=formatted_cmd))
-                    continue
-                skill_file.write_text(content, encoding="utf-8")
-                results.append(SkillActionResult(target_name, str(skill_file), "updated", command=formatted_cmd))
-            else:
-                skill_dir.mkdir(parents=True, exist_ok=True)
-                skill_file.write_text(content, encoding="utf-8")
-                results.append(SkillActionResult(target_name, str(skill_file), "created", command=formatted_cmd))
-        return results
-
-    def uninstall(
-        self,
-        targets: Optional[list] = None,
-        custom_dir: Optional[Path] = None,
-    ) -> list:
-        results = []
-        for target_name, skills_root in self.resolve_roots(targets=targets, custom_dir=custom_dir, for_uninstall=True):
-            skill_dir, skill_file = self._safe_skill_paths(skills_root)
-            if not skill_file.exists():
-                results.append(SkillActionResult(target_name, str(skill_file), "not_installed"))
-                continue
+        skills_root = self.resolve_root(custom_dir=custom_dir)
+        skill_dir, skill_file = self._safe_skill_paths(skills_root)
+        if skill_file.exists():
             existing = skill_file.read_text(encoding="utf-8")
             if SKILL_MARKER not in existing:
                 raise ValidationError(
-                    f"{skill_file} 不是由 Inkloop 托管的 Skill，已拒绝删除"
+                    f"{skill_file} 已存在且不是由 Inkloop 托管的 Skill，已拒绝覆盖；请先手动检查或移除"
                 )
-            skill_file.unlink()
-            if skill_dir.exists() and not any(skill_dir.iterdir()):
-                skill_dir.rmdir()
-            results.append(SkillActionResult(target_name, str(skill_file), "removed"))
-        return results
+            if existing == content:
+                return SkillActionResult(str(skill_file), "unchanged", command=formatted_cmd)
+            skill_file.write_text(content, encoding="utf-8")
+            return SkillActionResult(str(skill_file), "updated", command=formatted_cmd)
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_file.write_text(content, encoding="utf-8")
+        return SkillActionResult(str(skill_file), "created", command=formatted_cmd)
+
+    def uninstall(self, custom_dir: Optional[Path] = None) -> SkillActionResult:
+        skills_root = self.resolve_root(custom_dir=custom_dir)
+        skill_dir, skill_file = self._safe_skill_paths(skills_root)
+        if not skill_file.exists():
+            return SkillActionResult(str(skill_file), "not_installed")
+        existing = skill_file.read_text(encoding="utf-8")
+        if SKILL_MARKER not in existing:
+            raise ValidationError(f"{skill_file} 不是由 Inkloop 托管的 Skill，已拒绝删除")
+        skill_file.unlink()
+        if skill_dir.exists() and not any(skill_dir.iterdir()):
+            skill_dir.rmdir()
+        return SkillActionResult(str(skill_file), "removed")

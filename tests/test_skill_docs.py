@@ -33,8 +33,8 @@ class SkillInstallTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.strip()
 
-    def test_two_projects_acceptance_install_once_use_across_projects_and_leave_project_files_untouched(self):
-        # Simulate user home with Codex and Claude directories already present.
+    def test_two_projects_acceptance_default_agents_only_and_leave_project_files_untouched(self):
+        # Even when ~/.codex and ~/.claude exist, default install only writes ~/.agents/skills/inkloop/SKILL.md.
         (self.fake_home / ".codex").mkdir()
         (self.fake_home / ".claude").mkdir()
 
@@ -50,14 +50,12 @@ class SkillInstallTests(unittest.TestCase):
 
         # Install Skill ONCE (no task.db needed, no --project needed).
         installed = json.loads(self.run_cli("skill", "install", "--json", cwd=proj_a))
-        self.assertEqual(
-            [(r["target"], r["status"]) for r in installed],
-            [("codex", "created"), ("claude", "created")],
-        )
-        codex_skill = self.fake_home / ".codex/skills/inkloop/SKILL.md"
-        claude_skill = self.fake_home / ".claude/skills/inkloop/SKILL.md"
-        self.assertTrue(codex_skill.is_file())
-        self.assertTrue(claude_skill.is_file())
+        agents_skill = (self.fake_home / ".agents/skills/inkloop/SKILL.md").resolve()
+        self.assertEqual(installed["status"], "created")
+        self.assertEqual(installed["path"], str(agents_skill))
+        self.assertTrue(agents_skill.is_file())
+        self.assertFalse((self.fake_home / ".codex/skills").exists())
+        self.assertFalse((self.fake_home / ".claude/skills").exists())
 
         # Installing Skill never initializes .inkloop/task.db or touches any project instruction files.
         self.assertFalse((proj_a / ".inkloop").exists())
@@ -68,7 +66,7 @@ class SkillInstallTests(unittest.TestCase):
         self.assertFalse((proj_b / "CLAUDE.md").exists())
 
         # Verify Skill content is concise, omits Inkloop-repo-only rules and defensive trigger boilerplate.
-        skill_text = codex_skill.read_text(encoding="utf-8")
+        skill_text = agents_skill.read_text(encoding="utf-8")
         self.assertIn("name: inkloop", skill_text)
         self.assertIn("description:", skill_text)
         self.assertIn(".inkloop/task.db", skill_text)
@@ -96,17 +94,17 @@ class SkillInstallTests(unittest.TestCase):
 
         # Re-install (idempotent), update (--cmd), and uninstall.
         reinstall = json.loads(self.run_cli("skill", "install", "--json", cwd=proj_b))
-        self.assertEqual([r["status"] for r in reinstall], ["unchanged", "unchanged"])
+        self.assertEqual(reinstall["status"], "unchanged")
 
         updated = json.loads(self.run_cli("skill", "install", "--cmd", "inkloop", "--json"))
-        self.assertEqual([r["status"] for r in updated], ["updated", "updated"])
-        self.assertIn("`inkloop show --json`", codex_skill.read_text(encoding="utf-8"))
+        self.assertEqual(updated["status"], "updated")
+        self.assertEqual(updated["command"], "inkloop")
+        self.assertIn("`inkloop show --json`", agents_skill.read_text(encoding="utf-8"))
 
         removed = json.loads(self.run_cli("skill", "uninstall", "--json"))
-        self.assertEqual([(r["target"], r["status"]) for r in removed], [("codex", "removed"), ("claude", "removed")])
-        self.assertFalse(codex_skill.exists())
-        self.assertFalse(claude_skill.exists())
-        self.assertFalse(codex_skill.parent.exists())
+        self.assertEqual(removed["status"], "removed")
+        self.assertFalse(agents_skill.exists())
+        self.assertFalse(agents_skill.parent.exists())
 
         # Both projects' instruction files remain 100% untouched after install, update, and uninstall.
         self.assertEqual((proj_a / "AGENTS.md").read_text(encoding="utf-8"), orig_agents_a)
@@ -114,34 +112,41 @@ class SkillInstallTests(unittest.TestCase):
         self.assertFalse((proj_b / "AGENTS.md").exists())
         self.assertFalse((proj_b / "CLAUDE.md").exists())
 
-    def test_auto_fallback_custom_dir_explicit_targets_and_quoted_cmd(self):
-        # Empty HOME falls back to ~/.agents/skills/inkloop/SKILL.md.
-        res = json.loads(self.run_cli("skill", "install", "--cmd", "/tmp/my inkloop/inkloop", "--json"))
-        self.assertEqual(len(res), 1)
-        self.assertEqual(res[0]["target"], "agents")
-        self.assertEqual(res[0]["status"], "created")
-        self.assertEqual(res[0]["command"], "'/tmp/my inkloop/inkloop'")
+    def test_relative_cmd_resolution_custom_dir_and_quoted_cmd(self):
+        # Relative --cmd like ./inkloop is resolved against install cwd so it still works from another project.
+        proj = self.base / "other-project"
+        proj.mkdir()
+        self.run_cli("--project", str(proj), "init", "外部项目")
+
+        res_rel = json.loads(self.run_cli("skill", "install", "--cmd", "./inkloop", "--json", cwd=ROOT))
+        self.assertEqual(res_rel["status"], "created")
+        self.assertEqual(res_rel["command"], str(ROOT / "inkloop"))
         agents_skill = self.fake_home / ".agents/skills/inkloop/SKILL.md"
+        match = re.search(r"`([^`]+ show --json)`", agents_skill.read_text(encoding="utf-8"))
+        self.assertIsNotNone(match)
+        snap = json.loads(subprocess.check_output(match.group(1), shell=True, cwd=proj, text=True))
+        self.assertEqual(snap["title"], "外部项目")
+
+        # Quoted path with spaces is preserved safely.
+        res_quoted = json.loads(self.run_cli("skill", "install", "--cmd", "/tmp/my inkloop/inkloop", "--json"))
+        self.assertEqual(res_quoted["status"], "updated")
+        self.assertEqual(res_quoted["command"], "'/tmp/my inkloop/inkloop'")
         self.assertIn("`'/tmp/my inkloop/inkloop' show --json`", agents_skill.read_text(encoding="utf-8"))
 
-        # Explicit --target all installs into all 4 standard roots.
-        res_all = json.loads(self.run_cli("skill", "install", "--target", "all", "--cmd", "inkloop", "--json"))
-        self.assertEqual([r["target"] for r in res_all], ["agents", "codex", "claude", "antigravity"])
-        self.assertEqual([r["status"] for r in res_all], ["updated", "created", "created", "created"])
-
-        # Custom --dir works independently and rejects combining with --target.
+        # Custom --dir works independently for install and uninstall.
         custom = self.base / "custom-skills"
         res_custom = json.loads(self.run_cli("skill", "install", "--dir", str(custom), "--cmd", "inkloop", "--json"))
-        self.assertEqual(res_custom[0]["target"], "custom")
+        self.assertEqual(res_custom["status"], "created")
         self.assertTrue((custom / "inkloop/SKILL.md").is_file())
-        self.run_cli("skill", "install", "--dir", str(custom), "--target", "codex", fail=True)
 
-        # Uninstall from custom --dir removes cleanly.
         un_custom = json.loads(self.run_cli("skill", "uninstall", "--dir", str(custom), "--json"))
-        self.assertEqual(un_custom[0]["status"], "removed")
+        self.assertEqual(un_custom["status"], "removed")
         self.assertFalse((custom / "inkloop").exists())
         un_again = json.loads(self.run_cli("skill", "uninstall", "--dir", str(custom), "--json"))
-        self.assertEqual(un_again[0]["status"], "not_installed")
+        self.assertEqual(un_again["status"], "not_installed")
+
+        # Default ~/.agents/skills copy was not affected by uninstalling --dir.
+        self.assertTrue(agents_skill.is_file())
 
     def test_security_and_unmanaged_skill_guards(self):
         # Rejects invalid --cmd values.
@@ -162,7 +167,7 @@ class SkillInstallTests(unittest.TestCase):
             installer.uninstall(custom_dir=custom)
         self.assertIn("# My custom skill", handwritten.read_text(encoding="utf-8"))
 
-        # Rejects symlink escaping skills root.
+        # Rejects symlink SKILL.md pointing outside skills root.
         outside = self.base / "outside.md"
         outside.write_text(f"{SKILL_MARKER}\noutside", encoding="utf-8")
         handwritten.unlink()
@@ -172,6 +177,18 @@ class SkillInstallTests(unittest.TestCase):
         with self.assertRaises(ForbiddenError):
             installer.uninstall(custom_dir=custom)
         self.assertTrue(outside.is_file())
+
+        # Rejects symlink skills/inkloop even when pointing to a sibling directory inside the same skills root.
+        sibling = custom / "other-skill"
+        sibling.mkdir()
+        handwritten.unlink()
+        handwritten_dir.rmdir()
+        handwritten_dir.symlink_to(sibling)
+        with self.assertRaises(ForbiddenError):
+            installer.install(cmd="inkloop", custom_dir=custom)
+        with self.assertRaises(ForbiddenError):
+            installer.uninstall(custom_dir=custom)
+        self.assertFalse((sibling / "SKILL.md").exists())
 
 
 if __name__ == "__main__":

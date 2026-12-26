@@ -33,19 +33,21 @@ project=/path/to/project
 
 这条命令只管理你用户目录下的 Inkloop Skill，**不会创建、修改或删除任何项目的 `AGENTS.md`、`CLAUDE.md`，也不会初始化 `.inkloop/task.db`**：
 
-- 默认自动检测本机已存在的助手目录（`~/.agents`、`~/.codex`、`~/.claude`、`~/.gemini/antigravity`）并在其中写入 `skills/inkloop/SKILL.md`；若这些目录都不存在，默认装到 `~/.agents/skills/inkloop/SKILL.md`。也可以用 `--target codex`（可选 `agents`、`codex`、`claude`、`antigravity`、`all`）或 `--dir /custom/skills` 指定安装位置。
-- 默认把本机当前 `inkloop` 可执行文件路径写进 Skill，助手在任意项目根目录都能直接运行；如果已把 `inkloop` 加入 `PATH`，可用 `--cmd inkloop`。
-- 重复运行 `skill install` 只会更新 Inkloop 自己托管的 `SKILL.md`，不会覆盖用户手写的同名技能；需要卸载时运行 `./inkloop skill uninstall`。
+- 默认安装到 `~/.agents/skills/inkloop/SKILL.md`。如果你使用的编程助手读取其他用户级目录（例如 Claude Code 的 `~/.claude/skills` 或 Antigravity 的 `~/.gemini/config/skills`），可以用 `--dir` 指定安装目录。
+- 默认把本机当前 `inkloop` 可执行文件路径写进 Skill（用 `--cmd` 传入相对路径时，会按安装时的工作目录转为绝对路径）；如果已把 `inkloop` 加入 `PATH`，可用 `--cmd inkloop`。
+- 重复运行 `skill install` 只会更新 Inkloop 自己托管的 `SKILL.md`，不会覆盖用户手写的同名技能；需要卸载时运行 `./inkloop skill uninstall`，如果安装时传了 `--dir`，卸载时也传同一个 `--dir`。
 
 ### 2. 在目标项目里使用
 
 Skill 安装后，进入任意已通过 `init` 初始化过任务的项目根目录，直接让助手通过 Inkloop 读取或回复任务即可，例如「用 Inkloop 看看待回复的评论」或 `$inkloop`。命令默认读取当前工作目录的 `.inkloop/task.db`，因此装一次就能在不同项目间切换使用。
 
 ```sh
-# 仅装到指定助手目录，或改用 PATH 中的命令名
-./inkloop skill install --target codex --cmd inkloop
-# 卸载用户级 Inkloop Skill
+# 安装到其他用户级目录（如 Claude Code）并改用 PATH 中的命令名
+./inkloop skill install --dir ~/.claude/skills --cmd inkloop
+# 卸载默认目录中的 Skill
 ./inkloop skill uninstall
+# 卸载自定义目录中的 Skill（传与安装时相同的 --dir）
+./inkloop skill uninstall --dir ~/.claude/skills
 ```
 
 `show` 适合在终端阅读，加上 `--json` 便于程序处理。读取不会清空待回复列表。下面是几个常用操作，示例里的编号都以你看到的为准。

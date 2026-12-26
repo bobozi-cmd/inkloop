@@ -8,7 +8,7 @@ from .db import Database
 from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
 from .server import InkloopServer
-from .skill_docs import TARGET_CHOICES, SkillInstaller
+from .skill_docs import SkillInstaller
 
 
 class TaskFormatter:
@@ -201,23 +201,21 @@ class InkloopCLI:
         )
         s_inst = skill.add_parser("install", help="安装或更新用户级 Inkloop Skill")
         s_inst.add_argument(
-            "--target",
-            action="append",
-            choices=TARGET_CHOICES,
-            help="安装目标（默认 auto 自动检测本机已存在的助手目录；可选 agents/codex/claude/antigravity/all）",
+            "--dir",
+            dest="skill_dir",
+            type=Path,
+            help="自定义用户级 skills 根目录（默认 ~/.agents/skills）",
         )
-        s_inst.add_argument("--dir", dest="skill_dir", type=Path, help="自定义用户级 skills 根目录")
-        s_inst.add_argument("--cmd", help="写入 Skill 的 inkloop 命令路径（默认使用本机当前可执行文件路径）")
+        s_inst.add_argument("--cmd", help="写入 Skill 的 inkloop 命令路径（默认使用本机当前可执行文件路径；相对路径会转为绝对路径）")
         s_inst.add_argument("--json", action="store_true")
 
         s_uninst = skill.add_parser("uninstall", help="卸载用户级 Inkloop Skill")
         s_uninst.add_argument(
-            "--target",
-            action="append",
-            choices=TARGET_CHOICES,
-            help="卸载目标（默认 auto 卸载所有已安装目录；可选 agents/codex/claude/antigravity/all）",
+            "--dir",
+            dest="skill_dir",
+            type=Path,
+            help="自定义用户级 skills 根目录（需与安装时传入的 --dir 一致，默认 ~/.agents/skills）",
         )
-        s_uninst.add_argument("--dir", dest="skill_dir", type=Path, help="自定义用户级 skills 根目录")
         s_uninst.add_argument("--json", action="store_true")
         return p
 
@@ -331,13 +329,13 @@ class InkloopCLI:
     def _cmd_skill(self, args) -> None:
         installer = SkillInstaller()
         if args.action == "install":
-            results = installer.install(cmd=args.cmd, targets=args.target, custom_dir=args.skill_dir)
+            result = installer.install(cmd=args.cmd, custom_dir=args.skill_dir)
         else:
-            results = installer.uninstall(targets=args.target, custom_dir=args.skill_dir)
+            result = installer.uninstall(custom_dir=args.skill_dir)
         if args.json:
-            print(json.dumps([item.to_dict() for item in results], ensure_ascii=False, indent=2))
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         else:
-            print("\n".join(item.format_line() for item in results))
+            print(result.format_line())
 
     def run(self, argv=None) -> None:
         args = self.parser.parse_args(argv)

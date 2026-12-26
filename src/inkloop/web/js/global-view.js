@@ -52,6 +52,37 @@ export function defaultGlobalTitle(location) {
   return dot > 0 ? base.slice(0, dot) : base;
 }
 
+export function isLocationChanged(origLocation, nextLocation) {
+  const raw = (nextLocation || "").trim();
+  if (!raw || raw === origLocation) return false;
+  if (MarkdownRenderer.isWebUrl(raw) || MarkdownRenderer.isWebUrl(origLocation)) {
+    return raw !== origLocation;
+  }
+  const normalized = MarkdownRenderer.normalizePath(raw);
+  return (normalized ?? raw) !== origLocation;
+}
+
+export function buildGlobalEditPayload(item, { location, title, category, summary, node }) {
+  const nextLoc = (location || "").trim();
+  const nextTitle = (title || "").trim();
+  const nextCat = (category || "").trim();
+  const nextSummary = (summary || "").trim();
+  const nextNode = node || "";
+  const locChanged = isLocationChanged(item.location, nextLoc);
+
+  const payload = { id: item.id, revision: item.revision };
+  if (locChanged) {
+    payload.location = nextLoc;
+    payload.node = nextNode;
+  } else if (nextNode !== (item.updated_by_node || "")) {
+    payload.node = nextNode;
+  }
+  if (nextTitle !== (item.title || "")) payload.title = nextTitle;
+  if (nextCat !== (item.category || "")) payload.category = nextCat;
+  if (nextSummary !== (item.summary || "")) payload.summary = nextSummary;
+  return Object.keys(payload).length > 2 ? payload : null;
+}
+
 function formatTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);

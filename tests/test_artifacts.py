@@ -688,3 +688,26 @@ class ArtifactAndPreviewTests(InkloopTestCase):
         meta = json.loads(body)
         self.assertEqual(meta["content_status"], "unverified")
         self.assertFalse(meta["content_changed"])
+
+        # HTTP /api/artifacts/update with location change respects explicit node (blank, re-selected same node, other node)
+        token = snap["token"]
+        headers = {"X-Inkloop": token}
+        (docs / "j1.md").write_text("j1", encoding="utf-8")
+        (docs / "j2.md").write_text("j2", encoding="utf-8")
+        (docs / "j3.md").write_text("j3", encoding="utf-8")
+        (docs / "j4.md").write_text("j4", encoding="utf-8")
+        a_j = self.cli("global", "add", "docs/j1.md", "--node", "N-01")
+        for idx, (loc, node_val, expected_node) in enumerate([
+            ("docs/j2.md", "N-01", "N-01"),  # re-select original N-01
+            ("docs/j3.md", "", None),        # explicitly unselected
+            ("docs/j4.md", "N-02", "N-02"),  # select another node
+        ]):
+            status, _, resp = request(
+                "/api/artifacts/update",
+                json.dumps({"id": a_j, "revision": idx, "location": loc, "node": node_val}),
+                **headers,
+            )
+            self.assertEqual(status, 200, resp)
+            cur = next(a for a in json.loads(request("/api/task")[2])["artifacts"] if a["id"] == a_j)
+            self.assertEqual(cur["updated_by_node"], expected_node)
+            self.assertEqual(cur["revisions"][0]["node_id"], expected_node)

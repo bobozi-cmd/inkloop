@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ApiClient } from "../src/inkloop/web/js/api.js";
-import { classifyRevisions, defaultGlobalTitle } from "../src/inkloop/web/js/global-view.js";
+import {
+  buildGlobalEditPayload,
+  classifyRevisions,
+  defaultGlobalTitle,
+  isLocationChanged,
+} from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
 import { TaskStore } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
@@ -318,6 +323,79 @@ test("classifyRevisions preserves immutable server versions across A->B->A and i
   assert.equal(defaultGlobalTitle("docs/architecture/n13-backend-uml.svg"), "n13-backend-uml");
   assert.equal(defaultGlobalTitle("AGENTS.md"), "AGENTS");
   assert.equal(defaultGlobalTitle("https://example.com/spec"), "");
+});
+
+test("buildGlobalEditPayload sends final node on path change (blank, same node, other node) and stays dirty-only otherwise", () => {
+  const item = {
+    id: "A-01",
+    revision: 2,
+    location: "docs/i.md",
+    title: "设计说明",
+    category: "设计",
+    summary: "",
+    updated_by_node: "N-01",
+  };
+
+  // Unchanged form returns null (no-op); ./docs/i.md normalizes to same path
+  assert.equal(isLocationChanged("docs/i.md", "./docs/i.md"), false);
+  assert.equal(
+    buildGlobalEditPayload(item, {
+      location: "./docs/i.md",
+      title: "设计说明",
+      category: "设计",
+      summary: "",
+      node: "N-01",
+    }),
+    null
+  );
+
+  // Pure title edit sends ONLY title, never location or node
+  assert.deepEqual(
+    buildGlobalEditPayload(item, {
+      location: "docs/i.md",
+      title: "新标题",
+      category: "设计",
+      summary: "",
+      node: "N-01",
+    }),
+    { id: "A-01", revision: 2, title: "新标题" }
+  );
+
+  // Path change + unselected node -> sends location AND node: ""
+  assert.deepEqual(
+    buildGlobalEditPayload(item, {
+      location: "docs/j.md",
+      title: "设计说明",
+      category: "设计",
+      summary: "",
+      node: "",
+    }),
+    { id: "A-01", revision: 2, location: "docs/j.md", node: "" }
+  );
+
+  // Path change + explicitly re-selecting original N-01 -> MUST include node: "N-01"
+  assert.deepEqual(
+    buildGlobalEditPayload(item, {
+      location: "docs/j.md",
+      title: "设计说明",
+      category: "设计",
+      summary: "",
+      node: "N-01",
+    }),
+    { id: "A-01", revision: 2, location: "docs/j.md", node: "N-01" }
+  );
+
+  // Path change + selecting another node N-02 -> includes node: "N-02"
+  assert.deepEqual(
+    buildGlobalEditPayload(item, {
+      location: "docs/j.md",
+      title: "设计说明",
+      category: "设计",
+      summary: "",
+      node: "N-02",
+    }),
+    { id: "A-01", revision: 2, location: "docs/j.md", node: "N-02" }
+  );
 });
 
 test("ApiClient.artifactUrl builds query params for revision previews and downloads", () => {

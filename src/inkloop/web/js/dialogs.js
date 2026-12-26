@@ -1,4 +1,10 @@
-import { DEFAULT_GLOBAL_CATEGORIES, classifyRevisions, defaultGlobalTitle } from "./global-view.js";
+import {
+  DEFAULT_GLOBAL_CATEGORIES,
+  buildGlobalEditPayload,
+  classifyRevisions,
+  defaultGlobalTitle,
+  isLocationChanged,
+} from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, STAGE_HINTS, el, icon, shortcuts } from "./panel.js";
 import { guessArtifactIcon } from "./viewer.js";
@@ -391,7 +397,13 @@ export class DialogManager {
   }
 
   openGlobalEdit(item) {
-    this._openGlobalModal({ type: "edit", item, nodeId: item.updated_by_node || "" });
+    this._openGlobalModal({
+      type: "edit",
+      item,
+      nodeId: item.updated_by_node || "",
+      wasPathChanged: false,
+      nodeTouched: false,
+    });
   }
 
   openGlobalSync(item) {
@@ -541,6 +553,20 @@ export class DialogManager {
     // Global artifact modal
     $("#syncModeCheckBtn").onclick = () => this._setSyncSubmode("check");
     $("#syncModeVersionBtn").onclick = () => this._setSyncSubmode("version");
+    $("#globalNode").onchange = () => {
+      if (this._globalMode?.type === "edit") this._globalMode.nodeTouched = true;
+    };
+    $("#globalLocation").oninput = () => {
+      const mode = this._globalMode;
+      if (!mode || mode.type !== "edit") return;
+      const changed = isLocationChanged(mode.item.location, $("#globalLocation").value);
+      if (changed && !mode.wasPathChanged && !mode.nodeTouched) {
+        $("#globalNode").value = "";
+      } else if (!changed && mode.wasPathChanged && !mode.nodeTouched) {
+        $("#globalNode").value = mode.item.updated_by_node || "";
+      }
+      mode.wasPathChanged = changed;
+    };
     $("#globalCategory").oninput = () => this._syncCategoryPresetSelection();
     $("#globalTarget").onchange = e => {
       const chosen = (this.store.task?.artifacts || []).find(a => a.id === e.target.value);
@@ -578,20 +604,15 @@ export class DialogManager {
           note: $("#globalNote").value.trim(),
         };
       } else if (mode.type === "edit") {
-        const item = mode.item;
         url = "/api/artifacts/update";
-        payload = { id: item.id, revision: item.revision };
-        const nextLoc = $("#globalLocation").value.trim();
-        const nextTitle = $("#globalTitle").value.trim();
-        const nextCat = $("#globalCategory").value.trim();
-        const nextSummary = $("#globalSummary").value.trim();
-        const nextNode = $("#globalNode").value || "";
-        if (nextLoc !== item.location) payload.location = nextLoc;
-        if (nextTitle !== (item.title || "")) payload.title = nextTitle;
-        if (nextCat !== (item.category || "")) payload.category = nextCat;
-        if (nextSummary !== (item.summary || "")) payload.summary = nextSummary;
-        if (nextNode !== (item.updated_by_node || "")) payload.node = nextNode;
-        if (Object.keys(payload).length <= 2) {
+        payload = buildGlobalEditPayload(mode.item, {
+          location: $("#globalLocation").value,
+          title: $("#globalTitle").value,
+          category: $("#globalCategory").value,
+          summary: $("#globalSummary").value,
+          node: $("#globalNode").value,
+        });
+        if (!payload) {
           this.globalDialog.close();
           return;
         }

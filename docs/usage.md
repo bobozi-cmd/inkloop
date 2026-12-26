@@ -21,23 +21,37 @@ project=/path/to/project
 
 ## 怎样让编程助手接手？
 
-让能运行命令的助手在目标项目根目录工作。在 Inkloop 目录运行下面的命令，把通用协作约定一键写入目标项目的 `AGENTS.md`：
+把「安装用户级 Skill」和「在各项目内初始化任务」分开做：Skill 只需装一次，任务按项目各自用 `init` 初始化。
+
+### 1. 一次性安装用户级 Skill
+
+在 Inkloop 目录运行下面的命令：
 
 ```sh
-./inkloop --project "$project" agent install
+./inkloop skill install
 ```
 
-这条命令在目标项目还没初始化 `.inkloop/task.db` 时也能运行。它会做三件事：
+这条命令只管理你用户目录下的 Inkloop Skill，**不会创建、修改或删除任何项目的 `AGENTS.md`、`CLAUDE.md`，也不会初始化 `.inkloop/task.db`**：
 
-- 默认把本机 Inkloop 可执行文件的路径写进指令里，助手不用配置 `PATH` 就能直接运行；如果准备把 `AGENTS.md` 提交到团队仓库，并且成员本机已把 `inkloop` 加入 `PATH`，可以加上 `--cmd inkloop`。
-- 只写入读取任务、处理需求阶段、同步全局信息、回复评论和核实 PR/MR 已合入后再标完成等通用约定，不会带入 Inkloop 仓库自己的开发规则。
-- 目标项目没有 `AGENTS.md` 时新建文件；已有文件时保留原文并追加在末尾；重复运行只更新 `<!-- inkloop:agent:start -->` 和 `<!-- inkloop:agent:end -->` 之间的段落。
+- 默认自动检测本机已存在的助手目录（`~/.agents`、`~/.codex`、`~/.claude`、`~/.gemini/antigravity`）并在其中写入 `skills/inkloop/SKILL.md`；若这些目录都不存在，默认装到 `~/.agents/skills/inkloop/SKILL.md`。也可以用 `--target codex`（可选 `agents`、`codex`、`claude`、`antigravity`、`all`）或 `--dir /custom/skills` 指定安装位置。
+- 默认把本机当前 `inkloop` 可执行文件路径写进 Skill，助手在任意项目根目录都能直接运行；如果已把 `inkloop` 加入 `PATH`，可用 `--cmd inkloop`。
+- 重复运行 `skill install` 只会更新 Inkloop 自己托管的 `SKILL.md`，不会覆盖用户手写的同名技能；需要卸载时运行 `./inkloop skill uninstall`。
 
-如果使用会读取 `CLAUDE.md` 的工具，加上 `--claude` 会一并在 `CLAUDE.md` 中加入 `@AGENTS.md` 引用（已有引用则不重复写入）。需要移除时运行下面的命令，只删掉 Inkloop 写入的段落，保留文件里的其他内容：
+### 2. 在目标项目里按需显式调用
+
+Skill 安装后，进入任意已通过 `init` 初始化过任务的项目根目录，**明确要求助手使用 Inkloop**，例如：
+
+> 用 Inkloop 看看待回复的评论。
+
+或在支持 Skill 快捷调用的工具里输入 `$inkloop`。
+
+**触发边界**：这个 Skill 只在用户明确提到 Inkloop 或显式调用 `$inkloop` 时启用。单说「看看评论」或项目目录里存在 `.inkloop/task.db` 都不会自动触发，也不需要在目标项目里添加项目级自动触发规则。命令默认读取当前工作目录的 `.inkloop/task.db`，因此装一次就能在不同项目间切换使用。
 
 ```sh
-./inkloop --project "$project" agent install --claude
-./inkloop --project "$project" agent uninstall --claude
+# 仅装到指定助手目录，或改用 PATH 中的命令名
+./inkloop skill install --target codex --cmd inkloop
+# 卸载用户级 Inkloop Skill
+./inkloop skill uninstall
 ```
 
 `show` 适合在终端阅读，加上 `--json` 便于程序处理。读取不会清空待回复列表。下面是几个常用操作，示例里的编号都以你看到的为准。

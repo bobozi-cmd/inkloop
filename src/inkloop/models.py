@@ -61,27 +61,6 @@ def _has_dag_path(conn, start_id: int, target_id: int) -> bool:
     return False
 
 
-def _all_terminal_impls_done(conn, req_id: int) -> bool:
-    live_rows = conn.execute(
-        "SELECT id, kind, status FROM node WHERE requirement_id=? AND deleted=0 AND status <> 'rejected'",
-        (req_id,),
-    ).fetchall()
-    live_ids = {r["id"] for r in live_rows}
-    impls = [r for r in live_rows if r["kind"] == NodeKind.IMPLEMENTATION.value]
-    if not impls:
-        return False
-    outgoing_flow = {
-        row["from_id"]
-        for row in conn.execute(
-            """SELECT e.from_id, e.to_id FROM node_edge e
-               WHERE e.relation='flow'"""
-        )
-        if row["from_id"] in live_ids and row["to_id"] in live_ids
-    }
-    terminals = [r for r in impls if r["id"] not in outgoing_flow] or impls
-    return all(r["status"] == NodeStatus.DONE.value for r in terminals)
-
-
 def _exclusive_req_descendants(conn, initial_ids: list, req_id: int) -> list:
     req_rows = conn.execute(
         "SELECT id FROM node WHERE requirement_id=? AND deleted=0 ORDER BY id",
@@ -243,6 +222,7 @@ class RequirementWorkflow:
                 (title_clean, body.strip(), status, stage_kind.value, req_id, root["bound"]),
             )
             new_id = row.lastrowid
+            ordered_parents = []
             for pid in parent_ids:
                 prow = parent_rows[pid]
                 same_req = prow["id"] == req_id or prow["requirement_id"] == req_id
@@ -251,17 +231,13 @@ class RequirementWorkflow:
                     "INSERT OR IGNORE INTO node_edge(from_id, to_id, relation) VALUES(?,?,?)",
                     (pid, new_id, rel),
                 )
+                ordered_parents.append((0 if rel == EdgeRelation.FLOW.value else 1, pid))
+            ordered_parents.sort()
 
-            if stage_kind == NodeKind.IMPLEMENTATION and status == NodeStatus.DONE.value:
-                if _all_terminal_impls_done(conn, req_id) and root["status"] not in (
-                    NodeStatus.DONE.value,
-                    NodeStatus.REJECTED.value,
-                ):
-                    conn.execute("UPDATE node SET status='done', revision=revision+1 WHERE id=?", (req_id,))
-            elif root["status"] == NodeStatus.TODO.value:
+            if root["status"] == NodeStatus.TODO.value:
                 conn.execute("UPDATE node SET status='active', revision=revision+1 WHERE id=?", (req_id,))
 
-        parent_refs = [EntityRef("N", pid).format() for pid in parent_ids]
+        parent_refs = [EntityRef("N", pid).format() for _, pid in ordered_parents]
         return {
             "id": EntityRef("N", new_id).format(),
             "kind": stage_kind.value,
@@ -896,18 +872,15 @@ class TaskService:
                 f"UPDATE node SET {cols}, revision=revision+1 WHERE id=?",
                 (*updates.values(), node_ref.number),
             )
-            if row["kind"] == NodeKind.IMPLEMENTATION.value and row["requirement_id"] is not None:
-                if new_status == NodeStatus.DONE.value:
-                    if _all_terminal_impls_done(conn, row["requirement_id"]):
-                        conn.execute(
-                            "UPDATE node SET status='done', revision=revision+1 WHERE id=? AND deleted=0 AND status NOT IN ('done','rejected')",
-                            (row["requirement_id"],),
-                        )
-                elif new_status == NodeStatus.ACTIVE.value:
-                    conn.execute(
-                        "UPDATE node SET status='active', revision=revision+1 WHERE id=? AND deleted=0 AND status='todo'",
-                        (row["requirement_id"],),
-                    )
+            if (
+                row["kind"] == NodeKind.IMPLEMENTATION.value
+                and row["requirement_id"] is not None
+                and new_status == NodeStatus.ACTIVE.value
+            ):
+                conn.execute(
+                    "UPDATE node SET status='active', revision=revision+1 WHERE id=? AND deleted=0 AND status='todo'",
+                    (row["requirement_id"],),
+                )
 
     def delete_node(self, ref: str, revision: Optional[int] = None, expected_deleted: Optional[list] = None) -> list:
         node_ref = EntityRef.parse(ref, "N")
@@ -934,6 +907,25 @@ class TaskService:
                         (req_id, row["id"]),
                     ):
                         ids.append(child["id"])
+                    placeholders = ",".join("?" for _ in ids)
+                    ext_refs = conn.execute(
+                        f"""SELECT e.from_id, e.to_id FROM node_edge e
+                            JOIN node f ON f.id=e.from_id
+                            JOIN node t ON t.id=e.to_id
+                            WHERE f.deleted=0 AND t.deleted=0
+                              AND e.to_id IN ({placeholders})
+                              AND e.from_id NOT IN ({placeholders})
+                            ORDER BY e.to_id, e.from_id""",
+                        (*ids, *ids),
+                    ).fetchall()
+                    if ext_refs:
+                        pairs = ", ".join(
+                            f"{EntityRef('N', r['from_id']).format()} -> {EntityRef('N', r['to_id']).format()}"
+                            for r in ext_refs[:4]
+                        )
+                        raise ValidationError(
+                            f"存在被外部节点引用的共享汇聚节点（{pairs}），请先移除跨需求边后再删除该需求"
+                        )
                 else:
                     ids = _exclusive_req_descendants(conn, [row["id"]], req_id)
             actual_refs = [EntityRef("N", item).format() for item in ids]
@@ -984,6 +976,19 @@ class TaskService:
                 )
             else:
                 conn.execute("UPDATE node SET deleted=0, revision=revision+1 WHERE id=?", (node_ref.number,))
+            # Guard DAG acyclicity after reactivating edges touching this restored node.
+            live_children = conn.execute(
+                """SELECT e.to_id FROM node_edge e
+                   JOIN node t ON t.id=e.to_id
+                   WHERE e.from_id=? AND t.deleted=0""",
+                (node_ref.number,),
+            ).fetchall()
+            for child in live_children:
+                if _has_dag_path(conn, child["to_id"], node_ref.number):
+                    child_ref = EntityRef("N", child["to_id"]).format()
+                    raise ValidationError(
+                        f"恢复 {node_ref.format()} 会与 {child_ref} 形成循环依赖，请先移除冲突边后再恢复"
+                    )
         return node_ref.format()
 
     def snapshot(self) -> TaskSnapshot:
@@ -1058,7 +1063,7 @@ class TaskService:
                    JOIN node f ON f.id=e.from_id
                    JOIN node t ON t.id=e.to_id
                    WHERE f.deleted=0 AND t.deleted=0
-                   ORDER BY e.from_id, e.to_id"""
+                   ORDER BY CASE e.relation WHEN 'flow' THEN 0 ELSE 1 END, e.from_id, e.to_id"""
             ):
                 src_ref = EntityRef("N", row["from_id"]).format()
                 dst_ref = EntityRef("N", row["to_id"]).format()
@@ -1066,13 +1071,7 @@ class TaskService:
                 snap.edges.append(NodeEdge(from_id=src_ref, to_id=dst_ref, relation=rel))
                 dst_node = nodes[row["to_id"]]
                 dst_node.parents.append(src_ref)
-                if dst_node.parent_id is None or (
-                    rel == EdgeRelation.FLOW
-                    and not any(
-                        e.from_id == dst_node.parent_id and e.to_id == dst_ref and e.relation == EdgeRelation.FLOW
-                        for e in snap.edges
-                    )
-                ):
+                if dst_node.parent_id is None:
                     dst_node.parent_id = src_ref
 
             for row in conn.execute(

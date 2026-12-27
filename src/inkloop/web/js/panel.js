@@ -20,8 +20,24 @@ export function icon(name) {
   return svg;
 }
 
-export function pill(status) {
-  const p = el("span", "pill " + status, STATUS_LABELS[status]);
+export function rejectedLabel(kind) {
+  if (kind === "design") return "未采纳";
+  if (kind === "implementation") return "已终止";
+  return "已否决";
+}
+
+export function extractConclusionSummary(body, limit = 34) {
+  const text = (body || "").trim();
+  if (!text) return "";
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const reasonLine = [...lines].reverse().find(l => /^(否决原因|终止原因|结论)[：:]/.test(l));
+  const raw = (reasonLine || lines[lines.length - 1] || "").replace(/^(否决原因|终止原因|结论)[：:]\s*/, "");
+  return raw.length > limit ? raw.slice(0, limit - 1).trimEnd() + "…" : raw;
+}
+
+export function pill(status, kind = "") {
+  const label = status === "rejected" ? rejectedLabel(kind) : STATUS_LABELS[status];
+  const p = el("span", "pill " + status, label);
   if (status === "done") p.prepend(icon("check"));
   return p;
 }
@@ -80,8 +96,10 @@ export class NodePanelView {
       cap.dataset.nodeId = node.id;
       cap.dataset.group = node.requirement_id || node.id;
       cap.dataset.rejected = "1";
-      cap.title = `${node.id} ${node.title}（已终止分支 · 点击查看）`;
+      const conclusion = extractConclusionSummary(node.body);
+      cap.title = `${node.id} ${node.title}（${rejectedLabel(node.kind)}${conclusion ? " · " + conclusion : ""}）`;
       cap.append(el("span", "deadX", "✕"), el("span", "id", node.id), el("span", "deadTitle", node.title));
+      if (conclusion) cap.append(el("span", "deadSummary", conclusion));
       const pending = node.comments.filter(c => c.pending).length;
       if (pending) cap.append(el("span", "pendingMini", `${pending} 待回复`));
       cap.onclick = () => onSelect(node.id);
@@ -97,7 +115,7 @@ export class NodePanelView {
     item.dataset.bound = bound ? "1" : "0";
     item.dataset.rejected = node.status === "rejected" ? "1" : "0";
     const head = el("span", "row");
-    head.append(el("span", "id", node.id), pill(node.status));
+    head.append(el("span", "id", node.id), pill(node.status, node.kind));
     const meta = el("span", "meta");
     meta.append(icon("bubble"), node.comments.length + " 条评论");
     const pending = node.comments.filter(c => c.pending).length;
@@ -119,7 +137,7 @@ export class NodePanelView {
         };
         rightHead.append(focusBtn);
       }
-      rightHead.append(pill(node.status));
+      rightHead.append(pill(node.status, node.kind));
       head.replaceChildren(leftHead, rightHead);
       const tally = el("span", "tally");
       tally.append(icon("bubble"), String(node.comments.length));
@@ -137,7 +155,7 @@ export class NodePanelView {
         e.stopPropagation();
         fold.onFocus(node.id);
       };
-      rightHead.append(focusBtn, pill(node.status));
+      rightHead.append(focusBtn, pill(node.status, node.kind));
       head.replaceChildren(el("span", "id", node.id), rightHead);
     }
     if (!matches) item.classList.add("dim");
@@ -165,16 +183,35 @@ export class NodePanelView {
       item.append(srcBtn);
     }
 
+    if (Array.isArray(fold.hiddenExternalSources) && fold.hiddenExternalSources.length && fold.onExpandExternal) {
+      const extBtn = el(
+        "button",
+        "hiddenExtChip",
+        `← 外部来源已收起（${fold.hiddenExternalSources.join(", ")}）`
+      );
+      extBtn.type = "button";
+      extBtn.title = "点击显示被收起的外部上游节点";
+      extBtn.onclick = e => {
+        e.stopPropagation();
+        fold.onExpandExternal(fold.hiddenExternalSources);
+      };
+      item.append(extBtn);
+    }
+
     if (fold.hasOutgoing && fold.onToggleFold) {
+      const hasHidden = fold.hiddenCount > 0;
+      const badgeLabel = fold.isCollapsed ? (hasHidden ? `+${fold.hiddenCount}` : "›") : "−";
       const badge = el(
         "button",
         "nodeFoldBadge" + (fold.isCollapsed ? " collapsed" : "") + (fold.hasPendingHidden ? " hasPending" : ""),
-        fold.isCollapsed ? `+${Math.max(1, fold.hiddenCount)}` : "−"
+        badgeLabel
       );
       badge.type = "button";
       badge.setAttribute("aria-expanded", String(!fold.isCollapsed));
       badge.title = fold.isCollapsed
-        ? `原位展开下游（隐藏 ${fold.hiddenCount} 个节点${fold.hasPendingHidden ? " · 含待回复" : ""}）`
+        ? hasHidden
+          ? `原位展开下游（隐藏 ${fold.hiddenCount} 个节点${fold.hasPendingHidden ? " · 含待回复" : ""}）`
+          : "展开此分支连线（下游汇聚节点仍由其他分支保持可见）"
         : "原位收起下游分支";
       badge.onclick = e => {
         e.stopPropagation();
@@ -417,13 +454,19 @@ export class NodePanelView {
       if (current.kind === "request") {
         addAction("否决需求", "stageBtn rejectBtn", () => this.actions.openReject(current));
       } else if (current.kind === "design") {
-        addAction("否决此设计分支", "stageBtn rejectBtn", () => this.actions.openReject(current));
+        addAction("标记未采纳", "stageBtn rejectBtn", () => this.actions.openReject(current));
       } else if (current.kind === "implementation") {
         addAction("终止此实现分支", "stageBtn rejectBtn", () => this.actions.openReject(current));
       }
     }
+    const { readyToComplete, hasUnfinishedBranches } = this.store.getGroupDeliveryFlags(group);
+    if (current === rootNode && readyToComplete) {
+      actionsEl.append(el("span", "deliveryHint ready", "全部实现已完成，可显式确认交付"));
+    } else if (current === rootNode && hasUnfinishedBranches) {
+      actionsEl.append(el("span", "deliveryHint warn", "仍有未完成分支，请核对"));
+    }
     actionsEl.hidden = actionsEl.children.length === 0;
-    $("#status").replaceChildren(pill(current.status));
+    $("#status").replaceChildren(pill(current.status, current.kind));
 
     const open = current.comments.filter(c => !c.resolved).length;
     $("#count").textContent = open;

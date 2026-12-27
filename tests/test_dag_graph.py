@@ -67,9 +67,41 @@ class DagGraphTests(InkloopTestCase):
         self.assertEqual(chain["external_edges"][0]["relation"], "depends")
         self.assertEqual(chain["external_edges"][0]["peer"]["id"], "N-01")
 
-        # Marking terminal convergence node N-09 done auto-completes root N-03.
+        # Marking terminal convergence node N-09 done keeps root N-03 active until explicitly confirmed,
+        # while surfacing ready_to_complete in brief JSON and non-misleading DAG summary in brief text.
         self.cli("update", "N-09", "--status", "done")
+        self.assertEqual(by_id()["N-03"]["status"], "active")
+        brief_ready = json.loads(self.cli("show", "--brief", "--json"))
+        self.assertEqual(brief_ready["progress"], {"done": 0, "total": 3})
+        g03_ready = next(g for g in brief_ready["groups"] if g["id"] == "N-03")
+        self.assertEqual(g03_ready["bucket"], "bound_active")
+        self.assertEqual(g03_ready["status"], "active")
+        self.assertTrue(g03_ready["ready_to_complete"])
+
+        brief_text = self.cli("show")
+        self.assertIn("设计（并行）", brief_text)
+        self.assertIn("汇聚点", brief_text)
+        self.assertIn("跨需求依赖", brief_text)
+        self.assertIn("[可确认交付]", brief_text)
+        self.assertNotIn("N-04 → N-06", brief_text)
+
+        # Explicit root confirmation marks N-03 done consistently across full JSON, brief JSON, and progress.
+        self.cli("update", "N-03", "--status", "done")
         self.assertEqual(by_id()["N-03"]["status"], "done")
+        brief_done = json.loads(self.cli("show", "--brief", "--json"))
+        self.assertEqual(brief_done["progress"], {"done": 1, "total": 3})
+        g03_done = next(g for g in brief_done["groups"] if g["id"] == "N-03")
+        self.assertEqual(g03_done["bucket"], "bound_done")
+        self.assertNotIn("has_unfinished_branches", g03_done)
+
+        # If a branch is reopened while root stays done, full & brief stay consistent and surface warning flag.
+        self.cli("update", "N-08", "--status", "active")
+        self.assertEqual(by_id()["N-03"]["status"], "done")
+        brief_warn = json.loads(self.cli("show", "--brief", "--json"))
+        self.assertEqual(brief_warn["progress"], {"done": 1, "total": 3})
+        g03_warn = next(g for g in brief_warn["groups"] if g["id"] == "N-03")
+        self.assertEqual(g03_warn["bucket"], "bound_done")
+        self.assertTrue(g03_warn["has_unfinished_branches"])
 
     def test_cycle_detection_edge_commands_and_dag_safe_exclusive_delete(self):
         self.cli("requirement", "DAG 测试")  # N-03
@@ -104,6 +136,64 @@ class DagGraphTests(InkloopTestCase):
         # N-03 stays bound because N-05 & N-07 & N-08 are still live.
         n03 = next(n for n in json.loads(self.cli("show", "--json"))["nodes"] if n["id"] == "N-03")
         self.assertTrue(n03["bound"])
+
+    def test_restore_cycle_guard_and_root_delete_cross_requirement_guard(self):
+        # 1. Restore cycle guard: A (N-01) -> B (N-02) -> C (N-03)
+        self.assertEqual(self.cli("add", "节点 C"), "N-03")
+        self.cli("edge", "add", "N-01", "N-02")
+        self.cli("edge", "add", "N-02", "N-03")
+        self.cli("delete", "N-02")
+        # While N-02 is deleted, adding N-03 -> N-01 is acyclic among live nodes.
+        self.cli("edge", "add", "N-03", "N-01")
+        # Restoring N-02 would close N-01 -> N-02 -> N-03 -> N-01, so restore MUST fail and keep N-02 deleted.
+        err = self.cli("restore", "N-02", fail=True)
+        self.assertIn("循环依赖", err)
+        live_ids = [n["id"] for n in json.loads(self.cli("show", "--json"))["nodes"]]
+        self.assertNotIn("N-02", live_ids)
+        # Removing the conflicting back-edge lets N-02 restore cleanly.
+        self.cli("edge", "remove", "N-03", "N-01")
+        self.assertEqual(self.cli("restore", "N-02"), "N-02")
+        live_ids = [n["id"] for n in json.loads(self.cli("show", "--json"))["nodes"]]
+        self.assertIn("N-02", live_ids)
+
+        # 2. Root delete cross-requirement guard: N-04 -> N-05 -> N-06 with external incoming edge N-01 -> N-06
+        self.assertEqual(self.cli("requirement", "带外部汇聚的需求"), "N-04")
+        self.assertEqual(self.cli("stage", "N-04", "design"), "N-05")
+        self.cli("bind", "N-04")
+        self.assertEqual(
+            self.cli("stage", "N-04", "implementation", "--parent", "N-05", "--parent", "N-01"),
+            "N-06",
+        )
+        block_err = self.cli("delete", "N-04", fail=True)
+        self.assertIn("N-01 -> N-06", block_err)
+        self.assertIn("N-06", [n["id"] for n in json.loads(self.cli("show", "--json"))["nodes"]])
+        # After explicitly removing the cross-requirement edge, root deletion succeeds cleanly.
+        self.cli("edge", "remove", "N-01", "N-06")
+        self.assertEqual(self.cli("delete", "N-04"), "N-04 N-05 N-06")
+
+    def test_stage_multi_parent_deterministic_order(self):
+        self.assertEqual(self.cli("requirement", "父节点顺序测试"), "N-03")
+        self.assertEqual(self.cli("stage", "N-03", "design"), "N-04")
+        self.cli("bind", "N-03")
+        # Pass external depends parent (N-01) BEFORE internal flow parent (N-04).
+        staged = json.loads(
+            self.cli(
+                "stage",
+                "N-03",
+                "implementation",
+                "--parent",
+                "N-01",
+                "--parent",
+                "N-04",
+                "--json",
+            )
+        )
+        # Flow parent (N-04) always sorts before cross-req depends parent (N-01) in BOTH stage and snapshot!
+        self.assertEqual(staged["parent_id"], "N-04")
+        self.assertEqual(staged["parents"], ["N-04", "N-01"])
+        snap_node = next(n for n in json.loads(self.cli("show", "--json"))["nodes"] if n["id"] == staged["id"])
+        self.assertEqual(snap_node["parent_id"], staged["parent_id"])
+        self.assertEqual(snap_node["parents"], staged["parents"])
 
 
 if __name__ == "__main__":

@@ -93,13 +93,38 @@ class TaskFormatter:
 
         def format_group_line(group: list) -> str:
             root = group[0]
-            eff = snap.group_effective_node(group)
-            stage_tail = ""
+            eff_status = snap.group_effective_status(group)
+            ready, has_unfinished = snap.group_delivery_flags(group)
             extra_stages = [n for n in group[1:] if n.status != NodeStatus.REJECTED]
+            id_set = {n.id for n in group}
+            design_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.DESIGN)
+            impl_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.IMPLEMENTATION)
+            conv_cnt = sum(1 for n in extra_stages if len(n.parents) > 1)
+            ext_cnt = sum(1 for e in snap.edges if (e.from_id in id_set) != (e.to_id in id_set))
+            is_parallel_dag = design_cnt > 1 or impl_cnt > 1 or conv_cnt > 0 or ext_cnt > 0
+            stage_tail = ""
             if extra_stages:
-                parts = [f"{n.id} {n.kind.label}[{n.status.label}]" for n in extra_stages]
-                stage_tail = "  → " + " → ".join(parts)
-            return f"  {root.id} [{eff.status.label}] {root.title}{stage_tail}"
+                if is_parallel_dag:
+                    summary_parts = []
+                    if design_cnt:
+                        summary_parts.append(f"{design_cnt} 设计" + ("（并行）" if design_cnt > 1 else ""))
+                    if impl_cnt:
+                        summary_parts.append(f"{impl_cnt} 实现")
+                    if conv_cnt:
+                        summary_parts.append(f"{conv_cnt} 汇聚点")
+                    if ext_cnt:
+                        summary_parts.append(f"{ext_cnt} 跨需求依赖")
+                    stage_tail = "（" + " · ".join(summary_parts) + "）"
+                else:
+                    parts = [f"{n.id} {n.kind.label}[{n.status.label}]" for n in extra_stages]
+                    stage_tail = "  → " + " → ".join(parts)
+            hints = []
+            if ready:
+                hints.append("可确认交付")
+            if has_unfinished:
+                hints.append("仍有未完成分支")
+            hint_tail = f"  [{' · '.join(hints)}]" if hints else ""
+            return f"  {root.id} [{eff_status.label}] {root.title}{stage_tail}{hint_tail}"
 
         if buckets["bound_active"]:
             lines.append(f"\n当前任务（已纳入 · {len(buckets['bound_active'])} 组）")

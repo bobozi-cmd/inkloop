@@ -91,8 +91,10 @@ class RequirementTests(InkloopTestCase):
         self.cli("update", "N-03", "--status", "todo")
         self.cli("stage", "N-03", "implementation", "--status", "active")  # N-05
         self.assertEqual(by_id()["N-03"]["status"], "active")
-        # 4. implementation -> done syncs request root -> done
+        # 4. implementation -> done does NOT implicitly close request root; explicit confirmation is required
         self.cli("update", "N-05", "--status", "done")
+        self.assertEqual(by_id()["N-03"]["status"], "active")
+        self.cli("update", "N-03", "--status", "done")
         self.assertEqual(by_id()["N-03"]["status"], "done")
         # Explicit blocked status on request is not clobbered by bind/stage
         self.cli("requirement", "受阻需求")  # N-06

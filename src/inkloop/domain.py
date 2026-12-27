@@ -519,22 +519,26 @@ class TaskSnapshot:
         return terminals or impls
 
     def group_effective_status(self, group: list) -> NodeStatus:
-        terminals = self.group_terminal_implementations(group)
-        if not terminals:
-            return group[0].status
-        statuses = [n.status for n in terminals]
-        if all(s == NodeStatus.DONE for s in statuses):
-            return NodeStatus.DONE
-        for st in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO):
-            if st in statuses:
-                return st
-        return statuses[0]
+        return group[0].status
 
     def group_effective_node(self, group: list) -> Node:
-        terminals = self.group_terminal_implementations(group)
-        if not terminals:
-            return group[0]
-        return min(terminals, key=lambda n: (_ACTIVE_STATUS_ORDER.get(n.status, 9), -_node_num(n.id)))
+        return group[0]
+
+    def group_delivery_flags(self, group: list) -> tuple:
+        root = group[0]
+        active_impls = [n for n in group if n.kind == NodeKind.IMPLEMENTATION and n.status != NodeStatus.REJECTED]
+        ready_to_complete = (
+            root.bound
+            and root.status not in (NodeStatus.DONE, NodeStatus.REJECTED)
+            and bool(active_impls)
+            and all(n.status == NodeStatus.DONE for n in active_impls)
+        )
+        has_unfinished_branches = root.status == NodeStatus.DONE and any(
+            n.status in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO)
+            for n in group[1:]
+            if n.status != NodeStatus.REJECTED
+        )
+        return ready_to_complete, has_unfinished_branches
 
     def group_bucket(self, group: list) -> str:
         root = group[0]
@@ -542,20 +546,14 @@ class TaskSnapshot:
             return "pool_rejected"
         if not root.bound:
             return "pool_open"
-        eff_status = self.group_effective_status(group)
-        has_unfinished_stage = any(
-            n.status in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO)
-            for n in group
-            if n.status != NodeStatus.REJECTED
-        )
-        if eff_status == NodeStatus.DONE and not has_unfinished_stage:
+        if root.status == NodeStatus.DONE:
             return "bound_done"
         return "bound_active"
 
     def bound_progress(self, groups: Optional[dict] = None) -> dict:
         groups = self.grouped_nodes() if groups is None else groups
         bound = [g for g in groups.values() if g[0].bound and g[0].status != NodeStatus.REJECTED]
-        done = sum(1 for g in bound if self.group_effective_status(g) == NodeStatus.DONE)
+        done = sum(1 for g in bound if g[0].status == NodeStatus.DONE)
         return {"done": done, "total": len(bound)}
 
     def classify_groups(self, groups: Optional[dict] = None) -> dict:
@@ -602,6 +600,7 @@ class TaskSnapshot:
                 external_edges = [
                     e for e in self.edges if (e.from_id in id_set) != (e.to_id in id_set)
                 ]
+                ready_to_complete, has_unfinished_branches = self.group_delivery_flags(group)
                 entry = {
                     "id": root.id,
                     "title": root.title,
@@ -614,6 +613,10 @@ class TaskSnapshot:
                     "open_count": open_count,
                     "pending_count": pending_count,
                 }
+                if ready_to_complete:
+                    entry["ready_to_complete"] = True
+                if has_unfinished_branches:
+                    entry["has_unfinished_branches"] = True
                 if is_active_bucket:
                     entry["excerpt"] = _excerpt(root.body, 80)
                     entry["stages"] = [

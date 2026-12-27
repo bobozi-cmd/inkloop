@@ -447,6 +447,16 @@ export class InkloopApp {
             this.canvas.resetViewport();
             this.render();
           },
+          onExpandExternal: extIds => {
+            if (this.store.saving || !this.panel.leaveEditor()) return;
+            if (extIds.length) {
+              this.store.expandForNode(extIds[0], groups);
+            } else {
+              this.store.setHideDone(false, groups);
+            }
+            this.canvas.resetViewport();
+            this.render();
+          },
         }
       );
     });

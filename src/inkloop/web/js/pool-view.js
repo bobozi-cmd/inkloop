@@ -211,11 +211,27 @@ export class PoolView {
       : group.filter(n => n !== group[0] && n.status === "rejected");
 
     const flow = el("div", "poolFlow");
-    primaryStages.forEach((node, idx) => {
+    const rootNode = primaryStages[0];
+    const designs = primaryStages.slice(1).filter(n => n.kind === "design");
+    const impls = primaryStages.slice(1).filter(n => n.kind === "implementation");
+    const others = primaryStages.slice(1).filter(n => n.kind !== "design" && n.kind !== "implementation");
+    const stageCols = [rootNode ? [rootNode] : [], designs, impls, others].filter(col => col.length > 0);
+
+    stageCols.forEach((colNodes, idx) => {
       if (idx > 0) flow.append(el("span", "poolArrow", "→"));
-      const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
-      card.classList.add("poolCard");
-      flow.append(card);
+      if (colNodes.length === 1) {
+        const card = this.panel.createNodeCard(colNodes[0], true, false, id => this.actions.selectNode(id));
+        card.classList.add("poolCard");
+        flow.append(card);
+      } else {
+        const col = el("div", "poolStageCol");
+        for (const node of colNodes) {
+          const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
+          card.classList.add("poolCard");
+          col.append(card);
+        }
+        flow.append(col);
+      }
     });
     wrap.append(flow);
 

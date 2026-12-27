@@ -92,6 +92,9 @@ class HttpApiTests(InkloopTestCase):
         self.assertIn("生成 CSV v2", self.cli("show", "--all"))
         self.assertEqual(read()["nodes"][4]["parent_id"], "N-04")
         self.assertEqual(request(update, json.dumps({"id": "N-05", "revision": 0, "status": "done"}), **headers)[0], 200)
+        self.assertEqual(read()["nodes"][2]["status"], "active")
+        n03_rev = read()["nodes"][2]["revision"]
+        self.assertEqual(request(update, json.dumps({"id": "N-03", "revision": n03_rev, "status": "done"}), **headers)[0], 200)
         self.assertEqual(read()["nodes"][2]["status"], "done")
         self.assertEqual(request("/api/nodes/reject", json.dumps({"id": "N-04", "revision": 2}), **headers)[0], 400)
         delete = "/api/nodes/delete"

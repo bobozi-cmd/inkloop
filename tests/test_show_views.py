@@ -8,11 +8,16 @@ class ShowTieredViewTests(InkloopTestCase):
         # N-01 (active) & N-02 (todo) exist from base setUp. Mark N-01 done so it lands in bound_done.
         self.cli("update", "N-01", "--status", "done", "--body", "已完成的历史普通节点长正文" * 20)
 
-        # Bound done requirement chain: N-03 -> N-04 (design) -> N-05 (impl done)
+        # Bound done requirement chain: N-03 -> N-04 (design) -> N-05 (impl done), then explicitly complete N-03
         self.cli("requirement", "历史已交付需求", "--body", "很长的已完成需求说明" * 20)  # N-03
         self.cli("stage", "N-03", "design", "--body", "旧设计")  # N-04
         self.cli("bind", "N-03")
         self.cli("stage", "N-03", "implementation", "--status", "done", "--body", "已合入 main")  # N-05
+        pre_brief = json.loads(self.cli("show", "--brief", "--json"))
+        pre_n03 = next(g for g in pre_brief["groups"] if g["id"] == "N-03")
+        self.assertEqual(pre_n03["bucket"], "bound_active")
+        self.assertTrue(pre_n03.get("ready_to_complete"))
+        self.cli("update", "N-03", "--status", "done")
         # Add both a replied-but-unresolved comment (C-01) and a fresh pending comment (C-02) on done N-05
         self.cli("comment", "N-05", "这条已回复但未点解决的历史评论原文不应出现在 brief")  # C-01
         self.cli("reply", "C-01", "已回复")

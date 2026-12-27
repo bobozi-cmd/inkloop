@@ -496,11 +496,37 @@ export class DialogManager {
   openReject(node) {
     if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
     this._rejectingNode = node;
-    const isReq = node.kind === "request";
-    $("#rejectTitle").textContent = isReq ? "否决这条需求？" : "否决当前设计？";
-    $("#rejectText").textContent = isReq
-      ? "否决后，" + node.id + " 及关联阶段都会标记为「已否决」并移出当前任务，不再计入任务进度。后续可随时重新打开。"
-      : "仅否决 " + node.id + " 这套设计方案，需求本身保持有效，后续可重新给出新设计。";
+    const labelEl = $("#rejectForm label[for=rejectReason]");
+    if (node.kind === "request") {
+      $("#rejectTitle").textContent = "否决这条需求？";
+      $("#rejectText").textContent =
+        "否决后，" + node.id + " 及关联阶段都会标记为「已否决」并移出当前任务，不再计入任务进度。后续可随时重新打开。";
+      $("#confirmReject").textContent = "确认否决";
+      if (labelEl) labelEl.textContent = "否决原因（选填）";
+      $("#rejectReason").placeholder = "记录不采纳的原因或背景…";
+    } else if (node.kind === "implementation") {
+      $("#rejectTitle").textContent = "终止此实现分支？";
+      $("#rejectText").textContent =
+        "仅将 " +
+        node.id +
+        "（" +
+        node.title +
+        "）标记为「已终止」，不影响同需求下的兄弟分支；记录的验证结论会保留供后续参考。";
+      $("#confirmReject").textContent = "确认终止";
+      if (labelEl) labelEl.textContent = "验证结果与终止原因（建议填写）";
+      $("#rejectReason").placeholder = "例如：压测显示收益不足 1%，决定终止该方向…";
+    } else {
+      $("#rejectTitle").textContent = "标记此设计分支未采纳？";
+      $("#rejectText").textContent =
+        "仅将 " +
+        node.id +
+        "（" +
+        node.title +
+        "）标记为「未采纳」，兄弟设计分支与需求本身保持有效；若为最后一个有效设计，需求会退回需求池。";
+      $("#confirmReject").textContent = "确认未采纳";
+      if (labelEl) labelEl.textContent = "验证结论或未采纳原因（选填）";
+      $("#rejectReason").placeholder = "记录不采纳此方案的原因或取舍…";
+    }
     $("#rejectReason").value = "";
     $("#rejectError").textContent = "";
     this.rejectDialog.showModal();

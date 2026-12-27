@@ -11,6 +11,7 @@ import {
   normalizeLocalArtifactPath,
 } from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
+import { extractConclusionSummary, rejectedLabel } from "../src/inkloop/web/js/panel.js";
 import { TaskStore } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
 
@@ -565,9 +566,20 @@ test("TaskStore classifies graph/pool buckets, folds with DAG reference-count vi
   assert.equal(store.collapsedNodes.has("N-02"), false);
   assert.equal(store.poolRejectedOpen, true);
 
-  // Binding a normal active requirement while graph filter is "blocked" resets the conflicting filter and selects the bound node.
+  // Collapsing Impl A (N-10) when its only child Merge (N-12) stays visible via Impl B (N-11)
+  // sets isCollapsed=true with hiddenCount=0 (no fake `+1` badge) and fold-ref chip on N-12.
+  assert.equal(store.toggleNodeCollapse("N-10"), true);
+  const planZeroHidden = store.getGraphPlan(groups, "all");
+  assert.equal(planZeroHidden.foldMeta.get("N-10").isCollapsed, true);
+  assert.equal(planZeroHidden.foldMeta.get("N-10").hiddenCount, 0);
+  assert.deepEqual(planZeroHidden.foldMeta.get("N-12").collapsedSources, ["N-10"]);
+  store.toggleNodeCollapse("N-10");
+
+  // Binding a normal active requirement while graph filter is "blocked" and focus is on another root
+  // resets BOTH the conflicting filter and focus, and selects the bound node.
   const bindStore = new TaskStore({ selectedId: "N-01" });
   bindStore.filter = "blocked";
+  bindStore.focusNode("N-01");
   bindStore.setActiveView("pool");
   bindStore.setTask({
     title: "Demo",
@@ -583,8 +595,66 @@ test("TaskStore classifies graph/pool buckets, folds with DAG reference-count vi
   const revealed = bindStore.revealNode("N-06", bindGroups);
   assert.deepEqual(revealed, { view: "graph", filterReset: true });
   assert.equal(bindStore.filter, "all");
+  assert.equal(bindStore.focusedRootId, "");
   assert.equal(bindStore.activeView, "graph");
-  const shownAfterBind = bindStore.getGraphDisplay(bindGroups, bindStore.filter).shownNodes;
+  const shownAfterBind = bindStore.getGraphPlan(bindGroups, bindStore.filter).visibleNodes;
   assert.equal(shownAfterBind.some(n => n.id === "N-06"), true);
   assert.equal(bindStore.resolveCurrentNode(shownAfterBind, bindStore.filter)?.id, "N-06");
+});
+
+test("TaskStore rescues convergence node whose only remaining parent is in a hidden done group and tracks delivery flags", () => {
+  const store = new TaskStore();
+  store.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Done external", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Active req", status: "active", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-04", title: "Surviving merge", status: "done", kind: "implementation", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-05", title: "Done req with open branch", status: "done", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-06", title: "Still active impl", status: "active", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
+    ],
+    edges: [
+      // Same-req design N-03 was deleted; N-04 survives because external done node N-01 feeds into it.
+      { from: "N-01", to: "N-04", relation: "depends" },
+      { from: "N-05", to: "N-06", relation: "flow" },
+    ],
+  });
+
+  const groups = store.getGroups();
+  // Progress uses root status directly: N-01 (done) + N-05 (done) = 2 / 3 (N-02 stays active until explicitly closed).
+  assert.deepEqual(store.getBoundProgress(groups), { done: 2, total: 3 });
+  assert.deepEqual(store.getGroupDeliveryFlags(groups.get("N-02")), {
+    readyToComplete: true,
+    hasUnfinishedBranches: false,
+  });
+  assert.deepEqual(store.getGroupDeliveryFlags(groups.get("N-05")), {
+    readyToComplete: false,
+    hasUnfinishedBranches: true,
+  });
+
+  // With hideDone=true, N-01 is hidden, yet surviving convergence node N-04 MUST stay visible
+  // and report N-01 in hiddenExternalSources (distinct from manual collapsedSources).
+  const plan = store.getGraphPlan(groups, "all");
+  assert.equal(plan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.deepEqual(plan.foldMeta.get("N-04").hiddenExternalSources, ["N-01"]);
+  assert.deepEqual(plan.foldMeta.get("N-04").collapsedSources, []);
+  assert.deepEqual(store.revealNode("N-04", groups), { view: "graph", filterReset: false });
+  assert.equal(store.selectedId, "N-04");
+});
+
+test("rejectedLabel and extractConclusionSummary distinguish dead-end stages cleanly", () => {
+  assert.equal(rejectedLabel("request"), "已否决");
+  assert.equal(rejectedLabel("design"), "未采纳");
+  assert.equal(rejectedLabel("implementation"), "已终止");
+  assert.equal(
+    extractConclusionSummary("尝试方案 B\n\n终止原因：压测收益仅 0.8%，不值得增加复杂度"),
+    "压测收益仅 0.8%，不值得增加复杂度"
+  );
+  assert.equal(
+    extractConclusionSummary("否决原因：接口改动过大", 8),
+    "接口改动过大"
+  );
+  assert.equal(extractConclusionSummary(""), "");
 });

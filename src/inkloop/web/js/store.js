@@ -98,24 +98,31 @@ export class TaskStore {
     return terminals.length ? terminals : impls;
   }
 
-  getGroupEffectiveStatus(group, edges = this.getEdges()) {
-    const terminals = this.getGroupTerminalImpls(group, edges);
-    if (!terminals.length) return group[0].status;
-    if (terminals.every(n => n.status === "done")) return "done";
-    for (const st of ["blocked", "active", "todo"]) {
-      if (terminals.some(n => n.status === st)) return st;
-    }
-    return terminals[0].status;
+  getGroupEffectiveStatus(group) {
+    return group[0].status;
   }
 
-  getGroupBucket(group, edges = this.getEdges()) {
+  getGroupDeliveryFlags(group) {
+    const root = group[0];
+    const activeImpls = group.filter(n => n.kind === "implementation" && n.status !== "rejected");
+    const readyToComplete =
+      Boolean(TaskStore.isGroupBound(group)) &&
+      root.status !== "done" &&
+      root.status !== "rejected" &&
+      activeImpls.length > 0 &&
+      activeImpls.every(n => n.status === "done");
+    const hasUnfinishedBranches =
+      root.status === "done" &&
+      group
+        .slice(1)
+        .some(n => n.status !== "rejected" && (n.status === "blocked" || n.status === "active" || n.status === "todo"));
+    return { readyToComplete, hasUnfinishedBranches };
+  }
+
+  getGroupBucket(group) {
     if (TaskStore.isGroupRejected(group)) return "pool_rejected";
     if (!TaskStore.isGroupBound(group)) return "pool_open";
-    const effStatus = this.getGroupEffectiveStatus(group, edges);
-    const hasUnfinished = group.some(
-      n => n.status !== "rejected" && (n.status === "blocked" || n.status === "active" || n.status === "todo")
-    );
-    return effStatus === "done" && !hasUnfinished ? "bound_done" : "bound_active";
+    return group[0].status === "done" ? "bound_done" : "bound_active";
   }
 
   setTask(nextTask) {
@@ -332,9 +339,8 @@ export class TaskStore {
   }
 
   getBoundProgress(groups = this.getGroups()) {
-    const edges = this.getEdges();
     const boundGroups = [...groups.values()].filter(g => TaskStore.isGroupBound(g) && !TaskStore.isGroupRejected(g));
-    const done = boundGroups.filter(g => this.getGroupEffectiveStatus(g, edges) === "done").length;
+    const done = boundGroups.filter(g => g[0].status === "done").length;
     return { done, total: boundGroups.length };
   }
 
@@ -509,8 +515,17 @@ export class TaskStore {
     const scopeEdges = edges.filter(e => scopeIds.has(e.from) && scopeIds.has(e.to));
     const scopeAdj = TaskStore.buildAdjacency(scopeEdges);
 
-    // Count non-root rejected branches inside scope for the semantic toggle pill.
+    // Rescue any live node in scope that lost all in-scope parents (e.g., convergence node whose same-req design
+    // was deleted while its cross-requirement parent lives in a hidden completed group).
     const rootSet = new Set(rootIds);
+    for (const n of scopeNodes) {
+      if (!rootSet.has(n.id) && (scopeAdj.parents.get(n.id) || []).length === 0) {
+        rootIds.push(n.id);
+        rootSet.add(n.id);
+      }
+    }
+
+    // Count non-root rejected branches inside scope for the semantic toggle pill.
     const rejectedBranchCount = scopeNodes.filter(n => !rootSet.has(n.id) && n.status === "rejected").length;
 
     // Reference-count visibility pass over scopeEdges.
@@ -581,6 +596,9 @@ export class TaskStore {
 
       const isDeadCapsule =
         this.hideRejectedBranches && filter === "all" && !rootSet.has(node.id) && node.status === "rejected";
+      const hiddenExternalSources = (parents.get(node.id) || [])
+        .map(e => e.from)
+        .filter(pid => !scopeIds.has(pid) && byId.has(pid));
 
       foldMeta.set(node.id, {
         hasOutgoing,
@@ -590,6 +608,7 @@ export class TaskStore {
         canFocus: hasOutgoing && (!focusMode || node.id !== this.focusedRootId),
         isDeadCapsule,
         collapsedSources: [],
+        hiddenExternalSources,
       });
     }
 

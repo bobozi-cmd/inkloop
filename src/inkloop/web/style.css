@@ -446,11 +446,17 @@ dialog label,#help code{display:block;font-size:13px}dialog label{margin:15px 0 
 
 .foldSourceChip{margin-top:7px;width:100%;justify-content:flex-start;padding:3px 7px;border-radius:6px;background:#eff6ff;border:1px dashed #93b4f5;color:#1d4ed8;font-size:11px;font-weight:600;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .foldSourceChip:hover{background:#dbeafe}
+.hiddenExtChip{margin-top:7px;width:100%;justify-content:flex-start;padding:3px 7px;border-radius:6px;background:#f5f3ff;border:1px dashed #c4b5fd;color:#6d28d9;font-size:11px;font-weight:600;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hiddenExtChip:hover{background:#ede9fe}
+.deliveryHint{font-size:11.5px;font-weight:600;padding:4px 9px;border-radius:6px}
+.deliveryHint.ready{background:#eaf9f1;color:#137755;border:1px solid #b8e8cf}
+.deliveryHint.warn{background:#fff8e6;color:#a65708;border:1px solid #f3d28f}
 
 .deadCapsule{display:inline-flex!important;align-items:center;gap:6px;padding:6px 11px!important;border-radius:999px!important;border:1px dashed #d6bcbc!important;border-left:1px dashed #d6bcbc!important;background:#faf7f7!important;font-size:11.5px;color:#7d4a4a;white-space:nowrap}
 .deadCapsule:hover{border-color:#b88c8c!important;background:#fff4f4!important}
 .deadX{font-weight:750;color:#b04c4c}
-.deadTitle{max-width:140px;overflow:hidden;text-overflow:ellipsis;font-weight:550}
+.deadTitle{max-width:130px;overflow:hidden;text-overflow:ellipsis;font-weight:550}
+.deadSummary{max-width:150px;overflow:hidden;text-overflow:ellipsis;color:#8c6b6b;font-size:11px;border-left:1px solid #e4d3d3;padding-left:6px}
 
 .doneAnchorPill{position:absolute;top:0;left:0;display:inline-flex;align-items:center;gap:8px;padding:7px 13px;background:white;border:1.5px solid #9bd8bf;border-left:4px solid #25b27e;border-radius:999px;box-shadow:0 3px 12px #13775512;font-size:12px;color:var(--ink);white-space:nowrap}
 .doneAnchorPill:hover{background:#f5fbf8;border-color:#53b992}
@@ -471,6 +477,7 @@ dialog label,#help code{display:block;font-size:13px}dialog label{margin:15px 0 
 .poolList,.poolRejectedList{display:flex;flex-direction:column;gap:12px}
 .poolGroup{display:flex;flex-direction:column;gap:8px}
 .poolFlow{display:flex;align-items:stretch;gap:10px;flex-wrap:wrap}
+.poolStageCol{display:flex;flex-direction:column;gap:8px;flex:1 1 240px;max-width:340px}
 .poolCard{position:static!important;flex:1 1 240px;max-width:340px;min-width:210px}
 .poolArrow{align-self:center;color:#7d98bc;font-size:16px;font-weight:700;flex:none}
 .poolOldDesigns{margin-left:14px;padding-left:12px;border-left:2px solid #dce5f0}

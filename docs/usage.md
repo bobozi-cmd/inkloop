@@ -88,7 +88,7 @@ Skill 安装后，进入任意已通过 `init` 初始化过任务的项目根目
 ./inkloop show --json
 ```
 
-纳入后设计会标为已完成，整条需求只算一个交付项。把实现标为已完成，需求也会完成。在 JSON 里，`kind` 区分普通节点（`node`）、需求（`request`）、设计（`design`）和实现（`implementation`）。同一条需求用 `requirement_id` 关联各阶段，`parent_id` 指向上一步，`bound` 表示是否已纳入任务。
+纳入后设计会标为已完成，整条需求只算一个交付项。全部实现完成后，界面和摘要会提示「可确认交付」，需要显式将需求根节点标为已完成（避免并行分支尚未收口时被提前自动关闭）。在 JSON 里，`kind` 区分普通节点（`node`）、需求（`request`）、设计（`design`）和实现（`implementation`）。同一条需求用 `requirement_id` 关联各阶段，`parent_id` / `parents` 指向直接上游，`edges` 保存完整的有向边，`bound` 表示是否已纳入任务。
 
 ### 如果改变主意
 

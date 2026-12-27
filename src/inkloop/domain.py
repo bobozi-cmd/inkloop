@@ -378,6 +378,32 @@ class Comment:
         }
 
 
+class EdgeRelation(str, Enum):
+    FLOW = "flow"
+    DEPENDS = "depends"
+
+    @classmethod
+    def choices(cls) -> tuple:
+        return tuple(item.value for item in cls)
+
+    @classmethod
+    def parse(cls, value: str) -> "EdgeRelation":
+        try:
+            return cls(value)
+        except ValueError as exc:
+            raise ValidationError("边类型只能是 flow 或 depends") from exc
+
+
+@dataclass(frozen=True)
+class NodeEdge:
+    from_id: str
+    to_id: str
+    relation: EdgeRelation = EdgeRelation.FLOW
+
+    def to_dict(self) -> dict:
+        return {"from": self.from_id, "to": self.to_id, "relation": self.relation.value}
+
+
 @dataclass
 class Node:
     id: str
@@ -389,6 +415,7 @@ class Node:
     requirement_id: Optional[str] = None
     bound: bool = True
     parent_id: Optional[str] = None
+    parents: list = field(default_factory=list)
     comments: list = field(default_factory=list)
     artifacts: list = field(default_factory=list)
 
@@ -415,6 +442,7 @@ class Node:
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
             "kind": self.kind.value,
             "parent_id": self.parent_id,
+            "parents": list(self.parents),
             "requirement_id": self.requirement_id,
             "bound": self.bound,
         }
@@ -455,6 +483,7 @@ class TaskSnapshot:
     goal: str
     artifacts: list = field(default_factory=list)
     nodes: list = field(default_factory=list)
+    edges: list = field(default_factory=list)
     pending: list = field(default_factory=list)
 
     @property
@@ -476,35 +505,57 @@ class TaskSnapshot:
             )
         return groups
 
-    @staticmethod
-    def group_effective_node(group: list) -> Node:
-        impl = next(
-            (n for n in group if n.kind == NodeKind.IMPLEMENTATION and n.status != NodeStatus.REJECTED),
-            None,
-        )
-        return impl or group[0]
+    def group_terminal_implementations(self, group: list) -> list:
+        ids = {n.id for n in group if n.status != NodeStatus.REJECTED}
+        outgoing_flow = {
+            e.from_id
+            for e in self.edges
+            if e.relation == EdgeRelation.FLOW and e.from_id in ids and e.to_id in ids
+        }
+        impls = [n for n in group if n.kind == NodeKind.IMPLEMENTATION and n.status != NodeStatus.REJECTED]
+        if not impls:
+            return []
+        terminals = [n for n in impls if n.id not in outgoing_flow]
+        return terminals or impls
 
-    @classmethod
-    def group_bucket(cls, group: list) -> str:
+    def group_effective_status(self, group: list) -> NodeStatus:
+        terminals = self.group_terminal_implementations(group)
+        if not terminals:
+            return group[0].status
+        statuses = [n.status for n in terminals]
+        if all(s == NodeStatus.DONE for s in statuses):
+            return NodeStatus.DONE
+        for st in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO):
+            if st in statuses:
+                return st
+        return statuses[0]
+
+    def group_effective_node(self, group: list) -> Node:
+        terminals = self.group_terminal_implementations(group)
+        if not terminals:
+            return group[0]
+        return min(terminals, key=lambda n: (_ACTIVE_STATUS_ORDER.get(n.status, 9), -_node_num(n.id)))
+
+    def group_bucket(self, group: list) -> str:
         root = group[0]
         if root.status == NodeStatus.REJECTED:
             return "pool_rejected"
         if not root.bound:
             return "pool_open"
-        effective = cls.group_effective_node(group)
+        eff_status = self.group_effective_status(group)
         has_unfinished_stage = any(
             n.status in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO)
             for n in group
             if n.status != NodeStatus.REJECTED
         )
-        if effective.status == NodeStatus.DONE and not has_unfinished_stage:
+        if eff_status == NodeStatus.DONE and not has_unfinished_stage:
             return "bound_done"
         return "bound_active"
 
     def bound_progress(self, groups: Optional[dict] = None) -> dict:
         groups = self.grouped_nodes() if groups is None else groups
         bound = [g for g in groups.values() if g[0].bound and g[0].status != NodeStatus.REJECTED]
-        done = sum(1 for g in bound if self.group_effective_node(g).status == NodeStatus.DONE)
+        done = sum(1 for g in bound if self.group_effective_status(g) == NodeStatus.DONE)
         return {"done": done, "total": len(bound)}
 
     def classify_groups(self, groups: Optional[dict] = None) -> dict:
@@ -519,13 +570,12 @@ class TaskSnapshot:
             buckets[self.group_bucket(group)].append(group)
 
         def active_key(g):
-            eff = self.group_effective_node(g)
-            # If effective node is done but another stage is unfinished, surface by highest urgency stage.
+            eff_st = self.group_effective_status(g)
             stage_pri = min(
                 (_ACTIVE_STATUS_ORDER.get(n.status, 9) for n in g if n.status != NodeStatus.REJECTED),
-                default=_ACTIVE_STATUS_ORDER.get(eff.status, 9),
+                default=_ACTIVE_STATUS_ORDER.get(eff_st, 9),
             )
-            return (min(_ACTIVE_STATUS_ORDER.get(eff.status, 9), stage_pri), -_node_num(g[0].id))
+            return (min(_ACTIVE_STATUS_ORDER.get(eff_st, 9), stage_pri), -_node_num(g[0].id))
 
         buckets["bound_active"].sort(key=active_key)
         buckets["pool_open"].sort(key=active_key)
@@ -544,16 +594,23 @@ class TaskSnapshot:
             is_active_bucket = bucket_name in ("bound_active", "pool_open")
             for group in buckets[bucket_name]:
                 root = group[0]
-                effective = self.group_effective_node(group)
+                eff_status = self.group_effective_status(group)
                 open_count = sum(1 for n in group for c in n.comments if not c.resolved)
                 pending_count = sum(1 for n in group for c in n.comments if c.is_pending)
+                id_set = {n.id for n in group}
+                internal_edges = [e for e in self.edges if e.from_id in id_set and e.to_id in id_set]
+                external_edges = [
+                    e for e in self.edges if (e.from_id in id_set) != (e.to_id in id_set)
+                ]
                 entry = {
                     "id": root.id,
                     "title": root.title,
                     "bucket": bucket_name,
                     "bound": root.bound,
-                    "status": effective.status.value,
+                    "status": eff_status.value,
                     "node_count": len(group),
+                    "edge_count": len(internal_edges),
+                    "external_edge_count": len(external_edges),
                     "open_count": open_count,
                     "pending_count": pending_count,
                 }
@@ -565,12 +622,17 @@ class TaskSnapshot:
                             "kind": n.kind.value,
                             "status": n.status.value,
                             "title": n.title,
+                            "parents": list(n.parents),
                             "open_count": sum(1 for c in n.comments if not c.resolved),
                             "pending_count": sum(1 for c in n.comments if c.is_pending),
                             "artifact_count": len(n.artifacts),
                         }
                         for n in group
                     ]
+                    if internal_edges:
+                        entry["edges"] = [e.to_dict() for e in internal_edges]
+                    if external_edges:
+                        entry["external_edges"] = [e.to_dict() for e in external_edges]
                 group_entries.append(entry)
 
                 for n in group:
@@ -614,6 +676,23 @@ class TaskSnapshot:
 
     def to_chain_dict(self, node_ref: str) -> dict:
         group_id, target, group = self.resolve_chain(node_ref)
+        id_set = {n.id for n in group}
+        by_id = {n.id: n for n in self.nodes}
+        internal_edges = [e.to_dict() for e in self.edges if e.from_id in id_set and e.to_id in id_set]
+        external_edges = []
+        for e in self.edges:
+            if (e.from_id in id_set) != (e.to_id in id_set):
+                peer_id = e.to_id if e.from_id in id_set else e.from_id
+                peer = by_id.get(peer_id)
+                item = e.to_dict()
+                if peer is not None:
+                    item["peer"] = {
+                        "id": peer.id,
+                        "title": peer.title,
+                        "status": peer.status.value,
+                        "group_id": peer.requirement_id or peer.id,
+                    }
+                external_edges.append(item)
         return {
             "view": "chain",
             "title": self.title,
@@ -624,6 +703,8 @@ class TaskSnapshot:
             "stale_artifacts": self.stale_artifacts,
             "pending": [c.id for n in group for c in n.comments if c.is_pending],
             "nodes": [n.to_dict() for n in group],
+            "edges": internal_edges,
+            "external_edges": external_edges,
         }
 
     def to_dict(self) -> dict:
@@ -633,5 +714,6 @@ class TaskSnapshot:
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
             "stale_artifacts": self.stale_artifacts,
             "nodes": [node.to_dict() for node in self.nodes],
+            "edges": [edge.to_dict() for edge in self.edges],
             "pending": list(self.pending),
         }

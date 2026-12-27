@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from .db import Database
-from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
+from .domain import CommentAction, EdgeRelation, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
 from .server import InkloopServer
 from .skill_docs import SkillInstaller
@@ -47,7 +47,9 @@ class TaskFormatter:
     def _format_node_block(node) -> list:
         lines = []
         stage = node.kind.label
-        if node.parent_id:
+        if node.parents:
+            stage += " ← " + ", ".join(node.parents)
+        elif node.parent_id:
             stage += f" ← {node.parent_id}"
         elif node.kind == NodeKind.REQUEST and node.bound:
             stage += " · 已纳入任务"
@@ -165,6 +167,7 @@ class InkloopCLI:
             "add": self._cmd_add,
             "requirement": self._cmd_requirement,
             "stage": self._cmd_stage,
+            "edge": self._cmd_edge,
             "bind": self._cmd_bind,
             "unbind": self._cmd_unbind,
             "reject": self._cmd_reject,
@@ -194,13 +197,26 @@ class InkloopCLI:
         req.add_argument("--body", default="")
         req.add_argument("--json", action="store_true")
 
-        stage = sub.add_parser("stage", help="为需求或任务节点逐步添加设计或实现阶段")
+        stage = sub.add_parser("stage", help="为需求或任务节点添加设计或实现阶段（支持并行分支与多父汇聚）")
         stage.add_argument("requirement", metavar="N-01")
         stage.add_argument("kind", choices=NodeKind.stage_choices())
         stage.add_argument("--title")
         stage.add_argument("--body", default="")
         stage.add_argument("--status", choices=NodeStatus.stage_choices(), default=NodeStatus.TODO.value)
+        stage.add_argument("--parent", action="append", metavar="N-01", help="上游父节点编号，可重复传入形成多父汇聚")
         stage.add_argument("--json", action="store_true")
+
+        edges = sub.add_parser("edge", help="增删节点之间的有向依赖边（自动环检测）").add_subparsers(
+            dest="action", required=True
+        )
+        e_add = edges.add_parser("add", help="添加从上游到下游的有向边")
+        e_add.add_argument("source", metavar="N-01")
+        e_add.add_argument("target", metavar="N-02")
+        e_add.add_argument("--relation", choices=EdgeRelation.choices(), default=EdgeRelation.FLOW.value)
+        e_add.add_argument("--json", action="store_true")
+        e_rm = edges.add_parser("remove", help="移除两个节点之间的有向边")
+        e_rm.add_argument("source", metavar="N-01")
+        e_rm.add_argument("target", metavar="N-02")
 
         sub.add_parser("bind", help="将已有设计的需求纳入当前任务").add_argument("node", metavar="N-01")
         sub.add_parser("unbind", help="将需求移出当前任务").add_argument("node", metavar="N-01")
@@ -398,8 +414,23 @@ class InkloopCLI:
         print(json.dumps(result, ensure_ascii=False) if args.json else result["id"])
 
     def _cmd_stage(self, service: TaskService, args) -> None:
-        result = service.requirements.add_stage(args.requirement, args.kind, args.title, args.body, args.status)
+        result = service.requirements.add_stage(
+            args.requirement,
+            args.kind,
+            args.title,
+            args.body,
+            args.status,
+            parents=args.parent,
+        )
         print(json.dumps(result, ensure_ascii=False) if args.json else result["id"])
+
+    def _cmd_edge(self, service: TaskService, args) -> None:
+        if args.action == "add":
+            result = service.requirements.add_edge(args.source, args.target, args.relation)
+            print(json.dumps(result, ensure_ascii=False) if args.json else f"{result['from']} -> {result['to']}")
+        else:
+            result = service.requirements.remove_edge(args.source, args.target)
+            print(f"{result['from']} -x- {result['to']}")
 
     def _cmd_bind(self, service: TaskService, args) -> None:
         print(service.requirements.bind(args.node, True)["id"])

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ApiClient } from "../src/inkloop/web/js/api.js";
+import { computeTopologicalLayers } from "../src/inkloop/web/js/canvas.js";
 import {
   buildGlobalEditPayload,
   classifyRevisions,
@@ -430,7 +431,7 @@ test("ApiClient.artifactUrl builds query params for revision previews and downlo
   assert.equal(ApiClient.artifactUrl("A-01", "raw", { download: true }), "/api/artifacts/A-01/raw?download=1");
 });
 
-test("TaskStore classifies graph/pool buckets, folds completed groups, and surfaces cross-view pending items", () => {
+test("TaskStore classifies graph/pool buckets, folds with DAG reference-count visibility, and supports focus mode", () => {
   const store = new TaskStore();
   store.setTask({
     title: "Demo",
@@ -449,7 +450,12 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
         bound: true,
         comments: [{ id: "C-01", body: "post-merge question", pending: true, resolved: false }],
       },
-      { id: "N-05", title: "Active req", status: "active", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-05", title: "DAG req", status: "active", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-08", title: "Des A", status: "done", kind: "design", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-09", title: "Des B", status: "done", kind: "design", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-10", title: "Impl A", status: "active", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-11", title: "Impl B", status: "active", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-12", title: "Merge", status: "todo", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
       { id: "N-06", title: "Pool idea", status: "todo", kind: "request", requirement_id: "N-06", bound: false, comments: [] },
       {
         id: "N-07",
@@ -460,6 +466,17 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
         bound: false,
         comments: [{ id: "C-02", body: "review comment", pending: true, resolved: false }],
       },
+    ],
+    edges: [
+      { from: "N-02", to: "N-03", relation: "flow" },
+      { from: "N-03", to: "N-04", relation: "flow" },
+      { from: "N-05", to: "N-08", relation: "flow" },
+      { from: "N-05", to: "N-09", relation: "flow" },
+      { from: "N-08", to: "N-10", relation: "flow" },
+      { from: "N-09", to: "N-11", relation: "flow" },
+      { from: "N-10", to: "N-12", relation: "flow" },
+      { from: "N-11", to: "N-12", relation: "flow" },
+      { from: "N-04", to: "N-12", relation: "depends" },
     ],
   });
 
@@ -477,39 +494,74 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
   assert.deepEqual(buckets.poolRejected.map(g => g[0].id), ["N-07"]);
   assert.deepEqual(store.getBoundProgress(groups), { done: 2, total: 3 });
 
-  // By default graph shows only boundActive and folds boundDone; unbound requirements stay in pool.
-  const folded = store.getGraphDisplay(groups, "all");
-  assert.deepEqual(folded.shownNodes.map(n => n.id), ["N-05"]);
-  assert.deepEqual(folded.collapsedDoneGroups.map(g => g[0].id), ["N-02", "N-01"]);
+  // By default hideDone=true folds completed bound groups into foldedDoneGroups; DAG active nodes stay visible.
+  const plan0 = store.getGraphPlan(groups, "all");
+  assert.deepEqual(plan0.visibleNodes.map(n => n.id), ["N-05", "N-08", "N-09", "N-10", "N-11", "N-12"]);
+  assert.deepEqual(plan0.foldedDoneGroups.map(g => g[0].id), ["N-02", "N-01"]);
 
-  // Expanding a single done group reveals only that chain on the graph.
-  assert.equal(store.toggleDoneGroup("N-02"), true);
-  assert.deepEqual(store.getGraphDisplay(groups, "all").shownNodes.map(n => n.id), ["N-05", "N-02", "N-03", "N-04"]);
+  // Reference-count folding: collapsing Des A (N-08) hides exclusive Impl A (N-10),
+  // keeps shared convergence Merge (N-12) visible, and attaches a fold-ref edge + collapsedSources!
+  assert.equal(store.toggleNodeCollapse("N-08"), true);
+  const planFoldA = store.getGraphPlan(groups, "all");
+  assert.deepEqual(planFoldA.visibleNodes.map(n => n.id), ["N-05", "N-08", "N-09", "N-11", "N-12"]);
+  assert.equal(planFoldA.foldMeta.get("N-08").hiddenCount, 1);
+  assert.deepEqual(planFoldA.foldMeta.get("N-12").collapsedSources, ["N-08"]);
+  assert.equal(
+    planFoldA.visibleEdges.some(e => e.from === "N-08" && e.to === "N-12" && e.isFoldRef === true),
+    true
+  );
 
-  // expandAllDone reveals all bound done groups; setExpandAllDone(false) collapses everything back.
-  store.setExpandAllDone(true);
-  assert.deepEqual(store.getGraphDisplay(groups, "all").collapsedDoneGroups, []);
-  store.setExpandAllDone(false);
-  assert.equal(store.getGraphDisplay(groups, "all").collapsedDoneGroups.length, 2);
+  // Collapsing BOTH Des A (N-08) and Des B (N-09) hides Impl A, Impl B, AND Merge (N-12).
+  store.toggleNodeCollapse("N-09");
+  const planFoldBoth = store.getGraphPlan(groups, "all");
+  assert.deepEqual(planFoldBoth.visibleNodes.map(n => n.id), ["N-05", "N-08", "N-09"]);
+  store.toggleNodeCollapse("N-08");
+  store.toggleNodeCollapse("N-09");
 
-  // Pool defaults to open ideas only; rejected ideas hidden until opened.
-  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06"]);
-  assert.equal(store.togglePoolRejected(), true);
-  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06", "N-07"]);
+  // Drill-down focus mode on N-05 includes its subgraph PLUS cross-requirement parent N-04 feeding into N-12.
+  store.focusNode("N-05");
+  const focusPlan = store.getGraphPlan(groups, "all");
+  assert.equal(focusPlan.focusMode, true);
+  assert.equal(focusPlan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.equal(focusPlan.visibleNodes.some(n => n.id === "N-01"), false);
+  store.exitFocus();
 
-  // Cross-view pending items surface comments from BOTH completed and rejected nodes.
+  // Topological layering places N-05(0) -> N-08/N-09(1) -> N-10/N-11(2) -> N-12(3).
+  const { layer } = computeTopologicalLayers(
+    ["N-05", "N-08", "N-09", "N-10", "N-11", "N-12"],
+    store.getEdges(),
+    ["N-05"]
+  );
+  assert.equal(layer.get("N-05"), 0);
+  assert.equal(layer.get("N-08"), 1);
+  assert.equal(layer.get("N-10"), 2);
+  assert.equal(layer.get("N-12"), 3);
+
+  // DAG-safe getDeleteCascade: deleting Des A (N-08) cascades to Impl A (N-10) but preserves shared Merge (N-12).
+  assert.deepEqual(
+    store.getDeleteCascade(store.getNode("N-08")).map(n => n.id),
+    ["N-10"]
+  );
+
+  // Turning off hideDone reveals completed roots in compact in-place folded form (`N-02 (+2)`).
+  store.setHideDone(false, groups);
+  const donePlan = store.getGraphPlan(groups, "all");
+  assert.equal(donePlan.visibleNodes.some(n => n.id === "N-02"), true);
+  assert.equal(donePlan.visibleNodes.some(n => n.id === "N-04"), false);
+  assert.equal(donePlan.foldMeta.get("N-02").hiddenCount, 2);
+  assert.equal(donePlan.foldMeta.get("N-02").hasPendingHidden, true);
+
+  // Cross-view pending items & expandForNode penetrate folded completed and rejected chains.
   const pending = store.getPendingItems(groups);
   assert.deepEqual(pending.map(p => [p.node.id, p.view, p.bucket]), [
     ["N-04", "graph", "bound_done"],
     ["N-07", "pool", "pool_rejected"],
   ]);
-
-  // expandForNode automatically expands collapsed buckets for deep links and pending jumps.
+  store.setHideDone(true, groups);
   store.poolRejectedOpen = false;
-  assert.equal(store.getNodeView("N-04", groups), "graph");
-  assert.equal(store.getNodeView("N-07", groups), "pool");
   store.expandForNode("N-04", groups);
   store.expandForNode("N-07", groups);
-  assert.equal(store.expandedDoneGroups.has("N-02"), true);
+  assert.equal(store.hideDone, false);
+  assert.equal(store.collapsedNodes.has("N-02"), false);
   assert.equal(store.poolRejectedOpen, true);
 });

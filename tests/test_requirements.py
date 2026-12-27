@@ -15,15 +15,44 @@ class RequirementTests(InkloopTestCase):
         self.cli("bind", "N-03", fail=True)
         self.cli("stage", "N-03", "implementation", fail=True)
         design = json.loads(self.cli("stage", "N-03", "design", "--body", "设计正文", "--status", "active", "--json"))
-        self.assertEqual(design, {"id": "N-04", "kind": "design", "requirement_id": "N-03", "parent_id": "N-03", "bound": False})
-        self.cli("stage", "N-03", "design", fail=True)
+        self.assertEqual(
+            design,
+            {
+                "id": "N-04",
+                "kind": "design",
+                "requirement_id": "N-03",
+                "parent_id": "N-03",
+                "parents": ["N-03"],
+                "bound": False,
+            },
+        )
         self.cli("stage", "N-04", "implementation", fail=True)
         self.assertEqual(self.cli("bind", "N-04"), "N-03")
         impl = json.loads(self.cli("stage", "N-04", "implementation", "--json"))
-        self.assertEqual(impl, {"id": "N-05", "kind": "implementation", "requirement_id": "N-03", "parent_id": "N-04", "bound": True})
+        self.assertEqual(
+            impl,
+            {
+                "id": "N-05",
+                "kind": "implementation",
+                "requirement_id": "N-03",
+                "parent_id": "N-04",
+                "parents": ["N-04"],
+                "bound": True,
+            },
+        )
         self.cli("unbind", "N-03", fail=True)
         n02_design = json.loads(self.cli("stage", "N-02", "design", "--title", "N-02 设计", "--json"))
-        self.assertEqual(n02_design, {"id": "N-06", "kind": "design", "requirement_id": "N-02", "parent_id": "N-02", "bound": True})
+        self.assertEqual(
+            n02_design,
+            {
+                "id": "N-06",
+                "kind": "design",
+                "requirement_id": "N-02",
+                "parent_id": "N-02",
+                "parents": ["N-02"],
+                "bound": True,
+            },
+        )
         self.assertEqual(self.cli("requirement", "第二条需求"), "N-07")
         self.cli("comment", "N-05", "验证了吗？")
         view = json.loads(self.cli("show", "--json"))
@@ -80,7 +109,6 @@ class RequirementTests(InkloopTestCase):
         self.assertEqual(self.cli("reject", "N-04", "--reason", "成本过高"), "N-04")
         self.cli("bind", "N-03", fail=True)
         self.assertEqual(self.cli("stage", "N-03", "design", "--title", "设计 B"), "N-05")
-        self.cli("reopen", "N-04", fail=True)
         self.cli("bind", "N-03")
         self.assertEqual(self.cli("reject", "N-03", "--reason", "需求取消"), "N-03 N-05")
         view = json.loads(self.cli("show", "--json"))
@@ -117,7 +145,6 @@ class RequirementTests(InkloopTestCase):
         self.assertEqual(json.loads(self.cli("show", "--json"))["pending"], ["C-01"])
         self.cli("delete", "N-04")
         self.assertEqual(self.cli("stage", "N-03", "design", "--title", "新设计"), "N-06")
-        self.cli("restore", "N-04", fail=True)
         self.assertEqual(self.cli("delete", "N-03"), "N-03 N-06")
         self.assertEqual([n["id"] for n in json.loads(self.cli("show", "--json"))["nodes"]], ["N-01", "N-02"])
         self.assertEqual(self.cli("restore", "N-03"), "N-03")

@@ -44,13 +44,20 @@ CREATE TABLE IF NOT EXISTS artifact_revision (
   version INTEGER,
   content_sha256 TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS node_edge (
+  from_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+  to_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL DEFAULT 'flow' CHECK(relation IN ('flow','depends')),
+  PRIMARY KEY (from_id, to_id),
+  CHECK (from_id <> to_id)
+);
 """
 
 
 class Database:
     """Encapsulates SQLite connections, migrations, and transaction boundaries."""
 
-    SCHEMA_VERSION = 9
+    SCHEMA_VERSION = 10
 
     def __init__(self, path):
         self.path = Path(path)
@@ -189,7 +196,44 @@ class Database:
                                 (r["id"],),
                             )
                         prev_by_art[art_id] = r["location"]
-                    conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
+                if version < 10:
+                    conn.execute("DROP INDEX IF EXISTS node_stage_active")
+                    conn.execute("""CREATE TABLE IF NOT EXISTS node_edge (
+                        from_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+                        to_id INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+                        relation TEXT NOT NULL DEFAULT 'flow' CHECK(relation IN ('flow','depends')),
+                        PRIMARY KEY (from_id, to_id),
+                        CHECK (from_id <> to_id)
+                    )""")
+                    conn.execute("CREATE INDEX IF NOT EXISTS node_edge_to ON node_edge(to_id)")
+                    node_rows = conn.execute(
+                        "SELECT id, kind, status, requirement_id, deleted FROM node ORDER BY id"
+                    ).fetchall()
+                    by_req = {}
+                    for r in node_rows:
+                        if r["requirement_id"] is not None:
+                            by_req.setdefault(r["requirement_id"], []).append(r)
+                    for req_id, group in by_req.items():
+                        live_designs = [
+                            r for r in group if r["kind"] == "design" and r["deleted"] == 0 and r["status"] != "rejected"
+                        ]
+                        any_designs = [r for r in group if r["kind"] == "design"]
+                        default_design = live_designs[-1] if live_designs else (any_designs[-1] if any_designs else None)
+                        for r in group:
+                            if r["id"] == req_id:
+                                continue
+                            if r["kind"] == "design":
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO node_edge(from_id, to_id, relation) VALUES(?, ?, 'flow')",
+                                    (req_id, r["id"]),
+                                )
+                            elif r["kind"] == "implementation":
+                                parent_id = default_design["id"] if default_design else req_id
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO node_edge(from_id, to_id, relation) VALUES(?, ?, 'flow')",
+                                    (parent_id, r["id"]),
+                                )
+                conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
         finally:
             conn.execute("PRAGMA legacy_alter_table=OFF")
             conn.execute("PRAGMA foreign_keys=ON")

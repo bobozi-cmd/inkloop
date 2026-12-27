@@ -15,6 +15,7 @@
 <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
 <symbol id="fit" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
 <symbol id="tree" viewBox="0 0 24 24"><rect x="2" y="9" width="6" height="6" rx="1"/><rect x="16" y="3" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/><path d="M8 12h4m4-6h-4v12h4"/></symbol>
+<symbol id="focus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></symbol>
 <symbol id="inbox" viewBox="0 0 24 24"><path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7m-16 0h5l1.5 2.5h3L15 13h5m-16 0v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></symbol>
 <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></symbol>
 <symbol id="history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2"/></symbol>
@@ -56,6 +57,16 @@
 </nav></header>
 <main id="graphView">
 <section class="canvas" aria-label="任务图">
+  <div id="canvasControls" class="canvasControls">
+    <div id="focusBar" class="focusBar" hidden>
+      <span id="focusCrumb"></span>
+      <button id="exitFocusBtn" type="button" class="focusBackBtn">返回总览</button>
+    </div>
+    <div class="semanticToggles">
+      <button id="toggleDoneBtn" type="button" class="semPill" aria-pressed="true" hidden></button>
+      <button id="toggleRejectedBranchBtn" type="button" class="semPill" aria-pressed="true" hidden></button>
+    </div>
+  </div>
   <div id="stage">
     <svg id="links" aria-hidden="true"></svg>
     <article id="root">
@@ -69,7 +80,6 @@
     <button id="minus" aria-label="缩小" title="缩小">−</button><button id="scale" title="还原至 100%">100%</button><button id="plus" aria-label="放大" title="放大">+</button>
     <button id="fitView" title="适应画布" aria-label="适应画布"><svg><use href="#fit"/></svg></button>
   </div>
-  <button id="toggleDoneBtn" type="button" class="canvasPill" hidden></button>
   <button id="reveal" hidden><svg><use href="#bubble"/></svg>详情</button>
 </section>
 <section id="poolPane" class="poolPane" aria-label="需求池" hidden>
@@ -274,7 +284,8 @@
 <dialog id="help"><div class="row"><h2>CLI 指南</h2><button id="close" aria-label="关闭">×</button></div>
 <p>在项目目录运行。评论保存在本机，AI 需主动读取任务。</p>
 <label>新建独立需求节点</label><code>./inkloop requirement "需求标题" --body "需求说明"</code>
-<label>为需求或任务节点添加设计/实现阶段</label><code>./inkloop stage N-05 design --body "设计方案"</code>
+<label>为需求或任务节点添加并行设计/实现（支持多父汇聚）</label><code>./inkloop stage N-05 design --parent N-05 --title "方案 B"</code>
+<label>增删跨需求/多父有向边（自动环检测）</label><code>./inkloop edge add N-01 N-05 --relation depends</code>
 <label>将已有设计的需求纳入/移出当前任务</label><code>./inkloop bind N-05</code>
 <label>否决需求或当前设计（可重开）</label><code>./inkloop reject N-05 --reason "原因"</code>
 <label>登记全局信息（常用分类：设计/规范/资料，支持自定义）</label><code>./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "ER 图" --category 设计</code>

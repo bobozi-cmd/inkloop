@@ -99,69 +99,30 @@ export class PoolView {
     this.pendingMenu.replaceChildren(head, list);
   }
 
-  createDoneBucketCard(allDoneGroups, collapsedDoneGroups) {
-    const box = el("section", "doneBucket");
-    box.dataset.group = "__done_bucket__";
-    box.dataset.bound = "1";
-    box.dataset.col = "0";
-    box.dataset.bucket = "done";
-
-    const totalNodes = allDoneGroups.reduce((s, g) => s + g.length, 0);
-    const pendingCount = collapsedDoneGroups.reduce(
+  createDoneAnchorPill(foldedDoneGroups) {
+    const totalNodes = foldedDoneGroups.reduce((s, g) => s + g.length, 0);
+    const pendingCount = foldedDoneGroups.reduce(
       (s, g) => s + g.reduce((ns, n) => ns + n.comments.filter(c => c.pending).length, 0),
       0
     );
-
-    const head = el("div", "doneBucketHead row");
-    const titleWrap = el("div", "inline doneBucketTitle");
-    titleWrap.append(
-      el("strong", "", `已完成交付 · ${allDoneGroups.length} 组`),
-      el("span", "doneBucketCount", `${totalNodes} 节点`)
+    const btn = el("button", "doneAnchorPill");
+    btn.type = "button";
+    btn.dataset.anchor = "done";
+    btn.title = "点击以原位折叠卡片形式展开已完成交付";
+    btn.append(
+      el("span", "doneAnchorChev", "▸"),
+      el("strong", "", "已完成交付"),
+      el("span", "doneBucketCount", `+${foldedDoneGroups.length} 组 · ${totalNodes} 节点`)
     );
     if (pendingCount) {
-      titleWrap.append(el("span", "pendingMini", `${pendingCount} 待回复`));
+      btn.append(el("span", "pendingMini", `${pendingCount} 待回复`));
     }
-    const expandAllBtn = el("button", "doneBucketExpandAll", "展开全部");
-    expandAllBtn.type = "button";
-    expandAllBtn.onclick = e => {
+    btn.append(el("span", "doneBucketAction", "原位展开"));
+    btn.onclick = e => {
       e.stopPropagation();
-      this.actions.toggleExpandAllDone(true);
+      this.actions.toggleHideDone(false);
     };
-    head.append(titleWrap, expandAllBtn);
-
-    const list = el("div", "doneBucketList");
-    list.addEventListener("wheel", e => e.stopPropagation(), { passive: true });
-    list.addEventListener("pointerdown", e => e.stopPropagation());
-
-    for (const group of allDoneGroups) {
-      const root = group[0];
-      const expanded = this.store.expandedDoneGroups.has(root.id);
-      const grpPending = group.reduce((s, n) => s + n.comments.filter(c => c.pending).length, 0);
-      const grpOpen = group.reduce((s, n) => s + n.comments.filter(c => !c.resolved).length, 0);
-
-      const row = el("button", "doneBucketRow" + (expanded ? " expanded" : ""));
-      row.type = "button";
-      row.setAttribute("aria-expanded", String(expanded));
-      const main = el("span", "doneBucketRowMain");
-      main.append(el("span", "id", root.id), el("strong", "", root.title));
-      const meta = el("span", "doneBucketRowMeta");
-      if (group.length > 1) meta.append(el("span", "doneBucketSub", `${group.length} 阶段`));
-      if (grpPending) {
-        meta.append(el("span", "pendingMini", `${grpPending} 待回复`));
-      } else if (grpOpen) {
-        meta.append(el("span", "doneBucketSub", `${grpOpen} 讨论`));
-      }
-      meta.append(el("span", "doneBucketAction", expanded ? "已展开 · 收起" : "展开 ›"));
-      row.append(main, meta);
-      row.onclick = e => {
-        e.stopPropagation();
-        this.actions.toggleDoneGroup(root.id, group);
-      };
-      list.append(row);
-    }
-
-    box.append(head, list);
-    return box;
+    return btn;
   }
 
   renderPool(groups) {

@@ -11,8 +11,10 @@ export class TaskStore {
     this.resolvedTab = false;
     this.filter = "all";
     this.activeView = "graph";
-    this.expandAllDone = false;
-    this.expandedDoneGroups = new Set();
+    this.hideDone = true;
+    this.hideRejectedBranches = true;
+    this.collapsedNodes = new Set();
+    this.focusedRootId = "";
     this.poolRejectedOpen = false;
     this.globalCategory = "all";
     this.globalStaleOnly = false;
@@ -44,19 +46,76 @@ export class TaskStore {
     return group[0].status === "rejected";
   }
 
-  static getGroupEffectiveNode(group) {
-    const impl = group.find(n => n.kind === "implementation" && n.status !== "rejected");
-    return impl || group[0];
+  getEdges() {
+    if (Array.isArray(this.task?.edges)) return this.task.edges;
+    const derived = [];
+    const byReq = new Map();
+    for (const n of this.task?.nodes || []) {
+      if (n.requirement_id) {
+        if (!byReq.has(n.requirement_id)) byReq.set(n.requirement_id, []);
+        byReq.get(n.requirement_id).push(n);
+      }
+    }
+    for (const n of this.task?.nodes || []) {
+      const parents = Array.isArray(n.parents) && n.parents.length ? n.parents : n.parent_id ? [n.parent_id] : [];
+      if (parents.length) {
+        for (const p of parents) derived.push({ from: p, to: n.id, relation: "flow" });
+      } else if (n.requirement_id && n.id !== n.requirement_id) {
+        if (n.kind === "design") {
+          derived.push({ from: n.requirement_id, to: n.id, relation: "flow" });
+        } else if (n.kind === "implementation") {
+          const group = byReq.get(n.requirement_id) || [];
+          const activeDes = group.find(g => g.kind === "design" && g.status !== "rejected");
+          derived.push({ from: activeDes ? activeDes.id : n.requirement_id, to: n.id, relation: "flow" });
+        }
+      }
+    }
+    return derived;
   }
 
-  static getGroupBucket(group) {
+  static buildAdjacency(edges) {
+    const children = new Map();
+    const parents = new Map();
+    for (const e of edges) {
+      if (!children.has(e.from)) children.set(e.from, []);
+      children.get(e.from).push(e);
+      if (!parents.has(e.to)) parents.set(e.to, []);
+      parents.get(e.to).push(e);
+    }
+    return { children, parents };
+  }
+
+  getGroupTerminalImpls(group, edges = this.getEdges()) {
+    const liveIds = new Set(group.filter(n => n.status !== "rejected").map(n => n.id));
+    const outgoingFlow = new Set(
+      edges
+        .filter(e => e.relation === "flow" && liveIds.has(e.from) && liveIds.has(e.to))
+        .map(e => e.from)
+    );
+    const impls = group.filter(n => n.kind === "implementation" && n.status !== "rejected");
+    if (!impls.length) return [];
+    const terminals = impls.filter(n => !outgoingFlow.has(n.id));
+    return terminals.length ? terminals : impls;
+  }
+
+  getGroupEffectiveStatus(group, edges = this.getEdges()) {
+    const terminals = this.getGroupTerminalImpls(group, edges);
+    if (!terminals.length) return group[0].status;
+    if (terminals.every(n => n.status === "done")) return "done";
+    for (const st of ["blocked", "active", "todo"]) {
+      if (terminals.some(n => n.status === st)) return st;
+    }
+    return terminals[0].status;
+  }
+
+  getGroupBucket(group, edges = this.getEdges()) {
     if (TaskStore.isGroupRejected(group)) return "pool_rejected";
     if (!TaskStore.isGroupBound(group)) return "pool_open";
-    const effective = TaskStore.getGroupEffectiveNode(group);
+    const effStatus = this.getGroupEffectiveStatus(group, edges);
     const hasUnfinished = group.some(
       n => n.status !== "rejected" && (n.status === "blocked" || n.status === "active" || n.status === "todo")
     );
-    return effective.status === "done" && !hasUnfinished ? "bound_done" : "bound_active";
+    return effStatus === "done" && !hasUnfinished ? "bound_done" : "bound_active";
   }
 
   setTask(nextTask) {
@@ -94,19 +153,42 @@ export class TaskStore {
     return true;
   }
 
-  toggleDoneGroup(rootId) {
-    if (!rootId) return false;
-    if (this.expandedDoneGroups.has(rootId)) {
-      this.expandedDoneGroups.delete(rootId);
+  toggleNodeCollapse(nodeId) {
+    if (!nodeId) return false;
+    if (this.collapsedNodes.has(nodeId)) {
+      this.collapsedNodes.delete(nodeId);
       return false;
     }
-    this.expandedDoneGroups.add(rootId);
+    this.collapsedNodes.add(nodeId);
     return true;
   }
 
-  setExpandAllDone(flag) {
-    this.expandAllDone = Boolean(flag);
-    if (!this.expandAllDone) this.expandedDoneGroups.clear();
+  setHideDone(flag, groups = this.getGroups()) {
+    const next = Boolean(flag);
+    this.hideDone = next;
+    if (!next) {
+      // Reveal completed roots in compact in-place folded form (`N-18 (+2)`) first.
+      const { boundDone } = this.classifyGroups(groups);
+      for (const g of boundDone) {
+        if (g.length > 1) this.collapsedNodes.add(g[0].id);
+      }
+    }
+  }
+
+  toggleHideRejectedBranches() {
+    this.hideRejectedBranches = !this.hideRejectedBranches;
+    return this.hideRejectedBranches;
+  }
+
+  focusNode(nodeId) {
+    this.focusedRootId = nodeId || "";
+    if (this.focusedRootId) {
+      this.collapsedNodes.delete(this.focusedRootId);
+    }
+  }
+
+  exitFocus() {
+    this.focusedRootId = "";
   }
 
   togglePoolRejected() {
@@ -169,12 +251,34 @@ export class TaskStore {
         .filter(n => n.requirement_id === node.requirement_id && n.id !== node.id)
         .sort((a, b) => STAGE_ORDER.indexOf(a.kind) - STAGE_ORDER.indexOf(b.kind));
     }
-    if (node.kind === "design" && node.status !== "rejected") {
-      return this.task.nodes
-        .filter(n => n.requirement_id === node.requirement_id && n.id !== node.id && n.kind === "implementation")
-        .sort((a, b) => STAGE_ORDER.indexOf(a.kind) - STAGE_ORDER.indexOf(b.kind));
+    const reqId = node.requirement_id;
+    const reqNodes = this.task.nodes.filter(n => n.requirement_id === reqId);
+    const reqIds = new Set(reqNodes.map(n => n.id));
+    const edges = this.getEdges();
+    const incoming = new Map();
+    for (const e of edges) {
+      if (reqIds.has(e.to)) {
+        if (!incoming.has(e.to)) incoming.set(e.to, new Set());
+        incoming.get(e.to).add(e.from);
+      }
     }
-    return [];
+    const deleted = new Set([node.id]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const n of reqNodes) {
+        if (deleted.has(n.id) || n.id === reqId) continue;
+        const ps = incoming.get(n.id);
+        if (ps && ps.size > 0 && [...ps].every(p => deleted.has(p))) {
+          deleted.add(n.id);
+          changed = true;
+        }
+      }
+    }
+    deleted.delete(node.id);
+    return reqNodes
+      .filter(n => deleted.has(n.id))
+      .sort((a, b) => STAGE_ORDER.indexOf(a.kind) - STAGE_ORDER.indexOf(b.kind) || a.id.localeCompare(b.id));
   }
 
   getGroups() {
@@ -196,6 +300,7 @@ export class TaskStore {
   }
 
   classifyGroups(groups = this.getGroups()) {
+    const edges = this.getEdges();
     const buckets = {
       boundActive: [],
       boundDone: [],
@@ -203,19 +308,17 @@ export class TaskStore {
       poolRejected: [],
     };
     for (const group of groups.values()) {
-      const bucket = TaskStore.getGroupBucket(group);
+      const bucket = this.getGroupBucket(group, edges);
       if (bucket === "bound_active") buckets.boundActive.push(group);
       else if (bucket === "bound_done") buckets.boundDone.push(group);
       else if (bucket === "pool_open") buckets.poolOpen.push(group);
       else buckets.poolRejected.push(group);
     }
     const activePriority = g => {
-      const eff = TaskStore.getGroupEffectiveNode(g);
-      let pri = ACTIVE_STATUS_ORDER[eff.status] ?? 9;
+      const effStatus = this.getGroupEffectiveStatus(g, edges);
+      let pri = ACTIVE_STATUS_ORDER[effStatus] ?? 9;
       for (const n of g) {
-        if (n.status !== "rejected") {
-          pri = Math.min(pri, ACTIVE_STATUS_ORDER[n.status] ?? 9);
-        }
+        if (n.status !== "rejected") pri = Math.min(pri, ACTIVE_STATUS_ORDER[n.status] ?? 9);
       }
       return pri;
     };
@@ -229,8 +332,9 @@ export class TaskStore {
   }
 
   getBoundProgress(groups = this.getGroups()) {
+    const edges = this.getEdges();
     const boundGroups = [...groups.values()].filter(g => TaskStore.isGroupBound(g) && !TaskStore.isGroupRejected(g));
-    const done = boundGroups.filter(g => TaskStore.getGroupEffectiveNode(g).status === "done").length;
+    const done = boundGroups.filter(g => this.getGroupEffectiveStatus(g, edges) === "done").length;
     return { done, total: boundGroups.length };
   }
 
@@ -238,8 +342,41 @@ export class TaskStore {
     const node = this.getNode(nodeId);
     if (!node) return "graph";
     const group = groups.get(node.requirement_id || node.id) || [node];
-    const bucket = TaskStore.getGroupBucket(group);
+    const bucket = this.getGroupBucket(group);
     return bucket === "pool_open" || bucket === "pool_rejected" ? "pool" : "graph";
+  }
+
+  getAncestors(nodeId, edges = this.getEdges()) {
+    const { parents } = TaskStore.buildAdjacency(edges);
+    const seen = new Set();
+    const queue = [nodeId];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const e of parents.get(cur) || []) {
+        if (!seen.has(e.from)) {
+          seen.add(e.from);
+          queue.push(e.from);
+        }
+      }
+    }
+    return seen;
+  }
+
+  getDescendants(nodeId, edges = this.getEdges(), allowedIds = null) {
+    const { children } = TaskStore.buildAdjacency(edges);
+    const seen = new Set();
+    const queue = [nodeId];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const e of children.get(cur) || []) {
+        if (allowedIds && !allowedIds.has(e.to)) continue;
+        if (!seen.has(e.to)) {
+          seen.add(e.to);
+          queue.push(e.to);
+        }
+      }
+    }
+    return seen;
   }
 
   expandForNode(nodeId, groups = this.getGroups()) {
@@ -247,12 +384,26 @@ export class TaskStore {
     if (!node) return;
     const rootId = node.requirement_id || node.id;
     const group = groups.get(rootId) || [node];
-    const bucket = TaskStore.getGroupBucket(group);
-    if (bucket === "bound_done" && !this.expandAllDone) {
-      this.expandedDoneGroups.add(rootId);
+    const edges = this.getEdges();
+    const bucket = this.getGroupBucket(group, edges);
+    if (bucket === "bound_done" && this.hideDone) {
+      this.setHideDone(false, groups);
     } else if (bucket === "pool_rejected") {
       this.poolRejectedOpen = true;
     }
+    if (this.focusedRootId) {
+      const sub = this.getDescendants(this.focusedRootId, edges);
+      if (nodeId !== this.focusedRootId && !sub.has(nodeId)) {
+        this.focusedRootId = "";
+      }
+    }
+    if (node.status === "rejected" && node.id !== rootId) {
+      this.hideRejectedBranches = false;
+    }
+    for (const anc of this.getAncestors(nodeId, edges)) {
+      this.collapsedNodes.delete(anc);
+    }
+    this.collapsedNodes.delete(rootId);
   }
 
   getPendingItems(groups = this.getGroups()) {
@@ -270,14 +421,7 @@ export class TaskStore {
         for (const node of group) {
           const pendingComments = (node.comments || []).filter(c => c.pending);
           if (pendingComments.length) {
-            items.push({
-              node,
-              group,
-              rootId,
-              bucket,
-              view,
-              pendingComments,
-            });
+            items.push({ node, group, rootId, bucket, view, pendingComments });
           }
         }
       }
@@ -293,35 +437,167 @@ export class TaskStore {
     );
   }
 
-  getGraphDisplay(groups = this.getGroups(), filter = this.filter) {
+  /**
+   * Compute graph-native visibility using DAG reference-count folding:
+   * A node is visible iff it is an entry root OR has at least one visible, uncollapsed parent.
+   */
+  getGraphPlan(groups = this.getGroups(), filter = this.filter) {
+    const edges = this.getEdges();
     const { boundActive, boundDone } = this.classifyGroups(groups);
-    const match = n => this.matchesFilter(n, filter);
-    if (filter !== "all") {
-      const visibleGroups = [...boundActive, ...boundDone].filter(g => g.some(match));
-      return {
-        visibleGroups,
-        collapsedDoneGroups: [],
-        allDoneGroups: boundDone,
-        shownNodes: visibleGroups.flat(),
-      };
+    const byId = new Map((this.task?.nodes || []).map(n => [n.id, n]));
+    const { children, parents } = TaskStore.buildAdjacency(edges);
+
+    // Clear stale focus if target disappeared.
+    if (this.focusedRootId && !byId.has(this.focusedRootId)) {
+      this.focusedRootId = "";
     }
-    const expandedDone = this.expandAllDone
-      ? boundDone
-      : boundDone.filter(g => this.expandedDoneGroups.has(g[0].id));
-    const collapsedDoneGroups = this.expandAllDone
-      ? []
-      : boundDone.filter(g => !this.expandedDoneGroups.has(g[0].id));
-    const visibleGroups = [...boundActive, ...expandedDone];
+
+    let scopeNodes = [];
+    let rootIds = [];
+    let foldedDoneGroups = [];
+    const focusMode = Boolean(this.focusedRootId);
+
+    if (focusMode) {
+      const fNode = byId.get(this.focusedRootId);
+      const desc = this.getDescendants(this.focusedRootId, edges);
+      const subIds = new Set([this.focusedRootId, ...desc]);
+      // Include direct cross-group parents feeding into the focused subgraph so convergence edges stay visible.
+      const externalParentIds = new Set();
+      for (const sid of subIds) {
+        for (const e of parents.get(sid) || []) {
+          if (!subIds.has(e.from) && byId.has(e.from)) {
+            externalParentIds.add(e.from);
+          }
+        }
+      }
+      const allIds = new Set([...subIds, ...externalParentIds]);
+      scopeNodes = [...allIds].map(id => byId.get(id)).filter(Boolean);
+      rootIds = [this.focusedRootId, ...externalParentIds];
+      if (!fNode) rootIds = [];
+    } else {
+      const match = n => this.matchesFilter(n, filter);
+      if (filter !== "all") {
+        const matchedGroups = [...boundActive, ...boundDone].filter(g => g.some(match));
+        scopeNodes = matchedGroups.flat();
+        rootIds = matchedGroups.map(g => g[0].id);
+      } else {
+        const activeGroups = boundActive;
+        const doneShown = this.hideDone ? [] : boundDone;
+        foldedDoneGroups = this.hideDone ? boundDone : [];
+        const shownGroups = [...activeGroups, ...doneShown];
+        scopeNodes = shownGroups.flat();
+        rootIds = shownGroups.map(g => g[0].id);
+      }
+    }
+
+    const scopeIds = new Set(scopeNodes.map(n => n.id));
+    const scopeEdges = edges.filter(e => scopeIds.has(e.from) && scopeIds.has(e.to));
+    const scopeAdj = TaskStore.buildAdjacency(scopeEdges);
+
+    // Count non-root rejected branches inside scope for the semantic toggle pill.
+    const rootSet = new Set(rootIds);
+    const rejectedBranchCount = scopeNodes.filter(n => !rootSet.has(n.id) && n.status === "rejected").length;
+
+    // Reference-count visibility pass over scopeEdges.
+    const visibleSet = new Set(rootIds.filter(id => scopeIds.has(id)));
+    const collapsed = filter !== "all" ? new Set() : this.collapsedNodes;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const e of scopeEdges) {
+        if (visibleSet.has(e.from) && !collapsed.has(e.from) && !visibleSet.has(e.to)) {
+          visibleSet.add(e.to);
+          changed = true;
+        }
+      }
+    }
+
+    const visibleNodes = scopeNodes.filter(n => visibleSet.has(n.id));
+    const visibleEdges = scopeEdges
+      .filter(e => visibleSet.has(e.from) && visibleSet.has(e.to) && !collapsed.has(e.from))
+      .map(e => ({ ...e, isFoldRef: false }));
+
+    // Compute per-node fold metadata & collapsed-source reference edges to shared convergence nodes.
+    const foldMeta = new Map();
+    const foldRefKeys = new Set();
+    const collapsedSourcesByTarget = new Map();
+
+    for (const node of visibleNodes) {
+      const outs = scopeAdj.children.get(node.id) || [];
+      const hasOutgoing = outs.length > 0;
+      const isCollapsed = hasOutgoing && collapsed.has(node.id);
+      let hiddenIds = new Set();
+      let hasPendingHidden = false;
+
+      if (isCollapsed) {
+        const desc = this.getDescendants(node.id, scopeEdges, scopeIds);
+        hiddenIds = new Set([...desc].filter(id => !visibleSet.has(id)));
+        for (const hid of hiddenIds) {
+          if ((byId.get(hid)?.comments || []).some(c => c.pending)) {
+            hasPendingHidden = true;
+            break;
+          }
+        }
+        // Any visible node reachable from this collapsed node (directly or via hidden nodes) gets a fold-ref edge!
+        const reachableVisible = new Set();
+        const q = [node.id];
+        const visited = new Set([node.id]);
+        while (q.length) {
+          const cur = q.shift();
+          for (const e of scopeAdj.children.get(cur) || []) {
+            if (visibleSet.has(e.to) && e.to !== node.id) {
+              reachableVisible.add(e.to);
+            } else if (!visited.has(e.to)) {
+              visited.add(e.to);
+              q.push(e.to);
+            }
+          }
+        }
+        for (const targetId of reachableVisible) {
+          const key = `${node.id}->${targetId}`;
+          if (!foldRefKeys.has(key)) {
+            foldRefKeys.add(key);
+            visibleEdges.push({ from: node.id, to: targetId, relation: "flow", isFoldRef: true });
+          }
+          if (!collapsedSourcesByTarget.has(targetId)) collapsedSourcesByTarget.set(targetId, []);
+          collapsedSourcesByTarget.get(targetId).push(node.id);
+        }
+      }
+
+      const isDeadCapsule =
+        this.hideRejectedBranches && filter === "all" && !rootSet.has(node.id) && node.status === "rejected";
+
+      foldMeta.set(node.id, {
+        hasOutgoing,
+        isCollapsed,
+        hiddenCount: hiddenIds.size,
+        hasPendingHidden,
+        canFocus: hasOutgoing && (!focusMode || node.id !== this.focusedRootId),
+        isDeadCapsule,
+        collapsedSources: [],
+      });
+    }
+
+    for (const [targetId, sources] of collapsedSourcesByTarget.entries()) {
+      const meta = foldMeta.get(targetId);
+      if (meta) meta.collapsedSources = sources;
+    }
+
     return {
-      visibleGroups,
-      collapsedDoneGroups,
+      focusMode,
+      focusedNode: focusMode ? byId.get(this.focusedRootId) || null : null,
+      rootIds,
+      visibleNodes,
+      visibleEdges,
+      foldMeta,
+      foldedDoneGroups,
       allDoneGroups: boundDone,
-      shownNodes: visibleGroups.flat(),
+      rejectedBranchCount,
     };
   }
 
   getShownNodes(groups = this.getGroups(), filter = this.filter) {
-    return this.getGraphDisplay(groups, filter).shownNodes;
+    return this.getGraphPlan(groups, filter).visibleNodes;
   }
 
   getPoolVisibleNodes(groups = this.getGroups()) {

@@ -183,7 +183,10 @@ export class NodePanelView {
       item.append(badge);
     }
 
-    item.onclick = () => onSelect(node.id);
+    item.onclick = e => {
+      if (e.target.closest("button")) return;
+      onSelect(node.id);
+    };
     item.onkeydown = e => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();

@@ -359,7 +359,7 @@ export class CanvasView {
       this.layout(this.getPlan());
     };
     this.canvasEl.onpointerdown = e => {
-      if (e.target.closest("button, .canvasControls") || e.button !== 0) return;
+      if (e.target.closest("button, [role=button], .node, .canvasControls") || e.button !== 0) return;
       this.canvasEl.setPointerCapture(e.pointerId);
       this.drag = [e.clientX - this.x, e.clientY - this.y];
       this.canvasEl.classList.add("drag");

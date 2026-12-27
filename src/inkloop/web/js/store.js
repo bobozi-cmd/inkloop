@@ -104,18 +104,16 @@ export class TaskStore {
 
   getGroupDeliveryFlags(group) {
     const root = group[0];
-    const activeImpls = group.filter(n => n.kind === "implementation" && n.status !== "rejected");
+    const activeChildren = group.slice(1).filter(n => n.status !== "rejected");
+    const activeImpls = activeChildren.filter(n => n.kind === "implementation");
     const readyToComplete =
       Boolean(TaskStore.isGroupBound(group)) &&
-      root.status !== "done" &&
-      root.status !== "rejected" &&
+      root.status === "active" &&
       activeImpls.length > 0 &&
-      activeImpls.every(n => n.status === "done");
+      activeChildren.every(n => n.status === "done");
     const hasUnfinishedBranches =
       root.status === "done" &&
-      group
-        .slice(1)
-        .some(n => n.status !== "rejected" && (n.status === "blocked" || n.status === "active" || n.status === "todo"));
+      activeChildren.some(n => n.status === "blocked" || n.status === "active" || n.status === "todo");
     return { readyToComplete, hasUnfinishedBranches };
   }
 
@@ -412,6 +410,19 @@ export class TaskStore {
     this.collapsedNodes.delete(rootId);
   }
 
+  expandExternalSource(extId, groups = this.getGroups()) {
+    const extNode = this.getNode(extId);
+    if (!extNode) return { expanded: false, filterReset: false };
+    const extGroup = groups.get(extNode.requirement_id || extNode.id) || [extNode];
+    let filterReset = false;
+    if (this.filter !== "all" && !extGroup.some(n => this.matchesFilter(n))) {
+      this.filter = "all";
+      filterReset = true;
+    }
+    this.expandForNode(extId, groups);
+    return { expanded: true, filterReset };
+  }
+
   revealNode(nodeId, groups = this.getGroups()) {
     const node = this.getNode(nodeId);
     if (!node) return null;
@@ -423,8 +434,7 @@ export class TaskStore {
     }
     this.expandForNode(nodeId, groups);
     this.setActiveView(targetView);
-    this.selectNode(nodeId);
-    return { view: targetView, filterReset };
+    return { view: targetView, filterReset, targetId: nodeId };
   }
 
   getPendingItems(groups = this.getGroups()) {
@@ -641,9 +651,10 @@ export class TaskStore {
     return visible.flat();
   }
 
-  resolveCurrentNode(shown, filter = this.filter) {
+  resolveCurrentNode(shown, filter = this.filter, preferredId = "") {
     const match = n => this.matchesFilter(n, filter);
     return (
+      (preferredId ? shown.find(n => n.id === preferredId) : null) ||
       shown.find(n => n.id === this.selectedId) ||
       shown.find(n => match(n) && n.comments?.some(c => c.pending)) ||
       shown.find(n => match(n) && n.status === "blocked") ||

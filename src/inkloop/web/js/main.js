@@ -166,16 +166,12 @@ export class InkloopApp {
   jumpToNode(nodeId, { scrollToPending = false } = {}) {
     if (!nodeId || !this.store.task) return;
     if (this.store.saving || !this.panel.leaveEditor()) return;
-    const exists = this.store.getNode(nodeId);
-    if (!exists) return;
     const groups = this.store.getGroups();
-    const targetView = this.store.getNodeView(nodeId, groups);
-    if (targetView === "graph" && this.store.filter !== "all" && !this.store.matchesFilter(exists)) {
-      this.store.filter = "all";
+    const revealed = this.store.revealNode(nodeId, groups);
+    if (!revealed) return;
+    if (revealed.filterReset) {
       $("#filter").value = $("#filter").dataset.last = "all";
     }
-    this.store.expandForNode(nodeId, groups);
-    this.store.setActiveView(targetView);
     this._syncViewDom();
     this.store.collapsed = false;
     this.choose(nodeId);
@@ -338,11 +334,13 @@ export class InkloopApp {
     const task = this.store.task;
     if (!task) return;
     const groups = this.store.getGroups();
+    let preferredId = "";
     if (this._pendingDeepLink) {
       const deepId = this._pendingDeepLink;
       this._pendingDeepLink = "";
       const revealed = this.store.revealNode(deepId, groups);
       if (revealed) {
+        preferredId = revealed.targetId;
         if (revealed.filterReset) {
           $("#filter").value = $("#filter").dataset.last = "all";
         }
@@ -374,8 +372,11 @@ export class InkloopApp {
     const poolVisible = this.store.getPoolVisibleNodes(groups);
     const viewNodes = this.store.activeView === "pool" ? poolVisible : graphPlan.visibleNodes;
     const viewFilter = this.store.activeView === "pool" ? "all" : this.store.filter;
-    const current = this.store.resolveCurrentNode(viewNodes, viewFilter);
+    const current = this.store.resolveCurrentNode(viewNodes, viewFilter, preferredId);
     this.choose(current?.id || "");
+    if (preferredId && current?.id === preferredId && this.store.activeView !== "global") {
+      history.replaceState(null, "", "#" + current.id);
+    }
     this.panelEl.hidden = !current || this.store.collapsed;
     $("#reveal").hidden = !current || !this.store.collapsed;
 
@@ -392,11 +393,16 @@ export class InkloopApp {
 
     const toggleDoneBtn = $("#toggleDoneBtn");
     if (this.store.activeView === "graph" && !graphPlan.focusMode && this.store.filter === "all" && graphPlan.allDoneGroups.length) {
+      const doneWarnIds = graphPlan.allDoneGroups
+        .filter(g => this.store.getGroupDeliveryFlags(g).hasUnfinishedBranches)
+        .map(g => g[0].id);
+      const warnText = doneWarnIds.length ? ` · ${doneWarnIds.length} 组含未完成分支` : "";
       toggleDoneBtn.hidden = false;
       toggleDoneBtn.setAttribute("aria-pressed", String(this.store.hideDone));
-      toggleDoneBtn.textContent = this.store.hideDone
-        ? `✓ 收起已完成（${graphPlan.allDoneGroups.length} 组）`
-        : `收起已完成（${graphPlan.allDoneGroups.length} 组）`;
+      toggleDoneBtn.textContent = (this.store.hideDone ? "✓ " : "") + `收起已完成（${graphPlan.allDoneGroups.length} 组${warnText}）`;
+      toggleDoneBtn.title = doneWarnIds.length
+        ? `已完成需求中仍有未完成分支：${doneWarnIds.join(", ")}`
+        : "切换收起或展开已完成交付";
     } else {
       toggleDoneBtn.hidden = true;
     }
@@ -447,12 +453,11 @@ export class InkloopApp {
             this.canvas.resetViewport();
             this.render();
           },
-          onExpandExternal: extIds => {
+          onExpandExternal: extId => {
             if (this.store.saving || !this.panel.leaveEditor()) return;
-            if (extIds.length) {
-              this.store.expandForNode(extIds[0], groups);
-            } else {
-              this.store.setHideDone(false, groups);
+            const res = this.store.expandExternalSource(extId, groups);
+            if (res.filterReset) {
+              $("#filter").value = $("#filter").dataset.last = "all";
             }
             this.canvas.resetViewport();
             this.render();

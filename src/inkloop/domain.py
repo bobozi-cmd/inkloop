@@ -526,17 +526,17 @@ class TaskSnapshot:
 
     def group_delivery_flags(self, group: list) -> tuple:
         root = group[0]
-        active_impls = [n for n in group if n.kind == NodeKind.IMPLEMENTATION and n.status != NodeStatus.REJECTED]
+        active_children = [n for n in group[1:] if n.status != NodeStatus.REJECTED]
+        active_impls = [n for n in active_children if n.kind == NodeKind.IMPLEMENTATION]
         ready_to_complete = (
             root.bound
-            and root.status not in (NodeStatus.DONE, NodeStatus.REJECTED)
+            and root.status == NodeStatus.ACTIVE
             and bool(active_impls)
-            and all(n.status == NodeStatus.DONE for n in active_impls)
+            and all(n.status == NodeStatus.DONE for n in active_children)
         )
         has_unfinished_branches = root.status == NodeStatus.DONE and any(
             n.status in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO)
-            for n in group[1:]
-            if n.status != NodeStatus.REJECTED
+            for n in active_children
         )
         return ready_to_complete, has_unfinished_branches
 

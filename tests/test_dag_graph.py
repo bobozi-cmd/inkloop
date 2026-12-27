@@ -94,7 +94,8 @@ class DagGraphTests(InkloopTestCase):
         self.assertEqual(g03_done["bucket"], "bound_done")
         self.assertNotIn("has_unfinished_branches", g03_done)
 
-        # If a branch is reopened while root stays done, full & brief stay consistent and surface warning flag.
+        # If a branch is reopened while root stays done, full & brief stay consistent and surface warning flag
+        # AND default CLI `show` history summary surfaces the anomalous completed group count + ID.
         self.cli("update", "N-08", "--status", "active")
         self.assertEqual(by_id()["N-03"]["status"], "done")
         brief_warn = json.loads(self.cli("show", "--brief", "--json"))
@@ -102,6 +103,8 @@ class DagGraphTests(InkloopTestCase):
         g03_warn = next(g for g in brief_warn["groups"] if g["id"] == "N-03")
         self.assertEqual(g03_warn["bucket"], "bound_done")
         self.assertTrue(g03_warn["has_unfinished_branches"])
+        warn_text = self.cli("show")
+        self.assertIn("已完成 1 组（其中 1 组仍有未完成分支：N-03）", warn_text)
 
     def test_cycle_detection_edge_commands_and_dag_safe_exclusive_delete(self):
         self.cli("requirement", "DAG 测试")  # N-03
@@ -194,6 +197,50 @@ class DagGraphTests(InkloopTestCase):
         snap_node = next(n for n in json.loads(self.cli("show", "--json"))["nodes"] if n["id"] == staged["id"])
         self.assertEqual(snap_node["parent_id"], staged["parent_id"])
         self.assertEqual(snap_node["parents"], staged["parents"])
+
+    def test_ready_to_complete_respects_blocked_root_or_design_and_serial_vs_parallel_designs(self):
+        # 1. Serial multi-design refinement (R -> A -> B) MUST NOT be labeled parallel in default `show`.
+        self.assertEqual(self.cli("requirement", "串行细化需求"), "N-03")
+        self.assertEqual(self.cli("stage", "N-03", "design", "--parent", "N-03", "--title", "初稿设计 A"), "N-04")
+        self.assertEqual(self.cli("stage", "N-03", "design", "--parent", "N-04", "--title", "细化设计 B"), "N-05")
+        serial_show = self.cli("show")
+        self.assertIn("2 个设计", serial_show)
+        self.assertNotIn("2 个设计（并行）", serial_show)
+
+        # 2. True parallel fork (R2 -> C, R2 -> D) IS labeled parallel in default `show`.
+        self.assertEqual(self.cli("requirement", "并行探索需求"), "N-06")
+        self.assertEqual(self.cli("stage", "N-06", "design", "--parent", "N-06", "--title", "方案 C"), "N-07")
+        self.assertEqual(self.cli("stage", "N-06", "design", "--parent", "N-06", "--title", "方案 D"), "N-08")
+        parallel_show = self.cli("show")
+        self.assertIn("2 个设计（并行）", parallel_show)
+
+        # 3. ready_to_complete requires root active AND all non-rejected designs & impls done.
+        self.cli("bind", "N-03")
+        self.assertEqual(self.cli("stage", "N-03", "implementation", "--status", "done", "--title", "实现"), "N-09")
+        # Append a blocked design and mark root blocked -> NOT ready_to_complete!
+        self.assertEqual(
+            self.cli("stage", "N-03", "design", "--parent", "N-03", "--status", "blocked", "--title", "补充设计"),
+            "N-10",
+        )
+        self.cli("update", "N-03", "--status", "blocked")
+        brief_root_blocked = json.loads(self.cli("show", "--brief", "--json"))
+        g03 = next(g for g in brief_root_blocked["groups"] if g["id"] == "N-03")
+        self.assertFalse(g03.get("ready_to_complete", False))
+        self.assertNotIn("可确认交付", self.cli("show"))
+
+        # Unblock root (active) while design N-10 is still blocked -> still NOT ready_to_complete!
+        self.cli("update", "N-03", "--status", "active")
+        brief_des_blocked = json.loads(self.cli("show", "--brief", "--json"))
+        g03 = next(g for g in brief_des_blocked["groups"] if g["id"] == "N-03")
+        self.assertFalse(g03.get("ready_to_complete", False))
+        self.assertNotIn("可确认交付", self.cli("show"))
+
+        # Finish design N-10 -> now root active and all non-rejected stages done -> ready_to_complete = True!
+        self.cli("update", "N-10", "--status", "done")
+        brief_ready = json.loads(self.cli("show", "--brief", "--json"))
+        g03 = next(g for g in brief_ready["groups"] if g["id"] == "N-03")
+        self.assertTrue(g03.get("ready_to_complete"))
+        self.assertIn("[可确认交付]", self.cli("show"))
 
 
 if __name__ == "__main__":

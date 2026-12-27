@@ -105,15 +105,23 @@ export class PoolView {
       (s, g) => s + g.reduce((ns, n) => ns + n.comments.filter(c => c.pending).length, 0),
       0
     );
+    const warnIds = foldedDoneGroups
+      .filter(g => this.store.getGroupDeliveryFlags(g).hasUnfinishedBranches)
+      .map(g => g[0].id);
     const btn = el("button", "doneAnchorPill");
     btn.type = "button";
     btn.dataset.anchor = "done";
-    btn.title = "点击以原位折叠卡片形式展开已完成交付";
+    btn.title = warnIds.length
+      ? `已完成需求中仍有未完成分支：${warnIds.join(", ")}（点击展开查看）`
+      : "点击以原位折叠卡片形式展开已完成交付";
     btn.append(
       el("span", "doneAnchorChev", "▸"),
       el("strong", "", "已完成交付"),
       el("span", "doneBucketCount", `+${foldedDoneGroups.length} 组 · ${totalNodes} 节点`)
     );
+    if (warnIds.length) {
+      btn.append(el("span", "doneWarnMini", `${warnIds.length} 组含未完成分支`));
+    }
     if (pendingCount) {
       btn.append(el("span", "pendingMini", `${pendingCount} 待回复`));
     }
@@ -210,30 +218,53 @@ export class PoolView {
       ? []
       : group.filter(n => n !== group[0] && n.status === "rejected");
 
-    const flow = el("div", "poolFlow");
     const rootNode = primaryStages[0];
     const designs = primaryStages.slice(1).filter(n => n.kind === "design");
     const impls = primaryStages.slice(1).filter(n => n.kind === "implementation");
     const others = primaryStages.slice(1).filter(n => n.kind !== "design" && n.kind !== "implementation");
-    const stageCols = [rootNode ? [rootNode] : [], designs, impls, others].filter(col => col.length > 0);
+    const isSimpleLinear = designs.length <= 1 && impls.length <= 1 && others.length === 0;
 
-    stageCols.forEach((colNodes, idx) => {
-      if (idx > 0) flow.append(el("span", "poolArrow", "→"));
-      if (colNodes.length === 1) {
-        const card = this.panel.createNodeCard(colNodes[0], true, false, id => this.actions.selectNode(id));
+    if (isSimpleLinear) {
+      const flow = el("div", "poolFlow");
+      const linearStages = [rootNode, ...designs, ...impls].filter(Boolean);
+      linearStages.forEach((node, idx) => {
+        if (idx > 0) flow.append(el("span", "poolArrow", "→"));
+        const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
         card.classList.add("poolCard");
         flow.append(card);
-      } else {
-        const col = el("div", "poolStageCol");
-        for (const node of colNodes) {
+      });
+      wrap.append(flow);
+    } else {
+      // Neutral grouped sections without misleading arrows when a pool group has multiple designs/branches.
+      const board = el("div", "poolStageGroups");
+      if (rootNode) {
+        const rootCard = this.panel.createNodeCard(rootNode, true, false, id => this.actions.selectNode(id));
+        rootCard.classList.add("poolCard");
+        board.append(rootCard);
+      }
+      const sections = [
+        ["设计", designs],
+        ["实现", impls],
+        ["其他", others],
+      ].filter(([, list]) => list.length > 0);
+      for (const [label, list] of sections) {
+        const sec = el("div", "poolStageGroup");
+        sec.append(el("div", "poolStageGroupHead", `${label}（${list.length}）`));
+        const row = el("div", "poolStageGroupRow");
+        for (const node of list) {
           const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
           card.classList.add("poolCard");
-          col.append(card);
+          const ps = Array.isArray(node.parents) && node.parents.length ? node.parents : node.parent_id ? [node.parent_id] : [];
+          if (ps.length) {
+            card.append(el("div", "poolParentHint", `上游：${ps.join(", ")}`));
+          }
+          row.append(card);
         }
-        flow.append(col);
+        sec.append(row);
+        board.append(sec);
       }
-    });
-    wrap.append(flow);
+      wrap.append(board);
+    }
 
     if (oldDesigns.length) {
       const details = el("details", "poolOldDesigns");

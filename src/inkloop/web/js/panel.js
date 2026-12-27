@@ -184,18 +184,19 @@ export class NodePanelView {
     }
 
     if (Array.isArray(fold.hiddenExternalSources) && fold.hiddenExternalSources.length && fold.onExpandExternal) {
-      const extBtn = el(
-        "button",
-        "hiddenExtChip",
-        `← 外部来源已收起（${fold.hiddenExternalSources.join(", ")}）`
-      );
-      extBtn.type = "button";
-      extBtn.title = "点击显示被收起的外部上游节点";
-      extBtn.onclick = e => {
-        e.stopPropagation();
-        fold.onExpandExternal(fold.hiddenExternalSources);
-      };
-      item.append(extBtn);
+      const extRow = el("div", "hiddenExtRow");
+      extRow.append(el("span", "hiddenExtLabel", "← 外部来源已收起"));
+      for (const extId of fold.hiddenExternalSources) {
+        const extBtn = el("button", "hiddenExtChip", extId);
+        extBtn.type = "button";
+        extBtn.title = `点击显示被收起的外部上游节点 ${extId}`;
+        extBtn.onclick = e => {
+          e.stopPropagation();
+          fold.onExpandExternal(extId);
+        };
+        extRow.append(extBtn);
+      }
+      item.append(extRow);
     }
 
     if (fold.hasOutgoing && fold.onToggleFold) {

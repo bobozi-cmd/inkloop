@@ -97,23 +97,30 @@ class TaskFormatter:
             ready, has_unfinished = snap.group_delivery_flags(group)
             extra_stages = [n for n in group[1:] if n.status != NodeStatus.REJECTED]
             id_set = {n.id for n in group}
-            design_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.DESIGN)
+            active_designs = [n for n in extra_stages if n.kind == NodeKind.DESIGN]
+            active_design_ids = {n.id for n in active_designs}
+            design_children_by_parent = {}
+            for edge in snap.edges:
+                if edge.from_id in id_set and edge.to_id in active_design_ids:
+                    design_children_by_parent.setdefault(edge.from_id, set()).add(edge.to_id)
+            has_design_fork = any(len(children) > 1 for children in design_children_by_parent.values())
+            design_cnt = len(active_designs)
             impl_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.IMPLEMENTATION)
             conv_cnt = sum(1 for n in extra_stages if len(n.parents) > 1)
             ext_cnt = sum(1 for e in snap.edges if (e.from_id in id_set) != (e.to_id in id_set))
-            is_parallel_dag = design_cnt > 1 or impl_cnt > 1 or conv_cnt > 0 or ext_cnt > 0
+            is_complex_dag = design_cnt > 1 or impl_cnt > 1 or conv_cnt > 0 or ext_cnt > 0
             stage_tail = ""
             if extra_stages:
-                if is_parallel_dag:
+                if is_complex_dag:
                     summary_parts = []
                     if design_cnt:
-                        summary_parts.append(f"{design_cnt} 设计" + ("（并行）" if design_cnt > 1 else ""))
+                        summary_parts.append(f"{design_cnt} 个设计" + ("（并行）" if has_design_fork else ""))
                     if impl_cnt:
-                        summary_parts.append(f"{impl_cnt} 实现")
+                        summary_parts.append(f"{impl_cnt} 个实现")
                     if conv_cnt:
-                        summary_parts.append(f"{conv_cnt} 汇聚点")
+                        summary_parts.append(f"{conv_cnt} 个汇聚点")
                     if ext_cnt:
-                        summary_parts.append(f"{ext_cnt} 跨需求依赖")
+                        summary_parts.append(f"{ext_cnt} 条跨需求依赖")
                     stage_tail = "（" + " · ".join(summary_parts) + "）"
                 else:
                     parts = [f"{n.id} {n.kind.label}[{n.status.label}]" for n in extra_stages]
@@ -137,7 +144,11 @@ class TaskFormatter:
         if buckets["bound_done"] or buckets["pool_rejected"]:
             history_parts = []
             if buckets["bound_done"]:
-                history_parts.append(f"已完成 {len(buckets['bound_done'])} 组")
+                done_warn = [g[0].id for g in buckets["bound_done"] if snap.group_delivery_flags(g)[1]]
+                done_text = f"已完成 {len(buckets['bound_done'])} 组"
+                if done_warn:
+                    done_text += f"（其中 {len(done_warn)} 组仍有未完成分支：{', '.join(done_warn)}）"
+                history_parts.append(done_text)
             if buckets["pool_rejected"]:
                 history_parts.append(f"已否决 {len(buckets['pool_rejected'])} 组")
             lines.append("\n历史摘要：" + " · ".join(history_parts))

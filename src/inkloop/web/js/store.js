@@ -255,6 +255,21 @@ export class TaskStore {
     }
   }
 
+  revealNode(nodeId, groups = this.getGroups()) {
+    const node = this.getNode(nodeId);
+    if (!node) return null;
+    const targetView = this.getNodeView(nodeId, groups);
+    let filterReset = false;
+    if (targetView === "graph" && this.filter !== "all" && !this.matchesFilter(node)) {
+      this.filter = "all";
+      filterReset = true;
+    }
+    this.expandForNode(nodeId, groups);
+    this.setActiveView(targetView);
+    this.selectNode(nodeId);
+    return { view: targetView, filterReset };
+  }
+
   getPendingItems(groups = this.getGroups()) {
     const buckets = this.classifyGroups(groups);
     const ordered = [

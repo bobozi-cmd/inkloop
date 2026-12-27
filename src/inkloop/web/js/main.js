@@ -330,8 +330,7 @@ export class InkloopApp {
       bind ? "纳入任务失败。" : "移出任务失败。"
     );
     if (result) {
-      this.store.setActiveView(bind ? "graph" : "pool");
-      this._syncViewDom();
+      this._pendingDeepLink = result.id || node.id;
       await this.load();
     }
   }
@@ -352,11 +351,13 @@ export class InkloopApp {
     if (this._pendingDeepLink) {
       const deepId = this._pendingDeepLink;
       this._pendingDeepLink = "";
-      if (this.store.getNode(deepId)) {
-        const targetView = this.store.getNodeView(deepId, groups);
-        this.store.expandForNode(deepId, groups);
-        this.store.setActiveView(targetView);
+      const revealed = this.store.revealNode(deepId, groups);
+      if (revealed) {
+        if (revealed.filterReset) {
+          $("#filter").value = $("#filter").dataset.last = "all";
+        }
         this._syncViewDom();
+        this.canvas.resetViewport();
       }
     }
     const progress = this.store.getBoundProgress(groups);

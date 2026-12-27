@@ -512,4 +512,27 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
   store.expandForNode("N-07", groups);
   assert.equal(store.expandedDoneGroups.has("N-02"), true);
   assert.equal(store.poolRejectedOpen, true);
+
+  // Binding a normal active requirement while graph filter is "blocked" resets the conflicting filter and selects the bound node.
+  const bindStore = new TaskStore({ selectedId: "N-01" });
+  bindStore.filter = "blocked";
+  bindStore.setActiveView("pool");
+  bindStore.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Blocked node", status: "blocked", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-06", title: "Newly bound req", status: "active", kind: "request", requirement_id: "N-06", bound: true, comments: [] },
+      { id: "N-07", title: "Design", status: "done", kind: "design", requirement_id: "N-06", bound: true, comments: [] },
+    ],
+  });
+  const bindGroups = bindStore.getGroups();
+  const revealed = bindStore.revealNode("N-06", bindGroups);
+  assert.deepEqual(revealed, { view: "graph", filterReset: true });
+  assert.equal(bindStore.filter, "all");
+  assert.equal(bindStore.activeView, "graph");
+  const shownAfterBind = bindStore.getGraphDisplay(bindGroups, bindStore.filter).shownNodes;
+  assert.equal(shownAfterBind.some(n => n.id === "N-06"), true);
+  assert.equal(bindStore.resolveCurrentNode(shownAfterBind, bindStore.filter)?.id, "N-06");
 });

@@ -199,13 +199,18 @@ class DagGraphTests(InkloopTestCase):
         self.assertEqual(snap_node["parents"], staged["parents"])
 
     def test_ready_to_complete_respects_blocked_root_or_design_and_serial_vs_parallel_designs(self):
-        # 1. Serial multi-design refinement (R -> A -> B) MUST NOT be labeled parallel in default `show`.
+        # 1. Serial multi-design refinement (R -> A -> B) MUST NOT be labeled parallel in default `show`,
+        # even after adding a shortcut edge `R -> B (depends)` because A is still an ancestor of B.
         self.assertEqual(self.cli("requirement", "串行细化需求"), "N-03")
         self.assertEqual(self.cli("stage", "N-03", "design", "--parent", "N-03", "--title", "初稿设计 A"), "N-04")
         self.assertEqual(self.cli("stage", "N-03", "design", "--parent", "N-04", "--title", "细化设计 B"), "N-05")
         serial_show = self.cli("show")
         self.assertIn("2 个设计", serial_show)
         self.assertNotIn("2 个设计（并行）", serial_show)
+        self.cli("edge", "add", "N-03", "N-05", "--relation", "depends")
+        shortcut_show = self.cli("show")
+        self.assertIn("2 个设计", shortcut_show)
+        self.assertNotIn("2 个设计（并行）", shortcut_show)
 
         # 2. True parallel fork (R2 -> C, R2 -> D) IS labeled parallel in default `show`.
         self.assertEqual(self.cli("requirement", "并行探索需求"), "N-06")
@@ -241,6 +246,25 @@ class DagGraphTests(InkloopTestCase):
         g03 = next(g for g in brief_ready["groups"] if g["id"] == "N-03")
         self.assertTrue(g03.get("ready_to_complete"))
         self.assertIn("[可确认交付]", self.cli("show"))
+
+        # 4. Non-linear R -> D, R -> I fork AND edge-removed R, D MUST NOT print fake `→` chain arrows.
+        self.assertEqual(self.cli("requirement", "同父分叉需求"), "N-11")
+        self.assertEqual(self.cli("stage", "N-11", "design", "--title", "设计 D"), "N-12")
+        self.cli("bind", "N-11")
+        self.assertEqual(self.cli("stage", "N-11", "implementation", "--parent", "N-11", "--title", "实现 I"), "N-13")
+        fork_show = self.cli("show")
+        fork_line = next(line for line in fork_show.splitlines() if "N-11" in line)
+        self.assertIn("（1 个设计 · 1 个实现）", fork_line)
+        self.assertNotIn("→ N-12", fork_line)
+        self.assertNotIn("→ N-13", fork_line)
+
+        self.assertEqual(self.cli("requirement", "断边独立需求"), "N-14")
+        self.assertEqual(self.cli("stage", "N-14", "design", "--title", "断边设计"), "N-15")
+        self.cli("edge", "remove", "N-14", "N-15")
+        detached_show = self.cli("show")
+        detached_line = next(line for line in detached_show.splitlines() if "N-14" in line)
+        self.assertIn("（1 个设计）", detached_line)
+        self.assertNotIn("→ N-15", detached_line)
 
 
 if __name__ == "__main__":

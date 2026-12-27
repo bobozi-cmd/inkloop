@@ -453,11 +453,17 @@ export class InkloopApp {
             this.canvas.resetViewport();
             this.render();
           },
-          onExpandExternal: extId => {
+          onExpandExternal: (extId, anchorNodeId) => {
             if (this.store.saving || !this.panel.leaveEditor()) return;
-            const res = this.store.expandExternalSource(extId, groups);
+            const res = this.store.expandExternalSource(extId, groups, anchorNodeId);
             if (res.filterReset) {
               $("#filter").value = $("#filter").dataset.last = "all";
+            }
+            if (res.navigatedToPool) {
+              this._syncViewDom();
+              this.store.collapsed = false;
+              this.choose(res.targetId);
+              if (res.targetId) history.replaceState(null, "", "#" + res.targetId);
             }
             this.canvas.resetViewport();
             this.render();

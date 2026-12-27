@@ -222,11 +222,15 @@ export class PoolView {
     const designs = primaryStages.slice(1).filter(n => n.kind === "design");
     const impls = primaryStages.slice(1).filter(n => n.kind === "implementation");
     const others = primaryStages.slice(1).filter(n => n.kind !== "design" && n.kind !== "implementation");
-    const isSimpleLinear = designs.length <= 1 && impls.length <= 1 && others.length === 0;
+    const linearStages = [rootNode, ...designs, ...impls].filter(Boolean);
+    const isSimpleLinear =
+      designs.length <= 1 &&
+      impls.length <= 1 &&
+      others.length === 0 &&
+      TaskStore.isExactLinearChain(linearStages, this.store.getEdges());
 
     if (isSimpleLinear) {
       const flow = el("div", "poolFlow");
-      const linearStages = [rootNode, ...designs, ...impls].filter(Boolean);
       linearStages.forEach((node, idx) => {
         if (idx > 0) flow.append(el("span", "poolArrow", "→"));
         const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));

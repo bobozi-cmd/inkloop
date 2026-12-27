@@ -185,14 +185,23 @@ export class NodePanelView {
 
     if (Array.isArray(fold.hiddenExternalSources) && fold.hiddenExternalSources.length && fold.onExpandExternal) {
       const extRow = el("div", "hiddenExtRow");
-      extRow.append(el("span", "hiddenExtLabel", "← 外部来源已收起"));
-      for (const extId of fold.hiddenExternalSources) {
-        const extBtn = el("button", "hiddenExtChip", extId);
+      const extEntries = fold.hiddenExternalSources.map(extId => ({
+        id: extId,
+        isPool: this.store.getNodeView(extId) === "pool",
+      }));
+      const allPool = extEntries.every(e => e.isPool);
+      const anyPool = extEntries.some(e => e.isPool);
+      const labelText = allPool ? "← 需求池上游" : anyPool ? "← 外部来源" : "← 外部来源已收起";
+      extRow.append(el("span", "hiddenExtLabel", labelText));
+      for (const entry of extEntries) {
+        const extBtn = el("button", "hiddenExtChip", entry.isPool ? `${entry.id} · 需求池 ↗` : entry.id);
         extBtn.type = "button";
-        extBtn.title = `点击显示被收起的外部上游节点 ${extId}`;
+        extBtn.title = entry.isPool
+          ? `外部上游 ${entry.id} 位于需求池，点击前往需求池查看`
+          : `点击在任务图展开外部上游节点 ${entry.id}`;
         extBtn.onclick = e => {
           e.stopPropagation();
-          fold.onExpandExternal(extId);
+          fold.onExpandExternal(entry.id, node.id);
         };
         extRow.append(extBtn);
       }

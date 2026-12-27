@@ -410,9 +410,31 @@ export class TaskStore {
     this.collapsedNodes.delete(rootId);
   }
 
-  expandExternalSource(extId, groups = this.getGroups()) {
+  static isExactLinearChain(nodes, edges) {
+    if (!Array.isArray(nodes) || nodes.length <= 1) return true;
+    const idSet = new Set(nodes.map(n => n.id));
+    const internal = (edges || []).filter(e => idSet.has(e.from) && idSet.has(e.to));
+    if (internal.length !== nodes.length - 1) return false;
+    const pairSet = new Set(internal.map(e => `${e.from}->${e.to}`));
+    for (let i = 1; i < nodes.length; i++) {
+      if (!pairSet.has(`${nodes[i - 1].id}->${nodes[i].id}`)) return false;
+    }
+    return true;
+  }
+
+  expandExternalSource(extId, groups = this.getGroups(), anchorNodeId = this.selectedId) {
     const extNode = this.getNode(extId);
-    if (!extNode) return { expanded: false, filterReset: false };
+    if (!extNode) return { expanded: false, filterReset: false, navigatedToPool: false, targetId: "" };
+    const extView = this.getNodeView(extId, groups);
+    if (extView === "pool") {
+      const revealed = this.revealNode(extId, groups);
+      return {
+        expanded: Boolean(revealed),
+        filterReset: false,
+        navigatedToPool: Boolean(revealed),
+        targetId: revealed?.targetId || "",
+      };
+    }
     const extGroup = groups.get(extNode.requirement_id || extNode.id) || [extNode];
     let filterReset = false;
     if (this.filter !== "all" && !extGroup.some(n => this.matchesFilter(n))) {
@@ -420,7 +442,12 @@ export class TaskStore {
       filterReset = true;
     }
     this.expandForNode(extId, groups);
-    return { expanded: true, filterReset };
+    for (const keepId of new Set([anchorNodeId, this.selectedId].filter(Boolean))) {
+      if (this.getNode(keepId) && this.getNodeView(keepId, groups) === "graph") {
+        this.expandForNode(keepId, groups);
+      }
+    }
+    return { expanded: true, filterReset, navigatedToPool: false, targetId: "" };
   }
 
   revealNode(nodeId, groups = this.getGroups()) {

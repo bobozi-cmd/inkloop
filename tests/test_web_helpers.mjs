@@ -756,14 +756,91 @@ test("TaskStore rescues convergence node whose only remaining parent is in a hid
   const pendingPlan = extStore.getGraphPlan(extGroups, extStore.filter);
   assert.equal(pendingPlan.visibleNodes.some(n => n.id === "N-04"), true);
   assert.deepEqual(pendingPlan.foldMeta.get("N-04").hiddenExternalSources, ["N-01", "N-02"]);
-  const expRes = extStore.expandExternalSource("N-02", extGroups);
-  assert.deepEqual(expRes, { expanded: true, filterReset: true });
+  const expRes = extStore.expandExternalSource("N-02", extGroups, "N-04");
+  assert.deepEqual(expRes, { expanded: true, filterReset: true, navigatedToPool: false, targetId: "" });
   assert.equal(extStore.filter, "all");
   assert.equal(extStore.selectedId, "N-04");
   assert.equal(extStore.getDraft("N-04"), "M 的未发送草稿");
   const afterExtPlan = extStore.getGraphPlan(extGroups, extStore.filter);
   assert.equal(afterExtPlan.visibleNodes.some(n => n.id === "N-02"), true);
   assert.equal(afterExtPlan.visibleNodes.some(n => n.id === "N-04"), true);
+
+  // Reverse combination: M belongs to a DONE group (hideDone=true) with pending comment, while external X is ACTIVE without pending.
+  // Clicking X under `pending` filter MUST keep M visible, selected, and preserve M's draft after filter resets!
+  const revStore = new TaskStore({ selectedId: "N-04" });
+  revStore.filter = "pending";
+  revStore.saveDraft("N-04", "已完成组 M 的草稿");
+  revStore.setTask({
+    title: "Rev",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Active X", status: "active", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Done req", status: "done", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-03", title: "Done des", status: "done", kind: "design", requirement_id: "N-02", bound: true, comments: [] },
+      {
+        id: "N-04",
+        title: "Done M",
+        status: "done",
+        kind: "implementation",
+        requirement_id: "N-02",
+        bound: true,
+        comments: [{ id: "C-01", body: "pending on done M", pending: true, resolved: false }],
+      },
+      { id: "N-05", title: "Pool X", status: "todo", kind: "request", requirement_id: "N-05", bound: false, comments: [] },
+    ],
+    edges: [
+      { from: "N-02", to: "N-03", relation: "flow" },
+      { from: "N-03", to: "N-04", relation: "flow" },
+      { from: "N-01", to: "N-04", relation: "depends" },
+      { from: "N-05", to: "N-04", relation: "depends" },
+    ],
+  });
+  const revGroups = revStore.getGroups();
+  assert.equal(revStore.hideDone, true);
+  const revPendingPlan = revStore.getGraphPlan(revGroups, revStore.filter);
+  assert.deepEqual(revPendingPlan.foldMeta.get("N-04").hiddenExternalSources, ["N-01", "N-05"]);
+  const revRes = revStore.expandExternalSource("N-01", revGroups, "N-04");
+  assert.deepEqual(revRes, { expanded: true, filterReset: true, navigatedToPool: false, targetId: "" });
+  assert.equal(revStore.hideDone, false);
+  const revAfterPlan = revStore.getGraphPlan(revGroups, revStore.filter);
+  assert.equal(revAfterPlan.visibleNodes.some(n => n.id === "N-01"), true);
+  assert.equal(revAfterPlan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.equal(revStore.resolveCurrentNode(revAfterPlan.visibleNodes, revStore.filter)?.id, "N-04");
+  assert.equal(revStore.getDraft("N-04"), "已完成组 M 的草稿");
+
+  // Pool external source N-05 navigates cleanly to pool view and hands off selection to choose() so M's draft is preserved.
+  const poolExtRes = revStore.expandExternalSource("N-05", revGroups, "N-04");
+  assert.deepEqual(poolExtRes, { expanded: true, filterReset: false, navigatedToPool: true, targetId: "N-05" });
+  assert.equal(revStore.activeView, "pool");
+  assert.equal(revStore.selectedId, "N-04");
+  assert.equal(revStore.getPoolVisibleNodes(revGroups).some(n => n.id === "N-05"), true);
+
+  // TaskStore.isExactLinearChain only returns true when edges match the exact stage sequence.
+  const chainNodes = [{ id: "N-01" }, { id: "N-02" }, { id: "N-03" }];
+  assert.equal(
+    TaskStore.isExactLinearChain(chainNodes, [
+      { from: "N-01", to: "N-02" },
+      { from: "N-02", to: "N-03" },
+    ]),
+    true
+  );
+  assert.equal(
+    TaskStore.isExactLinearChain(chainNodes, [
+      { from: "N-01", to: "N-02" },
+      { from: "N-01", to: "N-03" },
+    ]),
+    false
+  );
+  assert.equal(TaskStore.isExactLinearChain([{ id: "N-01" }, { id: "N-02" }], []), false);
+  assert.equal(
+    TaskStore.isExactLinearChain(chainNodes, [
+      { from: "N-01", to: "N-02" },
+      { from: "N-02", to: "N-03" },
+      { from: "N-01", to: "N-03" },
+    ]),
+    false
+  );
 });
 
 test("rejectedLabel and extractConclusionSummary distinguish dead-end stages cleanly", () => {

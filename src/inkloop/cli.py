@@ -97,24 +97,55 @@ class TaskFormatter:
             ready, has_unfinished = snap.group_delivery_flags(group)
             extra_stages = [n for n in group[1:] if n.status != NodeStatus.REJECTED]
             id_set = {n.id for n in group}
+            active_chain = [root, *extra_stages]
+            active_ids = {n.id for n in active_chain}
+            internal_edges = [e for e in snap.edges if e.from_id in active_ids and e.to_id in active_ids]
+            internal_pairs = {(e.from_id, e.to_id) for e in internal_edges}
+            adj = {}
+            for edge in internal_edges:
+                adj.setdefault(edge.from_id, set()).add(edge.to_id)
+
+            def reachable_from(start_id: str) -> set:
+                seen = set()
+                stack = list(adj.get(start_id, ()))
+                while stack:
+                    cur = stack.pop()
+                    if cur not in seen:
+                        seen.add(cur)
+                        stack.extend(adj.get(cur, ()))
+                return seen
+
             active_designs = [n for n in extra_stages if n.kind == NodeKind.DESIGN]
-            active_design_ids = {n.id for n in active_designs}
-            design_children_by_parent = {}
-            for edge in snap.edges:
-                if edge.from_id in id_set and edge.to_id in active_design_ids:
-                    design_children_by_parent.setdefault(edge.from_id, set()).add(edge.to_id)
-            has_design_fork = any(len(children) > 1 for children in design_children_by_parent.values())
+            reach_map = {nid: reachable_from(nid) for nid in active_ids}
+            has_parallel_designs = False
+            for idx_a, des_a in enumerate(active_designs):
+                for des_b in active_designs[idx_a + 1 :]:
+                    # Confirmed parallel designs: mutually unreachable AND share a common ancestor in the group.
+                    if des_b.id not in reach_map[des_a.id] and des_a.id not in reach_map[des_b.id]:
+                        if any(des_a.id in reach_map[anc] and des_b.id in reach_map[anc] for anc in active_ids):
+                            has_parallel_designs = True
+                            break
+                if has_parallel_designs:
+                    break
+
             design_cnt = len(active_designs)
             impl_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.IMPLEMENTATION)
             conv_cnt = sum(1 for n in extra_stages if len(n.parents) > 1)
             ext_cnt = sum(1 for e in snap.edges if (e.from_id in id_set) != (e.to_id in id_set))
-            is_complex_dag = design_cnt > 1 or impl_cnt > 1 or conv_cnt > 0 or ext_cnt > 0
+            is_exact_linear = (
+                design_cnt <= 1
+                and impl_cnt <= 1
+                and conv_cnt == 0
+                and ext_cnt == 0
+                and len(internal_edges) == len(active_chain) - 1
+                and all((active_chain[i - 1].id, active_chain[i].id) in internal_pairs for i in range(1, len(active_chain)))
+            )
             stage_tail = ""
             if extra_stages:
-                if is_complex_dag:
+                if not is_exact_linear:
                     summary_parts = []
                     if design_cnt:
-                        summary_parts.append(f"{design_cnt} 个设计" + ("（并行）" if has_design_fork else ""))
+                        summary_parts.append(f"{design_cnt} 个设计" + ("（并行）" if has_parallel_designs else ""))
                     if impl_cnt:
                         summary_parts.append(f"{impl_cnt} 个实现")
                     if conv_cnt:

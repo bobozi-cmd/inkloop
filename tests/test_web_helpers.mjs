@@ -429,3 +429,87 @@ test("ApiClient.artifactUrl builds query params for revision previews and downlo
   );
   assert.equal(ApiClient.artifactUrl("A-01", "raw", { download: true }), "/api/artifacts/A-01/raw?download=1");
 });
+
+test("TaskStore classifies graph/pool buckets, folds completed groups, and surfaces cross-view pending items", () => {
+  const store = new TaskStore();
+  store.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Done plain", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Done req", status: "done", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-03", title: "Done des", status: "done", kind: "design", requirement_id: "N-02", bound: true, comments: [] },
+      {
+        id: "N-04",
+        title: "Done imp",
+        status: "done",
+        kind: "implementation",
+        requirement_id: "N-02",
+        bound: true,
+        comments: [{ id: "C-01", body: "post-merge question", pending: true, resolved: false }],
+      },
+      { id: "N-05", title: "Active req", status: "active", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-06", title: "Pool idea", status: "todo", kind: "request", requirement_id: "N-06", bound: false, comments: [] },
+      {
+        id: "N-07",
+        title: "Rejected idea",
+        status: "rejected",
+        kind: "request",
+        requirement_id: "N-07",
+        bound: false,
+        comments: [{ id: "C-02", body: "review comment", pending: true, resolved: false }],
+      },
+    ],
+  });
+
+  // Supports all 3 views: graph, pool, global.
+  assert.equal(store.setActiveView("pool"), true);
+  assert.equal(store.activeView, "pool");
+  assert.equal(store.setActiveView("global"), true);
+  assert.equal(store.setActiveView("graph"), true);
+
+  const groups = store.getGroups();
+  const buckets = store.classifyGroups(groups);
+  assert.deepEqual(buckets.boundActive.map(g => g[0].id), ["N-05"]);
+  assert.deepEqual(buckets.boundDone.map(g => g[0].id), ["N-02", "N-01"]);
+  assert.deepEqual(buckets.poolOpen.map(g => g[0].id), ["N-06"]);
+  assert.deepEqual(buckets.poolRejected.map(g => g[0].id), ["N-07"]);
+  assert.deepEqual(store.getBoundProgress(groups), { done: 2, total: 3 });
+
+  // By default graph shows only boundActive and folds boundDone; unbound requirements stay in pool.
+  const folded = store.getGraphDisplay(groups, "all");
+  assert.deepEqual(folded.shownNodes.map(n => n.id), ["N-05"]);
+  assert.deepEqual(folded.collapsedDoneGroups.map(g => g[0].id), ["N-02", "N-01"]);
+
+  // Expanding a single done group reveals only that chain on the graph.
+  assert.equal(store.toggleDoneGroup("N-02"), true);
+  assert.deepEqual(store.getGraphDisplay(groups, "all").shownNodes.map(n => n.id), ["N-05", "N-02", "N-03", "N-04"]);
+
+  // expandAllDone reveals all bound done groups; setExpandAllDone(false) collapses everything back.
+  store.setExpandAllDone(true);
+  assert.deepEqual(store.getGraphDisplay(groups, "all").collapsedDoneGroups, []);
+  store.setExpandAllDone(false);
+  assert.equal(store.getGraphDisplay(groups, "all").collapsedDoneGroups.length, 2);
+
+  // Pool defaults to open ideas only; rejected ideas hidden until opened.
+  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06"]);
+  assert.equal(store.togglePoolRejected(), true);
+  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06", "N-07"]);
+
+  // Cross-view pending items surface comments from BOTH completed and rejected nodes.
+  const pending = store.getPendingItems(groups);
+  assert.deepEqual(pending.map(p => [p.node.id, p.view, p.bucket]), [
+    ["N-04", "graph", "bound_done"],
+    ["N-07", "pool", "pool_rejected"],
+  ]);
+
+  // expandForNode automatically expands collapsed buckets for deep links and pending jumps.
+  store.poolRejectedOpen = false;
+  assert.equal(store.getNodeView("N-04", groups), "graph");
+  assert.equal(store.getNodeView("N-07", groups), "pool");
+  store.expandForNode("N-04", groups);
+  store.expandForNode("N-07", groups);
+  assert.equal(store.expandedDoneGroups.has("N-02"), true);
+  assert.equal(store.poolRejectedOpen, true);
+});

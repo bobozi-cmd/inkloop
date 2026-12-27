@@ -87,6 +87,15 @@ export class CanvasView {
 
     const layoutRow = (id, cols, originX, originY, colWidth, gutter) => {
       const picked = id === selectedGroup;
+      const isBucket = cols[0][0]?.dataset.bucket === "done";
+      if (isBucket) {
+        const bucketCard = cols[0][0];
+        const bucketWidth = compact ? Math.max(220, colWidth) : Math.min(400, Math.max(320, colWidth * 1.48));
+        bucketCard.style.width = bucketWidth + "px";
+        CanvasView._place(bucketCard, originX, originY);
+        const bh = bucketCard.offsetHeight;
+        return { height: bh, rootMid: originY + bh / 2 };
+      }
       for (const col of cols) for (const card of col) card.style.width = colWidth + "px";
       if (compact) {
         let yCur = originY;
@@ -162,21 +171,33 @@ export class CanvasView {
       const cardWidth = compact ? baseWidth - 44 : hasBoundStages ? 232 : Math.min(278, baseWidth * 0.4);
       const treeGap = compact ? 26 : hasBoundStages ? 76 : Math.max(64, baseWidth - rootWidth - cardWidth);
       const treeLeft = compact ? 26 : rootWidth + treeGap;
-      const boundWidth = compact ? baseWidth : treeLeft + boundCols * cardWidth + (boundCols - 1) * gutter;
+      const hasBucket = boundRows.some(([, cols]) => cols[0][0]?.dataset.bucket === "done");
+      const bucketWidth = compact ? Math.max(220, cardWidth) : Math.min(400, Math.max(320, cardWidth * 1.48));
+      const rightSpan = Math.max(
+        boundCols * cardWidth + (boundCols - 1) * gutter,
+        hasBucket ? bucketWidth : 0
+      );
+      const boundWidth = compact ? baseWidth : treeLeft + rightSpan;
       stageWidth = Math.max(stageWidth, boundWidth);
       this.rootEl.style.width = rootWidth + "px";
       const rh = this.rootEl.offsetHeight;
       const rowTops = [];
       let colHeight = 0;
       for (const [id, cols] of boundRows) {
-        for (const col of cols) for (const card of col) card.style.width = cardWidth + "px";
+        const isBucket = cols[0][0]?.dataset.bucket === "done";
         let hRow;
-        if (compact) {
-          const ordered = [...cols[0], ...cols[1], ...cols[2]];
-          hRow = ordered.reduce((s, c) => s + c.offsetHeight + gutter, -gutter);
+        if (isBucket) {
+          cols[0][0].style.width = bucketWidth + "px";
+          hRow = cols[0][0].offsetHeight;
         } else {
-          const ch = cols.map(col => (col.length ? col.reduce((s, c) => s + c.offsetHeight + stackGap, -stackGap) : 0));
-          hRow = Math.max(...ch, 0);
+          for (const col of cols) for (const card of col) card.style.width = cardWidth + "px";
+          if (compact) {
+            const ordered = [...cols[0], ...cols[1], ...cols[2]];
+            hRow = ordered.reduce((s, c) => s + c.offsetHeight + gutter, -gutter);
+          } else {
+            const ch = cols.map(col => (col.length ? col.reduce((s, c) => s + c.offsetHeight + stackGap, -stackGap) : 0));
+            hRow = Math.max(...ch, 0);
+          }
         }
         rowTops.push({ id, cols, height: hRow });
         colHeight += hRow + gap;
@@ -227,7 +248,7 @@ export class CanvasView {
       this.layout(this.getTask());
     };
     this.canvasEl.onpointerdown = e => {
-      if (e.target.closest("button") || e.button !== 0) return;
+      if (e.target.closest("button, .doneBucketList") || e.button !== 0) return;
       this.canvasEl.setPointerCapture(e.pointerId);
       this.drag = [e.clientX - this.x, e.clientY - this.y];
       this.canvasEl.classList.add("drag");

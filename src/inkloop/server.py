@@ -19,6 +19,7 @@ ASSETS = {
     "/js/api.js": ("js/api.js", "text/javascript"),
     "/js/store.js": ("js/store.js", "text/javascript"),
     "/js/canvas.js": ("js/canvas.js", "text/javascript"),
+    "/js/pool-view.js": ("js/pool-view.js", "text/javascript"),
     "/js/global-view.js": ("js/global-view.js", "text/javascript"),
     "/js/panel.js": ("js/panel.js", "text/javascript"),
     "/js/dialogs.js": ("js/dialogs.js", "text/javascript"),

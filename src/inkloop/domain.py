@@ -313,7 +313,7 @@ class Artifact:
             raise ValidationError("请使用项目内的相对路径")
         return rel.as_posix()
 
-    def to_dict(self) -> dict:
+    def to_summary_dict(self) -> dict:
         if not self.is_global:
             return {"id": self.id, "location": self.location}
         return {
@@ -326,9 +326,15 @@ class Artifact:
             "stale_reason": self.stale_reason,
             "updated_at": self.updated_at,
             "updated_by_node": self.updated_by_node,
-            "revision": self.revision,
-            "revisions": [rev.to_dict() for rev in self.revisions],
         }
+
+    def to_dict(self) -> dict:
+        if not self.is_global:
+            return {"id": self.id, "location": self.location}
+        data = self.to_summary_dict()
+        data["revision"] = self.revision
+        data["revisions"] = [rev.to_dict() for rev in self.revisions]
+        return data
 
 
 @dataclass
@@ -414,6 +420,35 @@ class Node:
         }
 
 
+_STAGE_ORDER = {
+    NodeKind.NODE: 0,
+    NodeKind.REQUEST: 1,
+    NodeKind.DESIGN: 2,
+    NodeKind.IMPLEMENTATION: 3,
+}
+_ACTIVE_STATUS_ORDER = {
+    NodeStatus.BLOCKED: 0,
+    NodeStatus.ACTIVE: 1,
+    NodeStatus.TODO: 2,
+    NodeStatus.DONE: 3,
+    NodeStatus.REJECTED: 4,
+}
+
+
+def _node_num(node_id: str) -> int:
+    try:
+        return EntityRef.parse(node_id, "N").number
+    except ValidationError:
+        return 0
+
+
+def _excerpt(text: str, limit: int = 80) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1].rstrip() + "…"
+
+
 @dataclass
 class TaskSnapshot:
     title: str
@@ -425,6 +460,171 @@ class TaskSnapshot:
     @property
     def stale_artifacts(self) -> list:
         return [item.id for item in self.artifacts if item.is_stale]
+
+    def grouped_nodes(self) -> dict:
+        groups = {}
+        for node in self.nodes:
+            key = node.requirement_id or node.id
+            groups.setdefault(key, []).append(node)
+        for group in groups.values():
+            group.sort(
+                key=lambda n: (
+                    _STAGE_ORDER.get(n.kind, 9),
+                    1 if n.status == NodeStatus.REJECTED else 0,
+                    n.id,
+                )
+            )
+        return groups
+
+    @staticmethod
+    def group_effective_node(group: list) -> Node:
+        impl = next(
+            (n for n in group if n.kind == NodeKind.IMPLEMENTATION and n.status != NodeStatus.REJECTED),
+            None,
+        )
+        return impl or group[0]
+
+    @classmethod
+    def group_bucket(cls, group: list) -> str:
+        root = group[0]
+        if root.status == NodeStatus.REJECTED:
+            return "pool_rejected"
+        if not root.bound:
+            return "pool_open"
+        effective = cls.group_effective_node(group)
+        has_unfinished_stage = any(
+            n.status in (NodeStatus.BLOCKED, NodeStatus.ACTIVE, NodeStatus.TODO)
+            for n in group
+            if n.status != NodeStatus.REJECTED
+        )
+        if effective.status == NodeStatus.DONE and not has_unfinished_stage:
+            return "bound_done"
+        return "bound_active"
+
+    def bound_progress(self, groups: Optional[dict] = None) -> dict:
+        groups = self.grouped_nodes() if groups is None else groups
+        bound = [g for g in groups.values() if g[0].bound and g[0].status != NodeStatus.REJECTED]
+        done = sum(1 for g in bound if self.group_effective_node(g).status == NodeStatus.DONE)
+        return {"done": done, "total": len(bound)}
+
+    def classify_groups(self, groups: Optional[dict] = None) -> dict:
+        groups = self.grouped_nodes() if groups is None else groups
+        buckets = {
+            "bound_active": [],
+            "pool_open": [],
+            "bound_done": [],
+            "pool_rejected": [],
+        }
+        for group in groups.values():
+            buckets[self.group_bucket(group)].append(group)
+
+        def active_key(g):
+            eff = self.group_effective_node(g)
+            # If effective node is done but another stage is unfinished, surface by highest urgency stage.
+            stage_pri = min(
+                (_ACTIVE_STATUS_ORDER.get(n.status, 9) for n in g if n.status != NodeStatus.REJECTED),
+                default=_ACTIVE_STATUS_ORDER.get(eff.status, 9),
+            )
+            return (min(_ACTIVE_STATUS_ORDER.get(eff.status, 9), stage_pri), -_node_num(g[0].id))
+
+        buckets["bound_active"].sort(key=active_key)
+        buckets["pool_open"].sort(key=active_key)
+        buckets["bound_done"].sort(key=lambda g: -_node_num(g[0].id))
+        buckets["pool_rejected"].sort(key=lambda g: -_node_num(g[0].id))
+        return buckets
+
+    def to_brief_dict(self) -> dict:
+        groups = self.grouped_nodes()
+        buckets = self.classify_groups(groups)
+        progress = self.bound_progress(groups)
+        group_entries = []
+        pending_comments = []
+
+        for bucket_name in ("bound_active", "pool_open", "bound_done", "pool_rejected"):
+            is_active_bucket = bucket_name in ("bound_active", "pool_open")
+            for group in buckets[bucket_name]:
+                root = group[0]
+                effective = self.group_effective_node(group)
+                open_count = sum(1 for n in group for c in n.comments if not c.resolved)
+                pending_count = sum(1 for n in group for c in n.comments if c.is_pending)
+                entry = {
+                    "id": root.id,
+                    "title": root.title,
+                    "bucket": bucket_name,
+                    "bound": root.bound,
+                    "status": effective.status.value,
+                    "node_count": len(group),
+                    "open_count": open_count,
+                    "pending_count": pending_count,
+                }
+                if is_active_bucket:
+                    entry["excerpt"] = _excerpt(root.body, 80)
+                    entry["stages"] = [
+                        {
+                            "id": n.id,
+                            "kind": n.kind.value,
+                            "status": n.status.value,
+                            "title": n.title,
+                            "open_count": sum(1 for c in n.comments if not c.resolved),
+                            "pending_count": sum(1 for c in n.comments if c.is_pending),
+                            "artifact_count": len(n.artifacts),
+                        }
+                        for n in group
+                    ]
+                group_entries.append(entry)
+
+                for n in group:
+                    for c in n.comments:
+                        if c.is_pending:
+                            pending_comments.append(
+                                {
+                                    "id": c.id,
+                                    "node_id": n.id,
+                                    "group_id": root.id,
+                                    "bucket": bucket_name,
+                                    "node_status": n.status.value,
+                                    "body": c.body,
+                                    "created": c.created,
+                                    "edited": c.edited,
+                                    "reply_count": len(c.replies),
+                                }
+                            )
+
+        return {
+            "view": "brief",
+            "title": self.title,
+            "goal": self.goal,
+            "progress": progress,
+            "artifacts": [artifact.to_summary_dict() for artifact in self.artifacts],
+            "stale_artifacts": self.stale_artifacts,
+            "pending": list(self.pending),
+            "groups": group_entries,
+            "pending_comments": pending_comments,
+        }
+
+    def resolve_chain(self, node_ref: str) -> tuple:
+        EntityRef.parse(node_ref, "N")
+        target = next((n for n in self.nodes if n.id == node_ref), None)
+        if target is None:
+            raise NotFoundError(f"节点 {node_ref} 不存在")
+        groups = self.grouped_nodes()
+        group_id = target.requirement_id or target.id
+        group = groups[group_id]
+        return group_id, target, group
+
+    def to_chain_dict(self, node_ref: str) -> dict:
+        group_id, target, group = self.resolve_chain(node_ref)
+        return {
+            "view": "chain",
+            "title": self.title,
+            "group_id": group_id,
+            "target_id": target.id,
+            "bound": group[0].bound,
+            "artifacts": [artifact.to_summary_dict() for artifact in self.artifacts],
+            "stale_artifacts": self.stale_artifacts,
+            "pending": [c.id for n in group for c in n.comments if c.is_pending],
+            "nodes": [n.to_dict() for n in group],
+        }
 
     def to_dict(self) -> dict:
         return {

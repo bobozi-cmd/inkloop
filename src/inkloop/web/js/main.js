@@ -4,6 +4,7 @@ import { DialogManager } from "./dialogs.js";
 import { GlobalInfoView } from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, NodePanelView, el, shortcuts } from "./panel.js";
+import { PoolView } from "./pool-view.js";
 import { TaskStore } from "./store.js";
 import { FileViewerDialog, TextEditorDialog } from "./viewer.js";
 
@@ -11,13 +12,16 @@ export class InkloopApp {
   constructor() {
     this.phone = matchMedia("(max-width:620px)");
     this.graphViewEl = $("#graphView");
+    this.canvasPaneEl = $(".canvas");
+    this.poolPaneEl = $("#poolPane");
     this.globalViewEl = $("#globalView");
     this.panelEl = $("#panel");
     this.composerField = $("#composer textarea");
 
     const hash = location.hash.slice(1);
-    const initialView = hash === "global" ? "global" : "graph";
-    const initialId = hash && hash !== "global" ? hash : "";
+    const initialView = hash === "global" ? "global" : hash === "pool" ? "pool" : "graph";
+    const initialId = hash && hash !== "global" && hash !== "pool" ? hash : "";
+    this._pendingDeepLink = initialId;
     this.api = new ApiClient();
     this.store = new TaskStore({
       selectedId: initialId,
@@ -48,7 +52,11 @@ export class InkloopApp {
             $("#filter").value = $("#filter").dataset.last = "all";
             this.canvas.resetViewport();
           }
-          this.setView("graph");
+          if (modeType === "requirement") {
+            this.setView("pool");
+          } else {
+            this._pendingDeepLink = id;
+          }
           this.choose(id);
           this.store.collapsed = this.phone.matches && modeType !== "edit";
           this.store.invalidateCache();
@@ -97,17 +105,55 @@ export class InkloopApp {
       },
     });
 
+    this.poolView = new PoolView({
+      store: this.store,
+      panel: this.panel,
+      actions: {
+        render: () => this.render(),
+        selectNode: id => {
+          if (this.store.saving || !this.panel.leaveEditor()) return;
+          this.choose(id);
+          this.store.collapsed = false;
+          this.render();
+        },
+        jumpToNode: (id, opts) => this.jumpToNode(id, opts),
+        toggleDoneGroup: (rootId, group) => {
+          if (this.store.saving || !this.panel.leaveEditor()) return;
+          const opened = this.store.toggleDoneGroup(rootId);
+          if (opened) {
+            const target = group.find(n => n.comments.some(c => c.pending)) || group[group.length - 1] || group[0];
+            this.choose(target.id);
+            this.store.collapsed = false;
+          }
+          this.canvas.resetViewport();
+          this.render();
+        },
+        toggleExpandAllDone: flag => {
+          if (this.store.saving || !this.panel.leaveEditor()) return;
+          this.store.setExpandAllDone(flag);
+          this.canvas.resetViewport();
+          this.render();
+        },
+      },
+    });
+
     this._bindGlobalEvents();
     this._syncViewDom();
   }
 
   _syncViewDom() {
-    const isGlobal = this.store.activeView === "global";
-    $("#viewGraphBtn").setAttribute("aria-pressed", String(!isGlobal));
+    const view = this.store.activeView;
+    const isGlobal = view === "global";
+    const isPool = view === "pool";
+    const isGraph = view === "graph";
+    $("#viewGraphBtn").setAttribute("aria-pressed", String(isGraph));
+    $("#viewPoolBtn").setAttribute("aria-pressed", String(isPool));
     $("#viewGlobalBtn").setAttribute("aria-pressed", String(isGlobal));
     this.graphViewEl.hidden = isGlobal;
+    this.canvasPaneEl.hidden = !isGraph;
+    this.poolPaneEl.hidden = !isPool;
     this.globalViewEl.hidden = !isGlobal;
-    $("#filter").hidden = isGlobal;
+    $("#filter").hidden = !isGraph;
   }
 
   setView(view) {
@@ -117,32 +163,45 @@ export class InkloopApp {
     if (view === "global") {
       history.replaceState(null, "", "#global");
       this.globalView.render();
+    } else if (view === "pool") {
+      history.replaceState(null, "", "#pool");
+      this.render();
     } else {
-      if (this.store.selectedId) history.replaceState(null, "", "#" + this.store.selectedId);
+      history.replaceState(null, "", this.store.selectedId ? "#" + this.store.selectedId : "#");
+      this.canvas.resetViewport();
       this.render();
     }
   }
 
-  jumpToNode(nodeId) {
+  jumpToNode(nodeId, { scrollToPending = false } = {}) {
     if (!nodeId || !this.store.task) return;
+    if (this.store.saving || !this.panel.leaveEditor()) return;
     const exists = this.store.getNode(nodeId);
     if (!exists) return;
-    if (this.store.filter !== "all" && !this.store.matchesFilter(exists)) {
+    const groups = this.store.getGroups();
+    const targetView = this.store.getNodeView(nodeId, groups);
+    if (targetView === "graph" && this.store.filter !== "all" && !this.store.matchesFilter(exists)) {
       this.store.filter = "all";
       $("#filter").value = $("#filter").dataset.last = "all";
     }
-    this.store.setActiveView("graph");
+    this.store.expandForNode(nodeId, groups);
+    this.store.setActiveView(targetView);
     this._syncViewDom();
     this.store.collapsed = false;
     this.choose(nodeId);
+    if (scrollToPending) this.store.resolvedTab = false;
     history.replaceState(null, "", "#" + nodeId);
     this.canvas.resetViewport();
     this.render();
+    if (scrollToPending) {
+      const hot = $("#threads .pendingThread");
+      if (hot) hot.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }
 
   choose(id) {
     if (!this.store.selectNode(id, this.composerField.value)) return;
-    if (id && this.store.activeView === "graph") history.replaceState(null, "", "#" + id);
+    if (id && this.store.activeView !== "global") history.replaceState(null, "", "#" + id);
     this.composerField.value = this.store.getDraft(id);
     $("#error").textContent = "";
     $("#stream").scrollTop = 0;
@@ -270,7 +329,11 @@ export class InkloopApp {
       { id: node.id, revision: node.revision },
       bind ? "纳入任务失败。" : "移出任务失败。"
     );
-    if (result) await this.load();
+    if (result) {
+      this.store.setActiveView(bind ? "graph" : "pool");
+      this._syncViewDom();
+      await this.load();
+    }
   }
 
   async reopenNode(node) {
@@ -286,6 +349,16 @@ export class InkloopApp {
     const task = this.store.task;
     if (!task) return;
     const groups = this.store.getGroups();
+    if (this._pendingDeepLink) {
+      const deepId = this._pendingDeepLink;
+      this._pendingDeepLink = "";
+      if (this.store.getNode(deepId)) {
+        const targetView = this.store.getNodeView(deepId, groups);
+        this.store.expandForNode(deepId, groups);
+        this.store.setActiveView(targetView);
+        this._syncViewDom();
+      }
+    }
     const progress = this.store.getBoundProgress(groups);
 
     $("#newReq").disabled = false;
@@ -295,6 +368,7 @@ export class InkloopApp {
     $("#globalStaleBadge").hidden = staleGlobal === 0;
     $("#globalStaleBadge").textContent = staleGlobal ? staleGlobal + " 待更新" : "";
 
+    this.poolView.renderPendingMenu(groups);
     this.dialogs.renderArtifacts();
     this.dialogs.renderHistory();
     this.globalView.render();
@@ -305,32 +379,65 @@ export class InkloopApp {
     $("#bar").max = progress.total || 1;
     $("#bar").value = progress.done;
 
-    const shown = this.store.getShownNodes(groups);
-    const current = this.store.resolveCurrentNode(shown);
+    const graphDisplay = this.store.getGraphDisplay(groups);
+    const poolVisible = this.store.getPoolVisibleNodes(groups);
+    const viewNodes = this.store.activeView === "pool" ? poolVisible : graphDisplay.shownNodes;
+    const viewFilter = this.store.activeView === "pool" ? "all" : this.store.filter;
+    let current = this.store.resolveCurrentNode(viewNodes, viewFilter);
+    if (!current && this.store.activeView === "graph" && graphDisplay.allDoneGroups.length && this.store.selectedId) {
+      // Keep selection if user clicked a collapsed group's node directly, or clear cleanly.
+      current = null;
+    }
     this.choose(current?.id || "");
     this.panelEl.hidden = !current || this.store.collapsed;
     $("#reveal").hidden = !current || !this.store.collapsed;
 
+    this.poolView.renderPool(groups);
+
+    const toggleDoneBtn = $("#toggleDoneBtn");
+    if (this.store.activeView === "graph" && this.store.filter === "all" && this.store.expandAllDone && graphDisplay.allDoneGroups.length) {
+      toggleDoneBtn.hidden = false;
+      toggleDoneBtn.textContent = `收起已完成（${graphDisplay.allDoneGroups.length} 组）`;
+    } else {
+      toggleDoneBtn.hidden = true;
+    }
+
     const list = $("#nodes");
-    list.replaceChildren(
-      ...shown.map(node =>
-        this.panel.createNodeCard(
-          node,
-          this.store.matchesFilter(node),
-          TaskStore.isGroupBound(groups.get(node.requirement_id || node.id)),
-          id => {
-            if (this.store.saving || !this.panel.leaveEditor()) return;
-            this.choose(id);
-            this.store.collapsed = false;
-            this.render();
-            $("#nodes [aria-pressed=true]").focus({ preventScroll: true });
-          }
-        )
+    const cards = graphDisplay.shownNodes.map(node =>
+      this.panel.createNodeCard(
+        node,
+        this.store.matchesFilter(node),
+        true,
+        id => {
+          if (this.store.saving || !this.panel.leaveEditor()) return;
+          this.choose(id);
+          this.store.collapsed = false;
+          this.render();
+          $("#nodes [aria-pressed=true]")?.focus({ preventScroll: true });
+        }
       )
     );
-    if (!current) {
-      const hint = el("div", "", task.nodes.length ? "没有符合条件的节点" : "点击顶部「新建需求」开始。");
+    if (this.store.filter === "all" && graphDisplay.allDoneGroups.length && !this.store.expandAllDone) {
+      cards.push(this.poolView.createDoneBucketCard(graphDisplay.allDoneGroups, graphDisplay.collapsedDoneGroups));
+    }
+    list.replaceChildren(...cards);
+    if (!cards.length) {
+      const { poolOpen } = this.store.classifyGroups(groups);
+      const hintText =
+        this.store.filter !== "all"
+          ? "当前任务图中没有符合筛选条件的节点"
+          : poolOpen.length
+          ? `当前任务暂无已纳入节点，「需求池」中有 ${poolOpen.length} 组待讨论需求。`
+          : "点击顶部「新建需求」开始。";
+      const hint = el("div", "", hintText);
       hint.id = "noMatch";
+      if (this.store.filter === "all" && poolOpen.length) {
+        const goPool = el("button", "stageBtn bindBtn", `去需求池查看（${poolOpen.length}）`);
+        goPool.type = "button";
+        goPool.style.marginLeft = "10px";
+        goPool.onclick = () => this.setView("pool");
+        hint.append(goPool);
+      }
       list.append(hint);
     }
     if (this.store.activeView === "graph") {
@@ -343,7 +450,14 @@ export class InkloopApp {
 
   _bindGlobalEvents() {
     $("#viewGraphBtn").onclick = () => this.setView("graph");
+    $("#viewPoolBtn").onclick = () => this.setView("pool");
     $("#viewGlobalBtn").onclick = () => this.setView("global");
+    $("#toggleDoneBtn").onclick = () => {
+      if (this.store.saving || !this.panel.leaveEditor()) return;
+      this.store.setExpandAllDone(false);
+      this.canvas.resetViewport();
+      this.render();
+    };
 
     $("#filter").onchange = e => {
       if (!this.store.task || this.store.saving || !this.panel.leaveEditor()) {

@@ -35,6 +35,33 @@ class TaskFormatter:
                 lines.append(f"  产物 {item.id} {item.location}")
         return lines
 
+    @staticmethod
+    def _comment_preview(body: str, limit: int = 120) -> str:
+        first_line = next((line.strip() for line in (body or "").splitlines() if line.strip()), "")
+        has_more_lines = sum(1 for line in (body or "").splitlines() if line.strip()) > 1
+        if len(first_line) > limit:
+            return first_line[: limit - 1].rstrip() + "…"
+        return f"{first_line}…" if has_more_lines else first_line
+
+    @staticmethod
+    def _format_node_block(node) -> list:
+        lines = []
+        stage = node.kind.label
+        if node.parent_id:
+            stage += f" ← {node.parent_id}"
+        elif node.kind == NodeKind.REQUEST and node.bound:
+            stage += " · 已纳入任务"
+        prefix = f" {stage}" if stage else ""
+        lines.append(f"\n{node.id}{prefix} [{node.status.label}] {node.title}")
+        if node.body:
+            lines.append("  " + node.body)
+        lines.extend(TaskFormatter._artifact_lines(node.artifacts))
+        for comment in node.comments:
+            lines.append(f"  {comment.id} [{comment.state_label}] 用户评论 {comment.created}: {comment.body}")
+            for reply in comment.replies:
+                lines.append(f"    AI 回复 {reply.created}: {reply.body}")
+        return lines
+
     def format_text(self, snap: TaskSnapshot) -> str:
         lines = [
             f"{snap.title} \n{snap.goal}",
@@ -44,20 +71,81 @@ class TaskFormatter:
             lines.append("待更新全局信息: " + ", ".join(snap.stale_artifacts))
         lines.extend(self._artifact_lines(snap.artifacts))
         for node in snap.nodes:
-            stage = node.kind.label
-            if node.parent_id:
-                stage += f" ← {node.parent_id}"
-            elif node.kind == NodeKind.REQUEST and node.bound:
-                stage += " · 已纳入任务"
-            prefix = f" {stage}" if stage else ""
-            lines.append(f"\n{node.id}{prefix} [{node.status.label}] {node.title}")
-            if node.body:
-                lines.append("  " + node.body)
-            lines.extend(self._artifact_lines(node.artifacts))
-            for comment in node.comments:
-                lines.append(f"  {comment.id} [{comment.state_label}] 用户评论 {comment.created}: {comment.body}")
-                for reply in comment.replies:
-                    lines.append(f"    AI 回复 {reply.created}: {reply.body}")
+            lines.extend(self._format_node_block(node))
+        return "\n".join(lines)
+
+    def format_brief_text(self, snap: TaskSnapshot) -> str:
+        groups = snap.grouped_nodes()
+        buckets = snap.classify_groups(groups)
+        progress = snap.bound_progress(groups)
+        lines = [
+            f"{snap.title}    任务进度 {progress['done']}/{progress['total']}    待回复 {len(snap.pending)}    待更新 {len(snap.stale_artifacts)}",
+        ]
+        if snap.goal:
+            lines.append(snap.goal)
+        lines.append("待回复: " + (", ".join(snap.pending) or "无"))
+        if snap.stale_artifacts:
+            lines.append("待更新全局信息: " + ", ".join(snap.stale_artifacts))
+        if snap.artifacts:
+            lines.extend(self._artifact_lines(snap.artifacts))
+
+        def format_group_line(group: list) -> str:
+            root = group[0]
+            eff = snap.group_effective_node(group)
+            stage_tail = ""
+            extra_stages = [n for n in group[1:] if n.status != NodeStatus.REJECTED]
+            if extra_stages:
+                parts = [f"{n.id} {n.kind.label}[{n.status.label}]" for n in extra_stages]
+                stage_tail = "  → " + " → ".join(parts)
+            return f"  {root.id} [{eff.status.label}] {root.title}{stage_tail}"
+
+        if buckets["bound_active"]:
+            lines.append(f"\n当前任务（已纳入 · {len(buckets['bound_active'])} 组）")
+            lines.extend(format_group_line(g) for g in buckets["bound_active"])
+
+        if buckets["pool_open"]:
+            lines.append(f"\n需求池（未纳入 · {len(buckets['pool_open'])} 组）")
+            lines.extend(format_group_line(g) for g in buckets["pool_open"])
+
+        if buckets["bound_done"] or buckets["pool_rejected"]:
+            history_parts = []
+            if buckets["bound_done"]:
+                history_parts.append(f"已完成 {len(buckets['bound_done'])} 组")
+            if buckets["pool_rejected"]:
+                history_parts.append(f"已否决 {len(buckets['pool_rejected'])} 组")
+            lines.append("\n历史摘要：" + " · ".join(history_parts))
+
+        pending_rows = []
+        for bucket_name in ("bound_active", "pool_open", "bound_done", "pool_rejected"):
+            for group in buckets[bucket_name]:
+                for node in group:
+                    for comment in node.comments:
+                        if comment.is_pending:
+                            preview = self._comment_preview(comment.body)
+                            pending_rows.append(f"  {comment.id}  {node.id} [{node.status.label}]  {preview}")
+        if pending_rows:
+            lines.append("\n待回复详情")
+            lines.extend(pending_rows)
+
+        if not snap.nodes:
+            lines.append("\n暂无节点")
+        else:
+            sample_id = (
+                (buckets["bound_active"] or buckets["pool_open"] or buckets["bound_done"] or buckets["pool_rejected"])[0][0].id
+            )
+            lines.append(f"\n提示：查看整组 `inkloop show {sample_id}` · 查看全部 `inkloop show --all`")
+        return "\n".join(lines)
+
+    def format_chain_text(self, snap: TaskSnapshot, node_ref: str) -> str:
+        group_id, _, group = snap.resolve_chain(node_ref)
+        scope = "已纳入任务" if group[0].bound else "需求池"
+        pending_ids = [c.id for n in group for c in n.comments if c.is_pending]
+        lines = [
+            f"{snap.title} · {group_id}（{scope} · {len(group)} 节点）",
+            "组内待回复: " + (", ".join(pending_ids) or "无"),
+        ]
+        for node in group:
+            lines.extend(self._format_node_block(node))
         return "\n".join(lines)
 
     def format_json(self, snap: TaskSnapshot) -> str:
@@ -127,7 +215,11 @@ class InkloopCLI:
         update.add_argument("--body")
         update.add_argument("--status", choices=NodeStatus.choices())
 
-        sub.add_parser("show", help="读取任务、评论和回复").add_argument("--json", action="store_true")
+        show = sub.add_parser("show", help="读取任务、评论和回复（默认简洁概览，--brief --json 适合助手，--all 查看全部）")
+        show.add_argument("node", nargs="?", metavar="N-01", help="按节点编号查看整条需求链完整详情")
+        show.add_argument("--brief", action="store_true", help="输出精简工作视图（保留全部待回复原文，折叠已完成与已否决历史）")
+        show.add_argument("--all", action="store_true", help="输出完整任务、全部历史节点与评论")
+        show.add_argument("--json", action="store_true")
 
         for name, help_text in [("comment", "给节点写评论"), ("reply", "回复评论")]:
             cmd = sub.add_parser(name, help=help_text)
@@ -220,8 +312,26 @@ class InkloopCLI:
         return p
 
     def _cmd_show(self, service: TaskService, args) -> None:
+        modes = sum(bool(x) for x in (args.node, args.brief, args.all))
+        if modes > 1:
+            raise ValidationError("节点编号、--brief 和 --all 不能同时使用")
         snap = service.snapshot()
-        print(self.formatter.format_json(snap) if args.json else self.formatter.format_text(snap))
+        if args.node:
+            if args.json:
+                print(json.dumps(snap.to_chain_dict(args.node), ensure_ascii=False, indent=2))
+            else:
+                print(self.formatter.format_chain_text(snap, args.node))
+            return
+        if args.brief:
+            if args.json:
+                print(json.dumps(snap.to_brief_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(self.formatter.format_brief_text(snap))
+            return
+        if args.all:
+            print(self.formatter.format_json(snap) if args.json else self.formatter.format_text(snap))
+            return
+        print(self.formatter.format_json(snap) if args.json else self.formatter.format_brief_text(snap))
 
     def _cmd_artifact(self, service: TaskService, args) -> None:
         if args.action == "add":

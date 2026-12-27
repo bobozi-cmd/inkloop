@@ -82,16 +82,17 @@ class SkillInstallTests(unittest.TestCase):
         self.run_cli("--project", str(proj_b), "init", "项目 B 的任务")
         self.run_cli("--project", str(proj_b), "add", "B 节点")
 
-        match = re.search(r"`([^`]+ show --json)`", skill_text)
+        match = re.search(r"`([^`]+ show --brief --json)`", skill_text)
         self.assertIsNotNone(match)
         embedded_cmd = match.group(1)
 
         out_a = json.loads(subprocess.check_output(embedded_cmd, shell=True, cwd=proj_a, text=True))
         out_b = json.loads(subprocess.check_output(embedded_cmd, shell=True, cwd=proj_b, text=True))
+        self.assertEqual(out_a["view"], "brief")
         self.assertEqual(out_a["title"], "项目 A 的任务")
-        self.assertEqual([n["title"] for n in out_a["nodes"]], ["A 节点"])
+        self.assertEqual([g["title"] for g in out_a["groups"]], ["A 节点"])
         self.assertEqual(out_b["title"], "项目 B 的任务")
-        self.assertEqual([n["title"] for n in out_b["nodes"]], ["B 节点"])
+        self.assertEqual([g["title"] for g in out_b["groups"]], ["B 节点"])
 
         # Re-install (idempotent), update (--cmd), and uninstall.
         reinstall = json.loads(self.run_cli("skill", "install", "--json", cwd=proj_b))
@@ -100,7 +101,7 @@ class SkillInstallTests(unittest.TestCase):
         updated = json.loads(self.run_cli("skill", "install", "--cmd", "inkloop", "--json"))
         self.assertEqual(updated["status"], "updated")
         self.assertEqual(updated["command"], "inkloop")
-        self.assertIn("`inkloop show --json`", agents_skill.read_text(encoding="utf-8"))
+        self.assertIn("`inkloop show --brief --json`", agents_skill.read_text(encoding="utf-8"))
 
         removed = json.loads(self.run_cli("skill", "uninstall", "--json"))
         self.assertEqual(removed["status"], "removed")
@@ -123,7 +124,7 @@ class SkillInstallTests(unittest.TestCase):
         self.assertEqual(res_rel["status"], "created")
         self.assertEqual(shlex.split(res_rel["command"]), [str(ROOT / "inkloop")])
         agents_skill = self.fake_home / ".agents/skills/inkloop/SKILL.md"
-        match = re.search(r"`([^`]+ show --json)`", agents_skill.read_text(encoding="utf-8"))
+        match = re.search(r"`([^`]+ show --brief --json)`", agents_skill.read_text(encoding="utf-8"))
         self.assertIsNotNone(match)
         snap = json.loads(subprocess.check_output(match.group(1), shell=True, cwd=proj, text=True))
         self.assertEqual(snap["title"], "外部项目")
@@ -132,7 +133,7 @@ class SkillInstallTests(unittest.TestCase):
         res_quoted = json.loads(self.run_cli("skill", "install", "--cmd", "/tmp/my inkloop/inkloop", "--json"))
         self.assertEqual(res_quoted["status"], "updated")
         self.assertEqual(res_quoted["command"], "'/tmp/my inkloop/inkloop'")
-        self.assertIn("`'/tmp/my inkloop/inkloop' show --json`", agents_skill.read_text(encoding="utf-8"))
+        self.assertIn("`'/tmp/my inkloop/inkloop' show --brief --json`", agents_skill.read_text(encoding="utf-8"))
 
         # Custom --dir works independently for install and uninstall.
         custom = self.base / "custom-skills"

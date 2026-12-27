@@ -266,8 +266,7 @@ export class TaskStore {
     }
     this.expandForNode(nodeId, groups);
     this.setActiveView(targetView);
-    this.selectNode(nodeId);
-    return { view: targetView, filterReset };
+    return { view: targetView, filterReset, targetId: nodeId };
   }
 
   getPendingItems(groups = this.getGroups()) {
@@ -346,9 +345,10 @@ export class TaskStore {
     return visible.flat();
   }
 
-  resolveCurrentNode(shown, filter = this.filter) {
+  resolveCurrentNode(shown, filter = this.filter, preferredId = "") {
     const match = n => this.matchesFilter(n, filter);
     return (
+      (preferredId ? shown.find(n => n.id === preferredId) : null) ||
       shown.find(n => n.id === this.selectedId) ||
       shown.find(n => match(n) && n.comments?.some(c => c.pending)) ||
       shown.find(n => match(n) && n.status === "blocked") ||

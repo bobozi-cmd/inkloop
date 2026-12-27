@@ -176,16 +176,12 @@ export class InkloopApp {
   jumpToNode(nodeId, { scrollToPending = false } = {}) {
     if (!nodeId || !this.store.task) return;
     if (this.store.saving || !this.panel.leaveEditor()) return;
-    const exists = this.store.getNode(nodeId);
-    if (!exists) return;
     const groups = this.store.getGroups();
-    const targetView = this.store.getNodeView(nodeId, groups);
-    if (targetView === "graph" && this.store.filter !== "all" && !this.store.matchesFilter(exists)) {
-      this.store.filter = "all";
+    const revealed = this.store.revealNode(nodeId, groups);
+    if (!revealed) return;
+    if (revealed.filterReset) {
       $("#filter").value = $("#filter").dataset.last = "all";
     }
-    this.store.expandForNode(nodeId, groups);
-    this.store.setActiveView(targetView);
     this._syncViewDom();
     this.store.collapsed = false;
     this.choose(nodeId);
@@ -348,11 +344,13 @@ export class InkloopApp {
     const task = this.store.task;
     if (!task) return;
     const groups = this.store.getGroups();
+    let preferredId = "";
     if (this._pendingDeepLink) {
       const deepId = this._pendingDeepLink;
       this._pendingDeepLink = "";
       const revealed = this.store.revealNode(deepId, groups);
       if (revealed) {
+        preferredId = revealed.targetId;
         if (revealed.filterReset) {
           $("#filter").value = $("#filter").dataset.last = "all";
         }
@@ -384,12 +382,15 @@ export class InkloopApp {
     const poolVisible = this.store.getPoolVisibleNodes(groups);
     const viewNodes = this.store.activeView === "pool" ? poolVisible : graphDisplay.shownNodes;
     const viewFilter = this.store.activeView === "pool" ? "all" : this.store.filter;
-    let current = this.store.resolveCurrentNode(viewNodes, viewFilter);
+    let current = this.store.resolveCurrentNode(viewNodes, viewFilter, preferredId);
     if (!current && this.store.activeView === "graph" && graphDisplay.allDoneGroups.length && this.store.selectedId) {
       // Keep selection if user clicked a collapsed group's node directly, or clear cleanly.
       current = null;
     }
     this.choose(current?.id || "");
+    if (preferredId && current?.id === preferredId && this.store.activeView !== "global") {
+      history.replaceState(null, "", "#" + current.id);
+    }
     this.panelEl.hidden = !current || this.store.collapsed;
     $("#reveal").hidden = !current || !this.store.collapsed;
 

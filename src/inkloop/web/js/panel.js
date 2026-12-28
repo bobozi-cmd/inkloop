@@ -251,6 +251,7 @@ export class NodePanelView {
     );
     by.append(ops);
     const statusText = item.resolved ? "已解决" : item.pending ? "待回复" : "已回复";
+    if (item.pending) div.classList.add("pendingThread");
     const info = el("div", "info", item.id + " · " + statusText + (item.edited ? " · 已编辑" : ""));
     div.append(info, ...item.replies.map(r => this._renderMessage(r, true, item.id)));
     return div;

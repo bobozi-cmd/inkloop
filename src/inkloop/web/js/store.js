@@ -1,4 +1,5 @@
 export const STAGE_ORDER = ["node", "request", "design", "implementation"];
+export const ACTIVE_STATUS_ORDER = { blocked: 0, active: 1, todo: 2, done: 3, rejected: 4 };
 
 export class TaskStore {
   constructor({ selectedId = "", collapsed = false } = {}) {
@@ -10,6 +11,9 @@ export class TaskStore {
     this.resolvedTab = false;
     this.filter = "all";
     this.activeView = "graph";
+    this.expandAllDone = false;
+    this.expandedDoneGroups = new Set();
+    this.poolRejectedOpen = false;
     this.globalCategory = "all";
     this.globalStaleOnly = false;
     this.saving = false;
@@ -27,8 +31,32 @@ export class TaskStore {
     for (const listener of this._listeners) listener(this, reason);
   }
 
+  static nodeNum(id) {
+    const m = /^N-(\d+)$/.exec(id || "");
+    return m ? Number(m[1]) : 0;
+  }
+
   static isGroupBound(group) {
     return group[0].bound ?? group[0].kind === "node";
+  }
+
+  static isGroupRejected(group) {
+    return group[0].status === "rejected";
+  }
+
+  static getGroupEffectiveNode(group) {
+    const impl = group.find(n => n.kind === "implementation" && n.status !== "rejected");
+    return impl || group[0];
+  }
+
+  static getGroupBucket(group) {
+    if (TaskStore.isGroupRejected(group)) return "pool_rejected";
+    if (!TaskStore.isGroupBound(group)) return "pool_open";
+    const effective = TaskStore.getGroupEffectiveNode(group);
+    const hasUnfinished = group.some(
+      n => n.status !== "rejected" && (n.status === "blocked" || n.status === "active" || n.status === "todo")
+    );
+    return effective.status === "done" && !hasUnfinished ? "bound_done" : "bound_active";
   }
 
   setTask(nextTask) {
@@ -59,11 +87,31 @@ export class TaskStore {
   }
 
   setActiveView(view) {
-    const next = view === "global" ? "global" : "graph";
+    const next = view === "global" || view === "pool" ? view : "graph";
     if (this.activeView === next) return false;
     this.activeView = next;
     this.notify("view");
     return true;
+  }
+
+  toggleDoneGroup(rootId) {
+    if (!rootId) return false;
+    if (this.expandedDoneGroups.has(rootId)) {
+      this.expandedDoneGroups.delete(rootId);
+      return false;
+    }
+    this.expandedDoneGroups.add(rootId);
+    return true;
+  }
+
+  setExpandAllDone(flag) {
+    this.expandAllDone = Boolean(flag);
+    if (!this.expandAllDone) this.expandedDoneGroups.clear();
+  }
+
+  togglePoolRejected() {
+    this.poolRejectedOpen = !this.poolRejectedOpen;
+    return this.poolRejectedOpen;
   }
 
   getGlobalArtifacts(category = this.globalCategory, staleOnly = this.globalStaleOnly) {
@@ -147,13 +195,108 @@ export class TaskStore {
     return groups;
   }
 
+  classifyGroups(groups = this.getGroups()) {
+    const buckets = {
+      boundActive: [],
+      boundDone: [],
+      poolOpen: [],
+      poolRejected: [],
+    };
+    for (const group of groups.values()) {
+      const bucket = TaskStore.getGroupBucket(group);
+      if (bucket === "bound_active") buckets.boundActive.push(group);
+      else if (bucket === "bound_done") buckets.boundDone.push(group);
+      else if (bucket === "pool_open") buckets.poolOpen.push(group);
+      else buckets.poolRejected.push(group);
+    }
+    const activePriority = g => {
+      const eff = TaskStore.getGroupEffectiveNode(g);
+      let pri = ACTIVE_STATUS_ORDER[eff.status] ?? 9;
+      for (const n of g) {
+        if (n.status !== "rejected") {
+          pri = Math.min(pri, ACTIVE_STATUS_ORDER[n.status] ?? 9);
+        }
+      }
+      return pri;
+    };
+    const sortActive = (a, b) => activePriority(a) - activePriority(b) || TaskStore.nodeNum(b[0].id) - TaskStore.nodeNum(a[0].id);
+    const sortNewest = (a, b) => TaskStore.nodeNum(b[0].id) - TaskStore.nodeNum(a[0].id);
+    buckets.boundActive.sort(sortActive);
+    buckets.poolOpen.sort(sortActive);
+    buckets.boundDone.sort(sortNewest);
+    buckets.poolRejected.sort(sortNewest);
+    return buckets;
+  }
+
   getBoundProgress(groups = this.getGroups()) {
-    const boundGroups = [...groups.values()].filter(g => TaskStore.isGroupBound(g) && g[0].status !== "rejected");
-    const done = boundGroups.filter(g => {
-      const impl = g.find(n => n.kind === "implementation" && n.status !== "rejected");
-      return (impl || g[0]).status === "done";
-    }).length;
+    const boundGroups = [...groups.values()].filter(g => TaskStore.isGroupBound(g) && !TaskStore.isGroupRejected(g));
+    const done = boundGroups.filter(g => TaskStore.getGroupEffectiveNode(g).status === "done").length;
     return { done, total: boundGroups.length };
+  }
+
+  getNodeView(nodeId, groups = this.getGroups()) {
+    const node = this.getNode(nodeId);
+    if (!node) return "graph";
+    const group = groups.get(node.requirement_id || node.id) || [node];
+    const bucket = TaskStore.getGroupBucket(group);
+    return bucket === "pool_open" || bucket === "pool_rejected" ? "pool" : "graph";
+  }
+
+  expandForNode(nodeId, groups = this.getGroups()) {
+    const node = this.getNode(nodeId);
+    if (!node) return;
+    const rootId = node.requirement_id || node.id;
+    const group = groups.get(rootId) || [node];
+    const bucket = TaskStore.getGroupBucket(group);
+    if (bucket === "bound_done" && !this.expandAllDone) {
+      this.expandedDoneGroups.add(rootId);
+    } else if (bucket === "pool_rejected") {
+      this.poolRejectedOpen = true;
+    }
+  }
+
+  revealNode(nodeId, groups = this.getGroups()) {
+    const node = this.getNode(nodeId);
+    if (!node) return null;
+    const targetView = this.getNodeView(nodeId, groups);
+    let filterReset = false;
+    if (targetView === "graph" && this.filter !== "all" && !this.matchesFilter(node)) {
+      this.filter = "all";
+      filterReset = true;
+    }
+    this.expandForNode(nodeId, groups);
+    this.setActiveView(targetView);
+    return { view: targetView, filterReset, targetId: nodeId };
+  }
+
+  getPendingItems(groups = this.getGroups()) {
+    const buckets = this.classifyGroups(groups);
+    const ordered = [
+      ["bound_active", "graph", buckets.boundActive],
+      ["pool_open", "pool", buckets.poolOpen],
+      ["bound_done", "graph", buckets.boundDone],
+      ["pool_rejected", "pool", buckets.poolRejected],
+    ];
+    const items = [];
+    for (const [bucket, view, list] of ordered) {
+      for (const group of list) {
+        const rootId = group[0].id;
+        for (const node of group) {
+          const pendingComments = (node.comments || []).filter(c => c.pending);
+          if (pendingComments.length) {
+            items.push({
+              node,
+              group,
+              rootId,
+              bucket,
+              view,
+              pendingComments,
+            });
+          }
+        }
+      }
+    }
+    return items;
   }
 
   matchesFilter(node, filter = this.filter) {
@@ -164,24 +307,51 @@ export class TaskStore {
     );
   }
 
-  getShownNodes(groups = this.getGroups(), filter = this.filter) {
+  getGraphDisplay(groups = this.getGroups(), filter = this.filter) {
+    const { boundActive, boundDone } = this.classifyGroups(groups);
     const match = n => this.matchesFilter(n, filter);
-    const unbound = [...groups.values()]
-      .filter(g => !TaskStore.isGroupBound(g))
-      .reverse()
-      .filter(g => g.some(match))
-      .flat();
-    const bound = [...groups.values()]
-      .filter(g => TaskStore.isGroupBound(g))
-      .filter(g => g.some(match))
-      .flat();
-    return [...unbound, ...bound];
+    if (filter !== "all") {
+      const visibleGroups = [...boundActive, ...boundDone].filter(g => g.some(match));
+      return {
+        visibleGroups,
+        collapsedDoneGroups: [],
+        allDoneGroups: boundDone,
+        shownNodes: visibleGroups.flat(),
+      };
+    }
+    const expandedDone = this.expandAllDone
+      ? boundDone
+      : boundDone.filter(g => this.expandedDoneGroups.has(g[0].id));
+    const collapsedDoneGroups = this.expandAllDone
+      ? []
+      : boundDone.filter(g => !this.expandedDoneGroups.has(g[0].id));
+    const visibleGroups = [...boundActive, ...expandedDone];
+    return {
+      visibleGroups,
+      collapsedDoneGroups,
+      allDoneGroups: boundDone,
+      shownNodes: visibleGroups.flat(),
+    };
   }
 
-  resolveCurrentNode(shown, filter = this.filter) {
+  getShownNodes(groups = this.getGroups(), filter = this.filter) {
+    return this.getGraphDisplay(groups, filter).shownNodes;
+  }
+
+  getPoolVisibleNodes(groups = this.getGroups()) {
+    const { poolOpen, poolRejected } = this.classifyGroups(groups);
+    const visible = [...poolOpen];
+    if (this.poolRejectedOpen) visible.push(...poolRejected);
+    return visible.flat();
+  }
+
+  resolveCurrentNode(shown, filter = this.filter, preferredId = "") {
     const match = n => this.matchesFilter(n, filter);
     return (
+      (preferredId ? shown.find(n => n.id === preferredId) : null) ||
       shown.find(n => n.id === this.selectedId) ||
+      shown.find(n => match(n) && n.comments?.some(c => c.pending)) ||
+      shown.find(n => match(n) && n.status === "blocked") ||
       shown.find(n => match(n) && n.status === "active") ||
       shown.find(match) ||
       null

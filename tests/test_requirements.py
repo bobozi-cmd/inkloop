@@ -41,7 +41,8 @@ class RequirementTests(InkloopTestCase):
         self.assertEqual(nodes[4]["comments"][0]["body"], "验证了吗？")
         self.assertEqual(nodes[6]["body"], "")
         self.assertEqual(nodes[6]["status"], "todo")
-        self.assertIn("实现 ← N-04", self.cli("show"))
+        self.assertIn("实现 ← N-04", self.cli("show", "--all"))
+        self.assertIn("N-04 设计", self.cli("show"))
 
     def test_status_sync_across_requirement_lifecycle(self):
         self.cli("requirement", "联动测试")  # N-03 (todo)

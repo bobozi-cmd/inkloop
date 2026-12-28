@@ -429,3 +429,171 @@ test("ApiClient.artifactUrl builds query params for revision previews and downlo
   );
   assert.equal(ApiClient.artifactUrl("A-01", "raw", { download: true }), "/api/artifacts/A-01/raw?download=1");
 });
+
+test("TaskStore classifies graph/pool buckets, folds completed groups, and surfaces cross-view pending items", () => {
+  const store = new TaskStore();
+  store.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Done plain", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Done req", status: "done", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-03", title: "Done des", status: "done", kind: "design", requirement_id: "N-02", bound: true, comments: [] },
+      {
+        id: "N-04",
+        title: "Done imp",
+        status: "done",
+        kind: "implementation",
+        requirement_id: "N-02",
+        bound: true,
+        comments: [{ id: "C-01", body: "post-merge question", pending: true, resolved: false }],
+      },
+      { id: "N-05", title: "Active req", status: "active", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-06", title: "Pool idea", status: "todo", kind: "request", requirement_id: "N-06", bound: false, comments: [] },
+      {
+        id: "N-07",
+        title: "Rejected idea",
+        status: "rejected",
+        kind: "request",
+        requirement_id: "N-07",
+        bound: false,
+        comments: [{ id: "C-02", body: "review comment", pending: true, resolved: false }],
+      },
+    ],
+  });
+
+  // Supports all 3 views: graph, pool, global.
+  assert.equal(store.setActiveView("pool"), true);
+  assert.equal(store.activeView, "pool");
+  assert.equal(store.setActiveView("global"), true);
+  assert.equal(store.setActiveView("graph"), true);
+
+  const groups = store.getGroups();
+  const buckets = store.classifyGroups(groups);
+  assert.deepEqual(buckets.boundActive.map(g => g[0].id), ["N-05"]);
+  assert.deepEqual(buckets.boundDone.map(g => g[0].id), ["N-02", "N-01"]);
+  assert.deepEqual(buckets.poolOpen.map(g => g[0].id), ["N-06"]);
+  assert.deepEqual(buckets.poolRejected.map(g => g[0].id), ["N-07"]);
+  assert.deepEqual(store.getBoundProgress(groups), { done: 2, total: 3 });
+
+  // By default graph shows only boundActive and folds boundDone; unbound requirements stay in pool.
+  const folded = store.getGraphDisplay(groups, "all");
+  assert.deepEqual(folded.shownNodes.map(n => n.id), ["N-05"]);
+  assert.deepEqual(folded.collapsedDoneGroups.map(g => g[0].id), ["N-02", "N-01"]);
+
+  // Expanding a single done group reveals only that chain on the graph.
+  assert.equal(store.toggleDoneGroup("N-02"), true);
+  assert.deepEqual(store.getGraphDisplay(groups, "all").shownNodes.map(n => n.id), ["N-05", "N-02", "N-03", "N-04"]);
+
+  // expandAllDone reveals all bound done groups; setExpandAllDone(false) collapses everything back.
+  store.setExpandAllDone(true);
+  assert.deepEqual(store.getGraphDisplay(groups, "all").collapsedDoneGroups, []);
+  store.setExpandAllDone(false);
+  assert.equal(store.getGraphDisplay(groups, "all").collapsedDoneGroups.length, 2);
+
+  // Pool defaults to open ideas only; rejected ideas hidden until opened.
+  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06"]);
+  assert.equal(store.togglePoolRejected(), true);
+  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06", "N-07"]);
+
+  // Cross-view pending items surface comments from BOTH completed and rejected nodes.
+  const pending = store.getPendingItems(groups);
+  assert.deepEqual(pending.map(p => [p.node.id, p.view, p.bucket]), [
+    ["N-04", "graph", "bound_done"],
+    ["N-07", "pool", "pool_rejected"],
+  ]);
+
+  // expandForNode automatically expands collapsed buckets for deep links and pending jumps.
+  store.poolRejectedOpen = false;
+  assert.equal(store.getNodeView("N-04", groups), "graph");
+  assert.equal(store.getNodeView("N-07", groups), "pool");
+  store.expandForNode("N-04", groups);
+  store.expandForNode("N-07", groups);
+  assert.equal(store.expandedDoneGroups.has("N-02"), true);
+  assert.equal(store.poolRejectedOpen, true);
+
+  // Binding from design D while graph filter is "blocked" resets filter, keeps selection handoff to choose(),
+  // preserves D's unsent draft, restores R's draft, updates URL hash, and works in reverse for unbind too.
+  const bindStore = new TaskStore({ selectedId: "N-06" });
+  let composerValue = "根需求 R 的草稿";
+  let currentHash = "#N-06";
+  const chooseLikeApp = id => {
+    if (!bindStore.selectNode(id, composerValue)) return false;
+    if (id && bindStore.activeView !== "global") currentHash = "#" + id;
+    composerValue = bindStore.getDraft(id);
+    return true;
+  };
+  bindStore.filter = "blocked";
+  bindStore.setActiveView("pool");
+  bindStore.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Blocked node", status: "blocked", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-06", title: "Req R", status: "active", kind: "request", requirement_id: "N-06", bound: false, comments: [] },
+      { id: "N-07", title: "Design D", status: "active", kind: "design", requirement_id: "N-06", bound: false, comments: [] },
+    ],
+  });
+  // Switch to design D and type D's draft.
+  assert.equal(chooseLikeApp("N-07"), true);
+  assert.equal(currentHash, "#N-07");
+  assert.equal(bindStore.getDraft("N-06"), "根需求 R 的草稿");
+  composerValue = "设计 D 的草稿";
+
+  // Server binds requirement (N-06 & N-07 become bound=true), API returns root N-06.
+  bindStore.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Blocked node", status: "blocked", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-06", title: "Req R", status: "active", kind: "request", requirement_id: "N-06", bound: true, comments: [] },
+      { id: "N-07", title: "Design D", status: "done", kind: "design", requirement_id: "N-06", bound: true, comments: [] },
+    ],
+  });
+  const bindGroups = bindStore.getGroups();
+  const revealed = bindStore.revealNode("N-06", bindGroups);
+  assert.deepEqual(revealed, { view: "graph", filterReset: true, targetId: "N-06" });
+  // revealNode MUST NOT mutate selectedId so choose() still runs draft save/restore and URL sync!
+  assert.equal(bindStore.selectedId, "N-07");
+  assert.equal(bindStore.filter, "all");
+  assert.equal(bindStore.activeView, "graph");
+  const shownAfterBind = bindStore.getGraphDisplay(bindGroups, bindStore.filter).shownNodes;
+  assert.equal(shownAfterBind.some(n => n.id === "N-06"), true);
+  const resolvedBind = bindStore.resolveCurrentNode(shownAfterBind, bindStore.filter, revealed.targetId);
+  assert.equal(resolvedBind?.id, "N-06");
+  assert.equal(chooseLikeApp(resolvedBind.id), true);
+  assert.equal(bindStore.selectedId, "N-06");
+  assert.equal(currentHash, "#N-06");
+  assert.equal(composerValue, "根需求 R 的草稿");
+  assert.equal(bindStore.getDraft("N-07"), "设计 D 的草稿");
+
+  // Reverse flow: switch to Design D on graph, edit D's draft, then unbind from D -> pool on R.
+  assert.equal(chooseLikeApp("N-07"), true);
+  assert.equal(composerValue, "设计 D 的草稿");
+  composerValue = "设计 D 修改后的草稿";
+  bindStore.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Blocked node", status: "blocked", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-06", title: "Req R", status: "active", kind: "request", requirement_id: "N-06", bound: false, comments: [] },
+      { id: "N-07", title: "Design D", status: "active", kind: "design", requirement_id: "N-06", bound: false, comments: [] },
+    ],
+  });
+  const unbindGroups = bindStore.getGroups();
+  const revealedUnbind = bindStore.revealNode("N-06", unbindGroups);
+  assert.deepEqual(revealedUnbind, { view: "pool", filterReset: false, targetId: "N-06" });
+  assert.equal(bindStore.selectedId, "N-07");
+  const poolAfterUnbind = bindStore.getPoolVisibleNodes(unbindGroups);
+  const resolvedUnbind = bindStore.resolveCurrentNode(poolAfterUnbind, "all", revealedUnbind.targetId);
+  assert.equal(resolvedUnbind?.id, "N-06");
+  assert.equal(chooseLikeApp(resolvedUnbind.id), true);
+  assert.equal(bindStore.selectedId, "N-06");
+  assert.equal(currentHash, "#N-06");
+  assert.equal(composerValue, "根需求 R 的草稿");
+  assert.equal(bindStore.getDraft("N-07"), "设计 D 修改后的草稿");
+});

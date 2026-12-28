@@ -3,6 +3,7 @@ export class ApiClient {
     this._fetch = fetchImpl;
     this.token = null;
     this.projectId = null;
+    this.dbId = null;
   }
 
   setToken(token) {
@@ -11,6 +12,10 @@ export class ApiClient {
 
   setProjectId(projectId) {
     this.projectId = projectId || null;
+  }
+
+  setDbId(dbId) {
+    this.dbId = dbId || null;
   }
 
   static artifactUrl(id, endpoint, { revId = null, download = false, projectId = null } = {}) {
@@ -49,9 +54,10 @@ export class ApiClient {
     return response.text();
   }
 
-  async post(url, payload, fallbackError = "请稍后重试", { projectId = this.projectId, signal } = {}) {
+  async post(url, payload, fallbackError = "请稍后重试", { projectId = this.projectId, dbId = this.dbId, signal } = {}) {
     const headers = { "Content-Type": "application/json", "X-Inkloop": this.token || "" };
     if (projectId) headers["X-Inkloop-Project"] = String(projectId);
+    if (dbId) headers["X-Inkloop-Db"] = String(dbId);
     const opts = {
       method: "POST",
       headers,
@@ -63,6 +69,7 @@ export class ApiClient {
     if (!response.ok) {
       const err = Error(data.error || fallbackError);
       err.status = response.status;
+      if (data.code) err.code = data.code;
       throw err;
     }
     return data;

@@ -67,9 +67,9 @@ export class InkloopApp {
       actions: {
         load: () => this.load(),
         leaveEditor: () => this.panel.leaveEditor(),
-        deleteNode: (node, expectedDeleted, projectId) => this.deleteNode(node, expectedDeleted, projectId),
-        removeGlobalArtifact: (item, projectId) => this.removeGlobalArtifact(item, projectId),
-        changeComment: (item, action, body, projectId) => this.changeComment(item, action, body, projectId),
+        deleteNode: (node, expectedDeleted, projectId, dbId) => this.deleteNode(node, expectedDeleted, projectId, dbId),
+        removeGlobalArtifact: (item, projectId, dbId) => this.removeGlobalArtifact(item, projectId, dbId),
+        changeComment: (item, action, body, projectId, dbId) => this.changeComment(item, action, body, projectId, dbId),
         jumpToNode: nodeId => this.jumpToNode(nodeId),
         openGlobalView: () => this.setView("global"),
         onNodeSaved: (id, modeType, resetFilter) => {
@@ -115,7 +115,7 @@ export class InkloopApp {
       textEditor: this.textEditor,
       actions: {
         load: () => this.load(),
-        changeComment: (item, action, body, projectId) => this.changeComment(item, action, body, projectId),
+        changeComment: (item, action, body, projectId, dbId) => this.changeComment(item, action, body, projectId, dbId),
         toggleBind: (node, bind) => this.toggleBind(node, bind),
         reopenNode: node => this.reopenNode(node),
         openReject: node => this.dialogs.openReject(node),
@@ -429,13 +429,14 @@ export class InkloopApp {
       this._loadAbort = null;
     }
     this.store.loading = null;
-    this.panel.suspendActiveEditor();
     this.textEditor.closeForProjectSwitch();
+    this.panel.suspendActiveEditor();
     this.viewer.close();
     this.dialogs.closeAllForProjectSwitch({ preserveDrafts: true });
     this.store.switchProject("", { currentDraft: this.composerField.value, view: this.store.activeView });
     this.store.projectError = reason || "无效的项目链接，请从顶栏选择有效项目。";
     this.api.setProjectId(null);
+    this.api.setDbId(null);
     this._clearProjectUi("无效的项目链接");
     this._renderProjectSwitcher();
     this._syncProjectAlert();
@@ -482,6 +483,7 @@ export class InkloopApp {
       selectedId: nextSelected,
     });
     this.api.setProjectId(targetId);
+    this.api.setDbId(null);
 
     $("#filter").value = $("#filter").dataset.last = "all";
     this.composerField.value = this.store.getDraft(nextSelected);
@@ -553,6 +555,8 @@ export class InkloopApp {
           this.store.projectError = err.message || "该项目不存在或已不可用";
           this.store.task = null;
           this.store.loadedProjectId = "";
+          this.store.loadedDbId = "";
+          this.api.setDbId(null);
           this.store.previousRaw = null;
           this.viewer.close();
           this.dialogs.suspendForProjectUnavailable();
@@ -587,10 +591,16 @@ export class InkloopApp {
         (this.store.isEditing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen())
       ) {
         if (this.store.task) this.store.task.token = next.token;
+        this.panel.syncActiveEditorWithSnapshot(next);
+        this.dialogs.syncWithIncomingSnapshot(next);
+        if (next.project?.db_id && this.store.loadedDbId && next.project.db_id !== this.store.loadedDbId) {
+          $("#error").textContent = "目标项目的任务库已被替换，已保留当前草稿并拒绝写入新库，请先复制草稿再取消编辑。";
+        }
         return;
       }
       const renderErrorMsg = "界面渲染失败，下一次刷新将自动重试。";
       this.store.setTask(next);
+      this.api.setDbId(next.project?.db_id || null);
       this.dialogs.syncProjectAvailability();
       this.textEditor.syncProjectAvailability();
       try {
@@ -610,7 +620,13 @@ export class InkloopApp {
     if (this._loadAbort === controller) this._loadAbort = null;
   }
 
-  async changeComment(item, action, body, expectedProjectId = this.store.loadedProjectId) {
+  async changeComment(
+    item,
+    action,
+    body,
+    expectedProjectId = this.store.loadedProjectId,
+    expectedDbId = this.store.loadedDbId
+  ) {
     if (this.store.saving) return;
     if (!this.store.isProjectReady(expectedProjectId)) {
       $("#error").textContent = "当前项目尚未就绪或已切换，已取消操作。";
@@ -620,12 +636,13 @@ export class InkloopApp {
     $("#error").textContent = "";
     const node = this.store.selectedId;
     const projectId = expectedProjectId || this.store.loadedProjectId;
+    const dbId = expectedDbId || this.store.loadedDbId;
     try {
       await this.api.post(
         "/api/comments" + (action ? "/" + action : ""),
         item ? { id: item.id, revision: item.revision, body } : { node, body },
         "请稍后重试",
-        { projectId }
+        { projectId, dbId }
       );
       if (action === "edit") {
         this.store.clearCommentEditDraft(item.id, projectId);
@@ -650,7 +667,13 @@ export class InkloopApp {
     if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
   }
 
-  async mutateNode(url, payload, errPrefix = "操作失败。", expectedProjectId = this.store.loadedProjectId) {
+  async mutateNode(
+    url,
+    payload,
+    errPrefix = "操作失败。",
+    expectedProjectId = this.store.loadedProjectId,
+    expectedDbId = this.store.loadedDbId
+  ) {
     if (this.store.saving) return null;
     if (!this.store.isProjectReady(expectedProjectId)) {
       $("#error").textContent = errPrefix + "当前项目尚未就绪或已切换。";
@@ -659,7 +682,10 @@ export class InkloopApp {
     this.store.setSaving(true);
     $("#error").textContent = "";
     try {
-      const result = await this.api.post(url, payload, "请稍后重试", { projectId: expectedProjectId });
+      const result = await this.api.post(url, payload, "请稍后重试", {
+        projectId: expectedProjectId,
+        dbId: expectedDbId || this.store.loadedDbId,
+      });
       this.canvas.resetViewport();
       this.store.invalidateCache();
       await this.store.loading;
@@ -672,23 +698,33 @@ export class InkloopApp {
     }
   }
 
-  async removeGlobalArtifact(item, expectedProjectId = this.store.loadedProjectId) {
+  async removeGlobalArtifact(
+    item,
+    expectedProjectId = this.store.loadedProjectId,
+    expectedDbId = this.store.loadedDbId
+  ) {
     const result = await this.mutateNode(
       "/api/artifacts/remove",
       { id: item.id, revision: item.revision },
       "移除失败。",
-      expectedProjectId
+      expectedProjectId,
+      expectedDbId
     );
     if (result) await this.load();
   }
 
-  async deleteNode(node, expectedDeleted = null, expectedProjectId = this.store.loadedProjectId) {
+  async deleteNode(
+    node,
+    expectedDeleted = null,
+    expectedProjectId = this.store.loadedProjectId,
+    expectedDbId = this.store.loadedDbId
+  ) {
     const payload = { id: node.id, revision: node.revision };
     if (Array.isArray(expectedDeleted) && expectedDeleted.length) {
       payload.expected_deleted = expectedDeleted;
     }
     const projectId = expectedProjectId || this.store.loadedProjectId;
-    const result = await this.mutateNode("/api/nodes/delete", payload, "未确认删除。", projectId);
+    const result = await this.mutateNode("/api/nodes/delete", payload, "未确认删除。", projectId, expectedDbId);
     if (!result) {
       this.store.invalidateCache();
       await this.load();
@@ -1008,6 +1044,7 @@ export class InkloopApp {
     $("#expandComposer").onclick = () => {
       if (!this.store.isProjectReady() || this.store.saving || this.store.isEditing || !this.store.selectedId) return;
       const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
+      const ownerDbId = this.store.loadedDbId || "";
       const ownerNodeId = this.store.selectedId;
       this.textEditor.open({
         title: "发表评论 · " + ownerNodeId,
@@ -1016,6 +1053,7 @@ export class InkloopApp {
         maxLength: 8000,
         submitLabel: "发送评论",
         projectId: ownerProjectId,
+        dbId: ownerDbId,
         nodeId: ownerNodeId,
         onSuspend: val => {
           if (this.store.projectId === ownerProjectId && this.store.selectedId === ownerNodeId) {
@@ -1040,7 +1078,7 @@ export class InkloopApp {
           this.composerField.value = val;
           this.panel.syncComposer();
           if (!this.store.saving && !this.store.isEditing && val.trim()) {
-            this.changeComment(null, "", val, ownerProjectId);
+            this.changeComment(null, "", val, ownerProjectId, ownerDbId);
           }
         },
       });

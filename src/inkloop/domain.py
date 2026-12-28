@@ -492,6 +492,7 @@ class TaskSnapshot:
     nodes: list = field(default_factory=list)
     edges: list = field(default_factory=list)
     pending: list = field(default_factory=list)
+    db_id: str = ""
 
     @property
     def stale_artifacts(self) -> list:

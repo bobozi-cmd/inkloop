@@ -86,10 +86,38 @@ export class NodePanelView {
 
   suspendActiveEditor() {
     if (!this._activeEditor) return false;
-    const { item, area, projectId, nodeId, baseRevision } = this._activeEditor;
-    this.store.saveCommentEditDraft(item.id, area.value, projectId, nodeId, baseRevision);
+    const { item, area, projectId, nodeId, baseRevision, baseDbId } = this._activeEditor;
+    this.store.saveCommentEditDraft(item.id, area.value, projectId, nodeId, baseRevision, baseDbId);
     this._activeEditor.close();
     return true;
+  }
+
+  syncActiveEditorWithSnapshot(snapshot = this.store.task) {
+    if (!this._activeEditor || !snapshot) return;
+    const editor = this._activeEditor;
+    const snapDbId = snapshot.project?.db_id || "";
+    const dbReplaced = Boolean(editor.baseDbId && snapDbId && editor.baseDbId !== snapDbId);
+    if (dbReplaced) {
+      editor.hasConflict = true;
+      editor.setNotice(
+        "该项目目录的任务库已被替换，以下草稿来自旧任务库；直接保存将被拒绝以防覆盖新库，请先复制草稿再取消编辑。"
+      );
+      return;
+    }
+    const targetNode = (snapshot.nodes || []).find(n => n.id === editor.nodeId);
+    const targetComment = targetNode?.comments?.find(c => c.id === editor.item.id);
+    if (!targetComment) {
+      editor.hasConflict = true;
+      editor.setNotice("该评论已被删除或移动，以下保留你的草稿；直接保存将被拒绝，请先复制草稿再取消编辑。");
+      return;
+    }
+    if (targetComment.revision !== editor.baseRevision) {
+      editor.hasConflict = true;
+      editor.showLatestBody(targetComment.body);
+      editor.setNotice(
+        `评论已更新（版本 ${editor.baseRevision} → ${targetComment.revision}），上方为当前最新正文；下方保留你的草稿，直接保存将被拒绝以防覆盖他人更新。`
+      );
+    }
   }
 
   syncComposer() {
@@ -274,11 +302,14 @@ export class NodePanelView {
     return button;
   }
 
-  _startInlineEdit(item, textEl, opsEl, { initialBody = null, baseRevision = null } = {}) {
+  _startInlineEdit(item, textEl, opsEl, { initialBody = null, baseRevision = null, baseDbId = "" } = {}) {
     const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
+    const currentDbId = this.store.loadedDbId || "";
+    const ownerDbId = baseDbId || currentDbId;
     const ownerNodeId = this.store.selectedId;
     const effectiveRevision = typeof baseRevision === "number" ? baseRevision : item.revision;
-    const hasConflict = effectiveRevision !== item.revision;
+    const dbReplaced = Boolean(ownerDbId && currentDbId && ownerDbId !== currentDbId);
+    const hasConflict = dbReplaced || effectiveRevision !== item.revision;
     const submitItem = { ...item, revision: effectiveRevision };
 
     const form = el("form", "editor");
@@ -299,6 +330,7 @@ export class NodePanelView {
         maxLength: 8000,
         submitLabel: "保存修改",
         projectId: ownerProjectId,
+        dbId: ownerDbId,
         nodeId: ownerNodeId,
         commentId: item.id,
         onSuspend: val => {
@@ -307,7 +339,7 @@ export class NodePanelView {
           } else {
             area.value = val;
           }
-          this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision);
+          this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision, ownerDbId);
         },
         onApply: val => {
           if (
@@ -315,7 +347,7 @@ export class NodePanelView {
             !this._activeEditor ||
             this._activeEditor.item.id !== item.id
           ) {
-            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision);
+            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision, ownerDbId);
             return;
           }
           const activeArea = this._activeEditor.area;
@@ -329,7 +361,7 @@ export class NodePanelView {
             !this._activeEditor ||
             this._activeEditor.item.id !== item.id
           ) {
-            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision);
+            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision, ownerDbId);
             return;
           }
           const activeArea = this._activeEditor.area;
@@ -341,7 +373,7 @@ export class NodePanelView {
             if (activeSave) activeSave.disabled = true;
             if (activeCancel) activeCancel.disabled = true;
             activeArea.readOnly = true;
-            await this.actions.changeComment(submitItem, "edit", val, ownerProjectId);
+            await this.actions.changeComment(submitItem, "edit", val, ownerProjectId, ownerDbId);
             if (activeSave) activeSave.disabled = !activeArea.value.trim() || !this.store.isProjectReady(ownerProjectId);
             if (activeCancel) activeCancel.disabled = false;
             activeArea.readOnly = false;
@@ -354,16 +386,31 @@ export class NodePanelView {
     cancel.type = "button";
     save.disabled = !area.value.trim() || !this.store.isProjectReady(ownerProjectId);
     buttons.append(expand, cancel, save);
-    if (hasConflict) {
-      const notice = el(
-        "div",
-        "warning",
+    let noticeEl = null;
+    const setNotice = msg => {
+      if (!noticeEl) {
+        noticeEl = el("div", "warning", msg);
+        noticeEl.setAttribute("role", "alert");
+        form.prepend(noticeEl);
+      } else {
+        noticeEl.textContent = msg;
+      }
+    };
+    const showLatestBody = latestBody => {
+      this.markdown.renderInto(textEl, latestBody, {
+        task: this.store.task,
+        onOpenArtifact: art => this.viewer.openArtifact(art),
+      });
+      textEl.hidden = false;
+    };
+    form.append(area, buttons);
+    if (dbReplaced) {
+      setNotice("该项目目录的任务库已被替换，以下草稿来自旧任务库；直接保存将被拒绝以防覆盖新库，请先复制草稿再取消编辑。");
+    } else if (effectiveRevision !== item.revision) {
+      setNotice(
         `评论已更新（版本 ${effectiveRevision} → ${item.revision}），上方为当前最新正文；下方保留你的草稿，直接保存将被拒绝以防覆盖他人更新。`
       );
-      notice.setAttribute("role", "alert");
-      form.append(notice);
     }
-    form.append(area, buttons);
     textEl.hidden = !hasConflict;
     opsEl.hidden = true;
     textEl.after(form);
@@ -373,7 +420,10 @@ export class NodePanelView {
       projectId: ownerProjectId,
       nodeId: ownerNodeId,
       baseRevision: effectiveRevision,
+      baseDbId: ownerDbId,
       hasConflict,
+      setNotice,
+      showLatestBody,
       close: () => {
         form.remove();
         textEl.hidden = opsEl.hidden = false;
@@ -393,7 +443,7 @@ export class NodePanelView {
       e.preventDefault();
       if (this.store.saving || !area.value.trim()) return;
       save.disabled = cancel.disabled = area.readOnly = true;
-      await this.actions.changeComment(submitItem, "edit", area.value, ownerProjectId);
+      await this.actions.changeComment(submitItem, "edit", area.value, ownerProjectId, ownerDbId);
       save.disabled = cancel.disabled = area.readOnly = false;
     };
     shortcuts(area, form);
@@ -569,6 +619,7 @@ export class NodePanelView {
             this._startInlineEdit(targetComment, textEl, opsEl, {
               initialBody: pendingEdit.body,
               baseRevision: pendingEdit.baseRevision,
+              baseDbId: pendingEdit.baseDbId || "",
             });
           }
         }

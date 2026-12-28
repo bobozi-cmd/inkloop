@@ -558,6 +558,291 @@ class MultiProjectTests(unittest.TestCase):
         self.assertIn("解锁后写入 A", [n["title"] for n in snap_a_after["nodes"]])
         self.assertEqual([n["title"] for n in snap_b_after["nodes"]], ["B 节点"])
 
+    def test_replaced_database_at_same_path_rejects_stale_db_id_writes(self):
+        proj_a = self.init_project("same-path", "旧任务库", "旧节点")
+        registry = ProjectRegistry(self.registry_path)
+        entry_a, _ = registry.add(proj_a)
+
+        srv = server(None, 0, registry=registry)
+        thread = Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        port = srv.server_port
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", port, timeout=5)
+            try:
+                method = "POST" if body is not None else "GET"
+                hdrs = {"Host": f"127.0.0.1:{port}"}
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                hdrs.update(headers)
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                return resp.status, resp.read().decode("utf-8")
+            finally:
+                conn.close()
+
+        snap1 = json.loads(req(f"/api/task?project={entry_a.id}")[1])
+        token = snap1["token"]
+        old_db_id = snap1["project"]["db_id"]
+        self.assertEqual(len(old_db_id), 32)
+        st_c1, _ = req(
+            "/api/comments",
+            json.dumps({"node": "N-01", "body": "旧库评论"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_a.id, "X-Inkloop-Db": old_db_id},
+        )
+        self.assertEqual(st_c1, 201)
+
+        # Replace the directory with a brand-new task database at the EXACT same path,
+        # also containing N-01 and C-01 at revision 0.
+        backup = self.tmp / "same-path-old"
+        shutil.move(str(proj_a), str(backup))
+        self.init_project("same-path", "新任务库", "新节点")
+        snap2 = json.loads(req(f"/api/task?project={entry_a.id}")[1])
+        new_db_id = snap2["project"]["db_id"]
+        self.assertEqual(len(new_db_id), 32)
+        self.assertNotEqual(old_db_id, new_db_id)
+        st_c2, _ = req(
+            "/api/comments",
+            json.dumps({"node": "N-01", "body": "新库原始正文"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_a.id, "X-Inkloop-Db": new_db_id},
+        )
+        self.assertEqual(st_c2, 201)
+
+        # Empty X-Inkloop-Db header is rejected with 400.
+        st_empty, _ = req(
+            "/api/comments/edit",
+            json.dumps({"id": "C-01", "revision": 0, "body": "非法空标识"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_a.id, "X-Inkloop-Db": "   "},
+        )
+        self.assertEqual(st_empty, 400)
+
+        # Stale editor holding old_db_id is rejected with 409 project_db_changed; new DB C-01 stays untouched!
+        st_stale, raw_stale = req(
+            "/api/comments/edit",
+            json.dumps({"id": "C-01", "revision": 0, "body": "旧页面草稿覆盖尝试"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_a.id, "X-Inkloop-Db": old_db_id},
+        )
+        self.assertEqual(st_stale, 409)
+        self.assertEqual(json.loads(raw_stale).get("code"), "project_db_changed")
+
+        snap_after = json.loads(req(f"/api/task?project={entry_a.id}")[1])
+        c1 = snap_after["nodes"][0]["comments"][0]
+        self.assertEqual(c1["body"], "新库原始正文")
+        self.assertEqual(c1["revision"], 0)
+
+    def test_removing_pinned_default_rejects_implicit_writes_without_falling_over_to_second_project(self):
+        proj_a = self.init_project("pin-a", "项目 A", "A 节点")
+        proj_b = self.init_project("pin-b", "项目 B", "B 节点")
+        registry = ProjectRegistry(self.registry_path)
+        entry_a, _ = registry.add(proj_a)
+        entry_b, _ = registry.add(proj_b)
+
+        srv = server(None, 0, registry=registry)
+        thread = Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        port = srv.server_port
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", port, timeout=5)
+            try:
+                method = "POST" if body is not None else "GET"
+                hdrs = {"Host": f"127.0.0.1:{port}"}
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                hdrs.update(headers)
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                return resp.status, resp.read().decode("utf-8")
+            finally:
+                conn.close()
+
+        st_init, raw_init = req("/api/task")
+        self.assertEqual(st_init, 200)
+        init_snap = json.loads(raw_init)
+        self.assertEqual(init_snap["project"]["id"], entry_a.id)
+        token = init_snap["token"]
+
+        # Remove pinned default A from registry.
+        registry.remove(entry_a.id)
+
+        # Explicit A -> 404, implicit GET /api/task -> 404, implicit POST /api/requirements -> 404 (NEVER writes to B!).
+        self.assertEqual(req(f"/api/task?project={entry_a.id}")[0], 404)
+        st_imp_get, raw_imp_get = req("/api/task")
+        self.assertEqual(st_imp_get, 404)
+        self.assertEqual(json.loads(raw_imp_get).get("code"), "project_not_found")
+
+        st_imp_post, raw_imp_post = req(
+            "/api/requirements",
+            json.dumps({"title": "不应落到 B 的隐式需求"}),
+            **{"X-Inkloop": token},
+        )
+        self.assertEqual(st_imp_post, 404)
+        self.assertEqual(json.loads(raw_imp_post).get("code"), "project_not_found")
+
+        # Verify B was not touched by the implicit request.
+        snap_b = json.loads(req(f"/api/task?project={entry_b.id}")[1])
+        self.assertEqual([n["title"] for n in snap_b["nodes"]], ["B 节点"])
+
+        # Explicit write targeting B still works normally.
+        st_exp_b, _ = req(
+            "/api/requirements",
+            json.dumps({"title": "显式写入 B"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_b.id},
+        )
+        self.assertEqual(st_exp_b, 201)
+        snap_b_after = json.loads(req(f"/api/task?project={entry_b.id}")[1])
+        self.assertIn("显式写入 B", [n["title"] for n in snap_b_after["nodes"]])
+
+    def test_concurrent_cli_project_add_preserves_all_entries(self):
+        projects = [self.init_project(f"conc-{i}", f"并发项目 {i}") for i in range(8)]
+        env = os.environ.copy()
+        env["INKLOOP_REGISTRY"] = str(self.registry_path)
+
+        for _ in range(4):
+            if self.registry_path.exists():
+                self.registry_path.unlink()
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, str(ROOT / "inkloop"), "project", "add", str(p), "--json"],
+                    cwd=str(self.tmp),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for p in projects
+            ]
+            added_ids = []
+            try:
+                for proc in procs:
+                    out, err = proc.communicate(timeout=20)
+                    self.assertEqual(proc.returncode, 0, err or out)
+                    added_ids.append(json.loads(out)["id"])
+            finally:
+                for proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
+
+            listed = json.loads(self.run_cli("project", "list", "--json"))
+            listed_ids = [item["id"] for item in listed["projects"]]
+            self.assertEqual(len(listed_ids), 8)
+            self.assertEqual(set(listed_ids), set(added_ids))
+
+    def test_case_insensitive_path_dedup_and_case_sensitive_distinction(self):
+        upper_dir = self.init_project("Api", "API 项目")
+        lower_path = self.tmp / "api"
+        registry = ProjectRegistry(self.registry_path)
+        entry1, status1 = registry.add(upper_dir)
+        self.assertEqual(status1, "added")
+
+        is_case_insensitive = lower_path.exists() and os.path.samefile(upper_dir, lower_path)
+        if is_case_insensitive:
+            # Same directory via different case MUST deduplicate to the same ID.
+            entry2, status2 = registry.add(lower_path)
+            self.assertEqual(status2, "unchanged")
+            self.assertEqual(entry2.id, entry1.id)
+            self.assertEqual(len(registry.load()), 1)
+
+            # Starting ProjectManager from the differently-cased path matches the registered entry (no duplicate).
+            mgr = ProjectManager(default_db_path=lower_path / ".inkloop" / "task.db", registry=registry)
+            listing = mgr.list_projects()
+            self.assertEqual(len(listing["projects"]), 1)
+            self.assertEqual(listing["default_project_id"], entry1.id)
+
+            # Removing by differently-cased path removes the entry cleanly.
+            removed = registry.remove(str(lower_path))
+            self.assertEqual(removed.id, entry1.id)
+            self.assertEqual(registry.load(), [])
+        else:
+            # On case-sensitive volumes, Api and api are distinct directories with distinct IDs.
+            lower_dir = self.init_project("api", "小写 API 项目")
+            entry2, status2 = registry.add(lower_dir)
+            self.assertEqual(status2, "added")
+            self.assertNotEqual(entry2.id, entry1.id)
+            self.assertEqual(len(registry.load()), 2)
+
+        # Two genuinely separate directories always remain distinct on any filesystem.
+        other_dir = self.init_project("api-other", "独立项目")
+        e_a, _ = registry.add(upper_dir)
+        e_b, st_b = registry.add(other_dir)
+        self.assertEqual(st_b, "added")
+        self.assertNotEqual(e_a.id, e_b.id)
+
+    def test_conflicting_registry_mappings_rejected_without_overwriting_file(self):
+        dir1 = self.init_project("conf-1", "冲突一")
+        dir2 = self.init_project("conf-2", "冲突二")
+        dir3 = self.init_project("conf-3", "冲突三")
+        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        registry = ProjectRegistry(self.registry_path)
+
+        # Case 1: Same project ID pointing to two different directories.
+        same_id_payload = json.dumps(
+            {
+                "version": 1,
+                "projects": [
+                    {"id": "dup-id", "path": str(dir1), "alias": "", "added_at": ""},
+                    {"id": "dup-id", "path": str(dir2), "alias": "", "added_at": ""},
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        self.registry_path.write_text(same_id_payload, encoding="utf-8")
+        with self.assertRaises(ValidationError):
+            registry.add(dir3)
+        self.assertEqual(self.registry_path.read_text(encoding="utf-8"), same_id_payload)
+        with self.assertRaises(ValidationError):
+            registry.remove("dup-id")
+        self.assertEqual(self.registry_path.read_text(encoding="utf-8"), same_id_payload)
+        with self.assertRaises(ValidationError):
+            registry.prune()
+        self.assertEqual(self.registry_path.read_text(encoding="utf-8"), same_id_payload)
+
+        # Case 2: Same directory mapped to two different project IDs.
+        same_path_payload = json.dumps(
+            {
+                "version": 1,
+                "projects": [
+                    {"id": "id-one", "path": str(dir1), "alias": "", "added_at": ""},
+                    {"id": "id-two", "path": str(dir1), "alias": "", "added_at": ""},
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        self.registry_path.write_text(same_path_payload, encoding="utf-8")
+        for fn in (lambda: registry.add(dir3), lambda: registry.remove("id-one"), lambda: registry.prune()):
+            with self.assertRaises(ValidationError):
+                fn()
+            self.assertEqual(self.registry_path.read_text(encoding="utf-8"), same_path_payload)
+
+        # Case 3: Exact identical duplicates remain harmless and load cleanly.
+        exact_dup_payload = json.dumps(
+            {
+                "version": 1,
+                "projects": [
+                    {"id": "exact-1", "path": str(dir1), "alias": "同别名", "added_at": ""},
+                    {"id": "exact-1", "path": str(dir1), "alias": "同别名", "added_at": ""},
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        self.registry_path.write_text(exact_dup_payload, encoding="utf-8")
+        loaded = registry.load()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].id, "exact-1")
+
 
 if __name__ == "__main__":
     unittest.main()

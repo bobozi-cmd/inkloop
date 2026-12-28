@@ -178,6 +178,15 @@ class InkloopServer:
             raise ValidationError("请求中的项目标识不一致")
         return h_proj or q_proj
 
+    @staticmethod
+    def _extract_db_id(handler: InkloopRequestHandler) -> Optional[str]:
+        if "X-Inkloop-Db" not in handler.headers:
+            return None
+        raw = handler.headers.get("X-Inkloop-Db")
+        if raw is None or not raw.strip():
+            raise ValidationError("任务库标识不能为空")
+        return raw.strip()
+
     def dispatch_get(self, handler: InkloopRequestHandler) -> None:
         parsed = urlsplit(handler.path)
         route = parsed.path
@@ -193,7 +202,10 @@ class InkloopServer:
             try:
                 project_id = self._extract_project_id(query, handler)
                 ctx, project_meta = self.projects.resolve(project_id)
-                payload = ctx.service.snapshot().to_dict()
+                snap = ctx.service.snapshot()
+                payload = snap.to_dict()
+                project_meta = dict(project_meta)
+                project_meta["db_id"] = snap.db_id
                 payload["project"] = project_meta
                 payload["token"] = self.token
                 return handler.send_data(payload)
@@ -237,9 +249,11 @@ class InkloopServer:
         query = parse_qs(parsed.query, keep_blank_values=True)
         try:
             project_id = self._extract_project_id(query, handler)
+            expected_db_id = self._extract_db_id(handler)
             ctx, _ = self.projects.resolve(project_id)
             data = handler._read_json_body()
-            payload, status_code = endpoint(ctx.service, data)
+            with ctx.db.expect_instance(expected_db_id):
+                payload, status_code = endpoint(ctx.service, data)
             handler.send_data(payload, code=status_code)
         except InkloopError as exc:
             handler.send_data(self._error_payload(exc), code=exc.status_code)

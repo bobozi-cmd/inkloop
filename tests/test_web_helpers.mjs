@@ -871,6 +871,7 @@ test("ApiClient scopes task, artifact, and POST requests with projectId", async 
   });
   client.setToken("tok-1");
   client.setProjectId("api-3b7e1d");
+  client.setDbId("db-aaaa1111");
 
   assert.equal(
     ApiClient.artifactUrl("A-01", "raw", { projectId: "api-3b7e1d", revId: 7, download: true }),
@@ -880,13 +881,16 @@ test("ApiClient scopes task, artifact, and POST requests with projectId", async 
 
   await client.fetchTask();
   await client.post("/api/comments", { node: "N-01", body: "hi" });
+  await client.post("/api/comments/edit", { id: "C-01", revision: 0, body: "x" }, "err", { dbId: "db-override" });
   await client.fetchArtifactMeta("A-01", 2);
 
   assert.equal(calls[0].url, "/api/task?project=api-3b7e1d");
   assert.equal(calls[1].url, "/api/comments");
   assert.equal(calls[1].opts.headers["X-Inkloop"], "tok-1");
   assert.equal(calls[1].opts.headers["X-Inkloop-Project"], "api-3b7e1d");
-  assert.equal(calls[2].url, "/api/artifacts/A-01/meta?project=api-3b7e1d&rev=2");
+  assert.equal(calls[1].opts.headers["X-Inkloop-Db"], "db-aaaa1111");
+  assert.equal(calls[2].opts.headers["X-Inkloop-Db"], "db-override");
+  assert.equal(calls[3].url, "/api/artifacts/A-01/meta?project=api-3b7e1d&rev=2");
 });
 
 test("TaskStore isolates drafts per project and resets transient view state on switchProject", () => {
@@ -974,8 +978,11 @@ test("parseLocationState distinguishes omitted project param from empty, whitesp
   }
 });
 
-test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision per project across switches", () => {
+test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision and baseDbId per project across switches", () => {
   const store = new TaskStore({ projectId: "proj-b", selectedId: "N-01" });
+  store.setTask({ title: "B", goal: "", project: { id: "proj-b", db_id: "db-b-1" }, artifacts: [], nodes: [] });
+  assert.equal(store.loadedDbId, "db-b-1");
+
   store.saveFormDraft(
     "node:edit:N-01",
     {
@@ -983,6 +990,7 @@ test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision per 
       body: "我的正文草稿",
       status: "todo",
       baseRevision: 0,
+      baseDbId: "db-b-1",
       baseTitle: "旧标题",
       baseBody: "旧正文",
       baseStatus: "todo",
@@ -992,10 +1000,17 @@ test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision per 
     },
     "proj-b"
   );
-  store.saveCommentEditDraft("C-01", "未保存评论修改", "proj-b", "N-01", 0);
+  store.saveFormDraft(
+    "global:add",
+    { location: "docs/spec.md", title: "规范", summary: "说明文本", baseDbId: "db-b-1" },
+    "proj-b"
+  );
+  store.saveCommentEditDraft("C-01", "未保存评论修改", "proj-b", "N-01", 0, "db-b-1");
 
   store.switchProject("proj-a");
+  assert.equal(store.loadedDbId, "");
   assert.equal(store.getFormDraft("node:edit:N-01"), null);
+  assert.equal(store.getFormDraft("global:add"), null);
   assert.equal(store.getPendingCommentEdit("proj-a", "N-01"), null);
 
   store.switchProject("proj-b");
@@ -1004,6 +1019,7 @@ test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision per 
     body: "我的正文草稿",
     status: "todo",
     baseRevision: 0,
+    baseDbId: "db-b-1",
     baseTitle: "旧标题",
     baseBody: "旧正文",
     baseStatus: "todo",
@@ -1011,16 +1027,25 @@ test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision per 
     dirtyBody: true,
     dirtyStatus: false,
   });
+  assert.deepEqual(store.getFormDraft("global:add"), {
+    location: "docs/spec.md",
+    title: "规范",
+    summary: "说明文本",
+    baseDbId: "db-b-1",
+  });
   assert.deepEqual(store.getPendingCommentEdit("proj-b", "N-01"), {
     commentId: "C-01",
     body: "未保存评论修改",
     nodeId: "N-01",
     projectId: "proj-b",
     baseRevision: 0,
+    baseDbId: "db-b-1",
   });
 
   store.clearFormDraft("node:edit:N-01", "proj-b");
+  store.clearFormDraft("global:add", "proj-b");
   store.clearCommentEditDraft("C-01", "proj-b");
   assert.equal(store.getFormDraft("node:edit:N-01", "proj-b"), null);
+  assert.equal(store.getFormDraft("global:add", "proj-b"), null);
   assert.equal(store.getPendingCommentEdit("proj-b", "N-01"), null);
 });

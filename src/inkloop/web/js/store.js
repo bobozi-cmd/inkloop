@@ -54,6 +54,7 @@ export class TaskStore {
   constructor({ selectedId = "", collapsed = false, projectId = "" } = {}) {
     this.projectId = projectId || "";
     this.loadedProjectId = "";
+    this.loadedDbId = "";
     this.projects = [];
     this.defaultProjectId = "";
     this.projectError = "";
@@ -182,6 +183,7 @@ export class TaskStore {
   setTask(nextTask) {
     this.task = nextTask;
     this.loadedProjectId = nextTask?.project?.id || this.projectId || "";
+    this.loadedDbId = nextTask?.project?.db_id || "";
     this.notify("task");
   }
 
@@ -327,7 +329,14 @@ export class TaskStore {
     if (key) this.formDrafts.delete(key);
   }
 
-  saveCommentEditDraft(commentId, body, projectId = this.projectId, nodeId = this.selectedId, baseRevision = null) {
+  saveCommentEditDraft(
+    commentId,
+    body,
+    projectId = this.projectId,
+    nodeId = this.selectedId,
+    baseRevision = null,
+    baseDbId = ""
+  ) {
     const key = this._draftKey(commentId, projectId);
     if (key) {
       this.commentEditDrafts.set(key, {
@@ -336,6 +345,7 @@ export class TaskStore {
         nodeId: nodeId || "",
         projectId: projectId || "",
         baseRevision: typeof baseRevision === "number" ? baseRevision : null,
+        baseDbId: baseDbId || "",
       });
     }
   }
@@ -366,6 +376,7 @@ export class TaskStore {
     }
     this.projectId = nextProjectId || "";
     this.loadedProjectId = "";
+    this.loadedDbId = "";
     this.projectError = "";
     this.task = null;
     this.previousRaw = null;

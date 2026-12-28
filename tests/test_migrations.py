@@ -70,7 +70,7 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(ref, "A-01")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
 
     def test_v3_and_v6_migration_seeds_global_artifact_revisions(self):
         for old_version in (3, 6):
@@ -90,7 +90,7 @@ class MigrationTests(InkloopTestCase):
                   PRAGMA user_version={old_version};
                 """)
                 view = json.loads(self.cli("show", "--json"))
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -148,7 +148,7 @@ class MigrationTests(InkloopTestCase):
           PRAGMA user_version=7;
         """)
         view = json.loads(self.cli("show", "--json"))
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
         art = view["artifacts"][0]
         self.assertEqual(art["revision"], 0)
         self.assertEqual(art["title"], "架构图")
@@ -177,7 +177,7 @@ class MigrationTests(InkloopTestCase):
           PRAGMA user_version=9;
         """)
         view = json.loads(self.cli("show", "--json"))
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
         self.assertEqual(
             db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='node_stage_active'").fetchall(),
             [],
@@ -193,3 +193,28 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(by_id["N-04"]["parents"], ["N-03"])
         self.assertEqual(by_id["N-05"]["parents"], ["N-04"])
         self.assertEqual(by_id["N-05"]["parent_id"], "N-04")
+
+    def test_v10_to_v11_migration_backfills_persistent_unique_task_instance_id(self):
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          PRAGMA foreign_keys=OFF;
+          ALTER TABLE task RENAME TO task_v10;
+          CREATE TABLE task (
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              title TEXT NOT NULL,
+              goal TEXT NOT NULL
+          );
+          INSERT INTO task(id, title, goal) SELECT id, title, goal FROM task_v10;
+          DROP TABLE task_v10;
+          PRAGMA user_version=10;
+          PRAGMA foreign_keys=ON;
+        """)
+        self.cli("show", "--json")
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+        first_id = db.execute("SELECT instance_id FROM task WHERE id=1").fetchone()[0]
+        self.assertEqual(len(first_id), 32)
+        # Re-opening preserves the exact same persistent instance_id.
+        self.cli("show", "--json")
+        second_id = db.execute("SELECT instance_id FROM task WHERE id=1").fetchone()[0]
+        self.assertEqual(first_id, second_id)

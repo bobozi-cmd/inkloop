@@ -705,6 +705,7 @@ export class TextEditorDialog {
     maxLength = 8000,
     submitLabel = "",
     projectId = "",
+    dbId = "",
     nodeId = "",
     commentId = "",
     onApply,
@@ -712,8 +713,10 @@ export class TextEditorDialog {
     onSuspend = null,
   }) {
     const ownerProjectId = projectId || this.store.loadedProjectId || this.store.projectId;
+    const ownerDbId = dbId || this.store.loadedDbId || "";
     this._session = {
       projectId: ownerProjectId,
+      dbId: ownerDbId,
       nodeId: nodeId || "",
       commentId: commentId || "",
       onApply,

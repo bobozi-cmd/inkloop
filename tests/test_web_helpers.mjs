@@ -1049,3 +1049,54 @@ test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision and 
   assert.equal(store.getFormDraft("global:add", "proj-b"), null);
   assert.equal(store.getPendingCommentEdit("proj-b", "N-01"), null);
 });
+
+test("TaskStore binds composer drafts to dbId and exposes stale drafts when DB changes at same path", () => {
+  const store = new TaskStore({ projectId: "proj-a", selectedId: "N-01" });
+  store.setTask({ title: "Old DB", goal: "", project: { id: "proj-a", db_id: "db-old" }, artifacts: [], nodes: [] });
+  store.saveDraft("N-01", "旧库新评论草稿");
+  assert.equal(store.getDraft("N-01", "proj-a", "db-old"), "旧库新评论草稿");
+
+  // Switch to proj-b, replace proj-a's DB with db-new, then switch back to proj-a.
+  store.switchProject("proj-b", { currentDraft: "旧库新评论草稿", currentDraftDbId: "db-old" });
+  store.setTask({ title: "B", goal: "", project: { id: "proj-b", db_id: "db-b" }, artifacts: [], nodes: [] });
+  store.switchProject("proj-a");
+  // Before snapshot loads (dbId empty), DB-scoped draft must NOT leak into composer.
+  assert.equal(store.getDraft("N-01", "proj-a", ""), "");
+
+  // After new DB snapshot loads, composer draft is empty while stale draft remains copyable.
+  store.setTask({ title: "New DB", goal: "", project: { id: "proj-a", db_id: "db-new" }, artifacts: [], nodes: [] });
+  assert.equal(store.getDraft("N-01", "proj-a", "db-new"), "");
+  const stale = store.getStaleDraft("N-01", "proj-a", "db-new");
+  assert.equal(stale?.text, "旧库新评论草稿");
+  assert.equal(stale?.dbId, "db-old");
+
+  // Typing or clearing a draft in db-new must NOT destroy the uncopied stale draft from db-old.
+  store.saveDraft("N-01", "新库草稿", "proj-a", "db-new");
+  assert.equal(store.getDraft("N-01", "proj-a", "db-new"), "新库草稿");
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new")?.text, "旧库新评论草稿");
+  store.saveDraft("N-01", "", "proj-a", "db-new");
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new")?.text, "旧库新评论草稿");
+
+  // Explicit dismissal clears the stale draft cleanly.
+  store.clearStaleDrafts("N-01", "proj-a", "db-new");
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new"), null);
+
+  // Promote form draft preserves target and targetBaseRevision across switches.
+  store.saveFormDraft(
+    "global:promote:A-02",
+    {
+      target: "A-01",
+      targetBaseRevision: 0,
+      title: "FileA",
+      baseTitle: "FileA",
+      dirtyTitle: false,
+      baseDbId: "db-new",
+    },
+    "proj-a"
+  );
+  store.switchProject("proj-b");
+  assert.equal(store.getFormDraft("global:promote:A-02"), null);
+  store.switchProject("proj-a");
+  assert.equal(store.getFormDraft("global:promote:A-02")?.target, "A-01");
+  assert.equal(store.getFormDraft("global:promote:A-02")?.targetBaseRevision, 0);
+});

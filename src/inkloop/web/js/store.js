@@ -294,23 +294,74 @@ export class TaskStore {
     this.notify("projects");
   }
 
-  _draftKey(nodeId, projectId = this.projectId) {
+  _draftKey(nodeId, projectId = this.projectId, dbId = "") {
     if (!nodeId) return "";
-    return projectId ? `${projectId}:${nodeId}` : nodeId;
+    const parts = [];
+    if (projectId) parts.push(projectId);
+    if (dbId) parts.push(dbId);
+    parts.push(nodeId);
+    return parts.join(":");
   }
 
-  saveDraft(nodeId, value, projectId = this.projectId) {
-    const key = this._draftKey(nodeId, projectId);
-    if (key) this.drafts.set(key, value);
+  saveDraft(nodeId, value, projectId = this.projectId, dbId = this.loadedDbId) {
+    const key = this._draftKey(nodeId, projectId, dbId);
+    if (!key) return;
+    if (!value) {
+      this.drafts.delete(key);
+      return;
+    }
+    this.drafts.set(key, {
+      text: String(value),
+      nodeId: nodeId || "",
+      projectId: projectId || "",
+      dbId: dbId || "",
+    });
   }
 
-  getDraft(nodeId, projectId = this.projectId) {
-    const key = this._draftKey(nodeId, projectId);
-    return (key && this.drafts.get(key)) || "";
+  getDraft(nodeId, projectId = this.projectId, dbId = this.loadedDbId) {
+    if (!nodeId) return "";
+    const key = this._draftKey(nodeId, projectId, dbId);
+    const hit = key ? this.drafts.get(key) : null;
+    if (hit) return typeof hit === "string" ? hit : hit.text || "";
+    // Legacy/unit-test drafts saved without dbId still match when no dbId is bound on either side.
+    if (!dbId) {
+      const fallbackKey = this._draftKey(nodeId, projectId, "");
+      const fallback = fallbackKey ? this.drafts.get(fallbackKey) : null;
+      if (fallback && (typeof fallback === "string" || !fallback.dbId)) {
+        return typeof fallback === "string" ? fallback : fallback.text || "";
+      }
+    }
+    return "";
   }
 
-  clearDraft(nodeId, projectId = this.projectId) {
-    const key = this._draftKey(nodeId, projectId);
+  getStaleDraft(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    if (!nodeId || !currentDbId) return null;
+    const targetProject = projectId || "";
+    let latest = null;
+    for (const [key, entry] of this.drafts.entries()) {
+      if (!entry || typeof entry === "string") continue;
+      if (entry.projectId !== targetProject || entry.nodeId !== nodeId) continue;
+      if (entry.dbId && entry.dbId !== currentDbId && entry.text) {
+        latest = { key, ...entry };
+      }
+    }
+    return latest;
+  }
+
+  clearStaleDrafts(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    if (!nodeId) return;
+    const targetProject = projectId || "";
+    for (const [key, entry] of [...this.drafts.entries()]) {
+      if (!entry || typeof entry === "string") continue;
+      if (entry.projectId !== targetProject || entry.nodeId !== nodeId) continue;
+      if (entry.dbId && (!currentDbId || entry.dbId !== currentDbId)) {
+        this.drafts.delete(key);
+      }
+    }
+  }
+
+  clearDraft(nodeId, projectId = this.projectId, dbId = this.loadedDbId) {
+    const key = this._draftKey(nodeId, projectId, dbId);
     if (key) this.drafts.delete(key);
   }
 
@@ -370,9 +421,9 @@ export class TaskStore {
     return null;
   }
 
-  switchProject(nextProjectId, { currentDraft = null, view = "graph", selectedId = "" } = {}) {
+  switchProject(nextProjectId, { currentDraft = null, currentDraftDbId = this.loadedDbId, view = "graph", selectedId = "" } = {}) {
     if (this.selectedId && currentDraft != null) {
-      this.saveDraft(this.selectedId, currentDraft, this.projectId);
+      this.saveDraft(this.selectedId, currentDraft, this.projectId, currentDraftDbId);
     }
     this.projectId = nextProjectId || "";
     this.loadedProjectId = "";
@@ -394,9 +445,11 @@ export class TaskStore {
     this.notify("project");
   }
 
-  selectNode(id, currentDraft = null) {
+  selectNode(id, currentDraft = null, currentDraftDbId = this.loadedDbId) {
     if (this.selectedId === id) return false;
-    if (this.selectedId && currentDraft != null) this.saveDraft(this.selectedId, currentDraft);
+    if (this.selectedId && currentDraft != null) {
+      this.saveDraft(this.selectedId, currentDraft, this.projectId, currentDraftDbId);
+    }
     this.selectedId = id || "";
     this.resolvedTab = false;
     this.notify("selection");

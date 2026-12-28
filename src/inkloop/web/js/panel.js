@@ -126,6 +126,55 @@ export class NodePanelView {
     if (submit) submit.disabled = !ready || !this.composerField.value.trim() || this.store.saving || this.store.isEditing;
     const expand = $("#expandComposer");
     if (expand) expand.disabled = !ready || this.store.saving || this.store.isEditing;
+    this.syncStaleDraft();
+  }
+
+  syncStaleDraft() {
+    const box = $("#staleDraftBox");
+    if (!box) return;
+    const projectId = this.store.loadedProjectId || this.store.projectId;
+    const currentDbId = this.store.loadedDbId;
+    const nodeId = this.store.selectedId;
+    const stale =
+      this.store.isProjectReady() && nodeId && currentDbId
+        ? this.store.getStaleDraft(nodeId, projectId, currentDbId)
+        : null;
+    if (!stale) {
+      box.hidden = true;
+      box.replaceChildren();
+      delete box.dataset.staleKey;
+      return;
+    }
+    const sig = `${stale.key}:${stale.text}`;
+    if (!box.hidden && box.dataset.staleKey === sig) return;
+    box.dataset.staleKey = sig;
+    box.hidden = false;
+    const head = el("div", "staleDraftHead");
+    const msg = el("span", "", "原任务库已被替换，以下旧草稿已隔离保留（不会发送到当前新库）：");
+    const actions = el("div", "staleDraftActions");
+    const copyBtn = el("button", "", "复制");
+    copyBtn.type = "button";
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard?.writeText(stale.text);
+        copyBtn.textContent = "已复制";
+      } catch {
+        area.select();
+      }
+    };
+    const clearBtn = el("button", "", "清除旧草稿");
+    clearBtn.type = "button";
+    clearBtn.onclick = () => {
+      this.store.clearStaleDrafts(nodeId, projectId, currentDbId);
+      this.syncStaleDraft();
+    };
+    actions.append(copyBtn, clearBtn);
+    head.append(msg, actions);
+    const area = el("textarea", "staleDraftText");
+    area.readOnly = true;
+    area.value = stale.text;
+    area.setAttribute("aria-label", "旧任务库评论草稿");
+    box.replaceChildren(head, area);
   }
 
   createNodeCard(node, matches, bound, onSelect, foldOptions = null) {

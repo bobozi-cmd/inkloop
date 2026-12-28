@@ -41,6 +41,7 @@ export class InkloopApp {
     this._projectMenuOpen = false;
     this._projectSearch = "";
     this._projectsRefreshTimer = 0;
+    this._composerOwner = { projectId: "", dbId: "", nodeId: "" };
 
     this.api = new ApiClient();
     if (initialProjectId) this.api.setProjectId(initialProjectId);
@@ -227,10 +228,24 @@ export class InkloopApp {
     }
   }
 
+  _resetComposerOwner(nodeId = this.store.selectedId) {
+    this._composerOwner = {
+      projectId: this.store.loadedProjectId || this.store.projectId || "",
+      dbId: this.store.loadedDbId || "",
+      nodeId: nodeId || "",
+    };
+  }
+
   choose(id) {
-    if (!this.store.selectNode(id, this.composerField.value)) return;
+    const prevDbId = this._composerOwner.dbId || this.store.loadedDbId;
+    if (!this.store.selectNode(id, this.composerField.value, prevDbId)) return;
     if (id && this.store.activeView !== "global") this._replaceUrl(id);
-    this.composerField.value = this.store.getDraft(id);
+    this.composerField.value = this.store.getDraft(
+      id,
+      this.store.loadedProjectId || this.store.projectId,
+      this.store.loadedDbId
+    );
+    this._resetComposerOwner(id);
     $("#error").textContent = "";
     $("#stream").scrollTop = 0;
     $(".detail").scrollTop = 0;
@@ -433,7 +448,13 @@ export class InkloopApp {
     this.panel.suspendActiveEditor();
     this.viewer.close();
     this.dialogs.closeAllForProjectSwitch({ preserveDrafts: true });
-    this.store.switchProject("", { currentDraft: this.composerField.value, view: this.store.activeView });
+    this.store.switchProject("", {
+      currentDraft: this.composerField.value,
+      currentDraftDbId: this._composerOwner.dbId || this.store.loadedDbId,
+      view: this.store.activeView,
+    });
+    this.composerField.value = "";
+    this._composerOwner = { projectId: "", dbId: "", nodeId: "" };
     this.store.projectError = reason || "无效的项目链接，请从顶栏选择有效项目。";
     this.api.setProjectId(null);
     this.api.setDbId(null);
@@ -479,6 +500,7 @@ export class InkloopApp {
 
     this.store.switchProject(targetId, {
       currentDraft: this.composerField.value,
+      currentDraftDbId: this._composerOwner.dbId || this.store.loadedDbId,
       view: nextView,
       selectedId: nextSelected,
     });
@@ -486,7 +508,9 @@ export class InkloopApp {
     this.api.setDbId(null);
 
     $("#filter").value = $("#filter").dataset.last = "all";
-    this.composerField.value = this.store.getDraft(nextSelected);
+    this.composerField.value = "";
+    this._composerOwner = { projectId: targetId, dbId: "", nodeId: nextSelected };
+    this.panel.syncComposer();
     $("#error").textContent = "";
     this.canvas.resetViewport();
     this._syncViewDom();
@@ -548,8 +572,15 @@ export class InkloopApp {
           $("#live").textContent = "本地在线";
           $("#live").className = "on";
           if (this.store.selectedId && this.composerField.value) {
-            this.store.saveDraft(this.store.selectedId, this.composerField.value, this.store.projectId);
+            this.store.saveDraft(
+              this._composerOwner.nodeId || this.store.selectedId,
+              this.composerField.value,
+              this._composerOwner.projectId || this.store.projectId,
+              this._composerOwner.dbId || this.store.loadedDbId
+            );
           }
+          this.composerField.value = "";
+          this._composerOwner = { projectId: this.store.projectId, dbId: "", nodeId: this.store.selectedId };
           this.textEditor.suspendForProjectUnavailable();
           this.panel.suspendActiveEditor();
           this.store.projectError = err.message || "该项目不存在或已不可用";
@@ -586,6 +617,10 @@ export class InkloopApp {
         this._replaceUrl(location.hash.slice(1));
       }
       const recoveringFromEmpty = !this.store.task;
+      const prevProjectId = this.store.loadedProjectId || this.store.projectId;
+      const prevDbId = this.store.loadedDbId;
+      const prevNodeId = this.store.selectedId;
+      const nextDbId = next.project?.db_id || "";
       if (
         !recoveringFromEmpty &&
         (this.store.isEditing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen())
@@ -593,18 +628,41 @@ export class InkloopApp {
         if (this.store.task) this.store.task.token = next.token;
         this.panel.syncActiveEditorWithSnapshot(next);
         this.dialogs.syncWithIncomingSnapshot(next);
-        if (next.project?.db_id && this.store.loadedDbId && next.project.db_id !== this.store.loadedDbId) {
+        if (nextDbId && prevDbId && nextDbId !== prevDbId) {
           $("#error").textContent = "目标项目的任务库已被替换，已保留当前草稿并拒绝写入新库，请先复制草稿再取消编辑。";
         }
         return;
       }
+      if (this.composerField.value) {
+        const compDbId = this._composerOwner.dbId || prevDbId;
+        const compProjId = this._composerOwner.projectId || prevProjectId;
+        const compNodeId = this._composerOwner.nodeId || prevNodeId;
+        if (compDbId && nextDbId && compDbId !== nextDbId) {
+          if (compNodeId) {
+            this.store.saveDraft(compNodeId, this.composerField.value, compProjId, compDbId);
+          }
+          this.composerField.value = "";
+          this._composerOwner = { projectId: next.project?.id || this.store.projectId, dbId: nextDbId, nodeId: "" };
+        }
+      }
       const renderErrorMsg = "界面渲染失败，下一次刷新将自动重试。";
       this.store.setTask(next);
-      this.api.setDbId(next.project?.db_id || null);
+      this.api.setDbId(nextDbId || null);
       this.dialogs.syncProjectAvailability();
       this.textEditor.syncProjectAvailability();
       try {
         this.render();
+        if (recoveringFromEmpty || (prevDbId && nextDbId && prevDbId !== nextDbId)) {
+          const curId = this.store.selectedId;
+          if (!this.composerField.value && curId) {
+            const matched = this.store.getDraft(curId, this.store.loadedProjectId, this.store.loadedDbId);
+            if (matched) {
+              this.composerField.value = matched;
+              this._resetComposerOwner(curId);
+            }
+          }
+          this.panel.syncComposer();
+        }
         this.store.commitSnapshot(raw);
         if ($("#error").textContent === renderErrorMsg) $("#error").textContent = "";
       } catch (err) {
@@ -650,8 +708,11 @@ export class InkloopApp {
         if (body.trim() !== item.body) this.store.resolvedTab = false;
       }
       if (!item) {
-        if (this.composerField.value === body) this.composerField.value = "";
-        this.store.clearDraft(node, projectId);
+        if (this.composerField.value === body) {
+          this.composerField.value = "";
+          this._resetComposerOwner(node);
+        }
+        this.store.clearDraft(node, projectId, dbId);
         this.store.resolvedTab = false;
       }
       this.store.invalidateCache();
@@ -1039,13 +1100,23 @@ export class InkloopApp {
       };
     }
 
-    this.composerField.oninput = () => this.panel.syncComposer();
+    this.composerField.oninput = () => {
+      if (this.composerField.value) {
+        if (!this._composerOwner.dbId || !this._composerOwner.projectId || !this._composerOwner.nodeId) {
+          this._resetComposerOwner();
+        }
+      } else {
+        this._resetComposerOwner();
+      }
+      this.panel.syncComposer();
+    };
     shortcuts(this.composerField, $("#composer"));
     $("#expandComposer").onclick = () => {
       if (!this.store.isProjectReady() || this.store.saving || this.store.isEditing || !this.store.selectedId) return;
-      const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
-      const ownerDbId = this.store.loadedDbId || "";
-      const ownerNodeId = this.store.selectedId;
+      const hasText = Boolean(this.composerField.value);
+      const ownerProjectId = (hasText && this._composerOwner.projectId) || this.store.loadedProjectId || this.store.projectId;
+      const ownerDbId = (hasText && this._composerOwner.dbId) || this.store.loadedDbId || "";
+      const ownerNodeId = (hasText && this._composerOwner.nodeId) || this.store.selectedId;
       this.textEditor.open({
         title: "发表评论 · " + ownerNodeId,
         value: this.composerField.value,
@@ -1056,27 +1127,41 @@ export class InkloopApp {
         dbId: ownerDbId,
         nodeId: ownerNodeId,
         onSuspend: val => {
-          if (this.store.projectId === ownerProjectId && this.store.selectedId === ownerNodeId) {
+          const sameDb = !ownerDbId || !this.store.loadedDbId || ownerDbId === this.store.loadedDbId;
+          if (sameDb && this.store.projectId === ownerProjectId && this.store.selectedId === ownerNodeId) {
             this.composerField.value = val;
+            this._composerOwner = { projectId: ownerProjectId, dbId: ownerDbId, nodeId: ownerNodeId };
           }
-          this.store.saveDraft(ownerNodeId, val, ownerProjectId);
+          this.store.saveDraft(ownerNodeId, val, ownerProjectId, ownerDbId);
+          this.panel.syncComposer();
         },
         onApply: val => {
-          if (this.store.projectId !== ownerProjectId || this.store.selectedId !== ownerNodeId) {
-            this.store.saveDraft(ownerNodeId, val, ownerProjectId);
+          const sameDb = !ownerDbId || !this.store.loadedDbId || ownerDbId === this.store.loadedDbId;
+          if (!sameDb || this.store.projectId !== ownerProjectId || this.store.selectedId !== ownerNodeId) {
+            this.store.saveDraft(ownerNodeId, val, ownerProjectId, ownerDbId);
+            this.panel.syncComposer();
             return;
           }
           this.composerField.value = val;
+          this._composerOwner = { projectId: ownerProjectId, dbId: ownerDbId, nodeId: ownerNodeId };
           this.panel.syncComposer();
           this.composerField.focus();
         },
         onSubmit: val => {
+          const sameDb = !ownerDbId || !this.store.loadedDbId || ownerDbId === this.store.loadedDbId;
           if (!this.store.isProjectReady(ownerProjectId) || this.store.selectedId !== ownerNodeId) {
-            this.store.saveDraft(ownerNodeId, val, ownerProjectId);
+            this.store.saveDraft(ownerNodeId, val, ownerProjectId, ownerDbId);
+            this.panel.syncComposer();
             return;
           }
-          this.composerField.value = val;
-          this.panel.syncComposer();
+          if (sameDb) {
+            this.composerField.value = val;
+            this._composerOwner = { projectId: ownerProjectId, dbId: ownerDbId, nodeId: ownerNodeId };
+            this.panel.syncComposer();
+          } else {
+            this.store.saveDraft(ownerNodeId, val, ownerProjectId, ownerDbId);
+            this.panel.syncComposer();
+          }
           if (!this.store.saving && !this.store.isEditing && val.trim()) {
             this.changeComment(null, "", val, ownerProjectId, ownerDbId);
           }
@@ -1087,7 +1172,9 @@ export class InkloopApp {
     $("#composer").onsubmit = e => {
       e.preventDefault();
       if (!this.store.saving && !this.store.isEditing && this.composerField.value.trim()) {
-        this.changeComment(null, "", this.composerField.value);
+        const ownerProjectId = this._composerOwner.projectId || this.store.loadedProjectId;
+        const ownerDbId = this._composerOwner.dbId || this.store.loadedDbId;
+        this.changeComment(null, "", this.composerField.value, ownerProjectId, ownerDbId);
       }
     };
   }

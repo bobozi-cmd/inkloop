@@ -7,6 +7,7 @@ import sqlite3
 from .db import Database
 from .domain import CommentAction, EdgeRelation, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
+from .projects import ProjectManager, ProjectRegistry
 from .server import InkloopServer
 from .skill_docs import SkillInstaller
 
@@ -268,12 +269,15 @@ class InkloopCLI:
 
     def build_parser(self) -> argparse.ArgumentParser:
         p = argparse.ArgumentParser(prog="inkloop", description="Inkloop · 回笺")
-        p.add_argument("--project", type=Path, default=Path.cwd(), help="项目目录，默认当前目录")
+        p.add_argument("--project", type=Path, default=None, help="项目目录，默认当前目录")
         sub = p.add_subparsers(dest="command", required=True)
 
         init = sub.add_parser("init", help="初始化当前任务")
         init.add_argument("title")
         init.add_argument("--goal", default="")
+        init.add_argument("--register", action="store_true", help="初始化后顺带登记到用户级项目列表")
+        init.add_argument("--alias", default="", help="配合 --register 设置项目别名")
+        init.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径（默认 ~/.inkloop/projects.json）")
 
         add = sub.add_parser("add", help="添加任务节点")
         add.add_argument("title")
@@ -339,7 +343,33 @@ class InkloopCLI:
             if action == CommentAction.EDIT:
                 cmd.add_argument("body")
 
-        sub.add_parser("serve", help="启动本地 Web UI").add_argument("--port", type=int, default=7842)
+        serve = sub.add_parser("serve", help="启动本地 Web UI（默认支持切换已登记项目）")
+        serve.add_argument("--port", type=int, default=7842)
+        serve.add_argument("--single", action="store_true", help="仅服务当前单个项目，不加载用户级项目登记册")
+        serve.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径（默认 ~/.inkloop/projects.json）")
+
+        proj = sub.add_parser("project", help="管理用户级多项目登记册（默认 ~/.inkloop/projects.json）").add_subparsers(
+            dest="action", required=True
+        )
+        p_add = proj.add_parser("add", help="登记已初始化的项目目录（支持单入口切换）")
+        p_add.add_argument("path", nargs="?", type=Path, help="项目目录（省略时使用 --project 或当前目录）")
+        p_add.add_argument("--alias", default=None, help="自定义显示名称（64 字以内单行文本）")
+        p_add.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径")
+        p_add.add_argument("--json", action="store_true")
+
+        p_list = proj.add_parser("list", help="列出已登记项目")
+        p_list.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径")
+        p_list.add_argument("--json", action="store_true")
+
+        p_rm = proj.add_parser("remove", help="从登记册移除项目（不删除磁盘文件）")
+        p_rm.add_argument("ref", metavar="ID|PATH", help="项目编号或目录路径")
+        p_rm.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径")
+        p_rm.add_argument("--json", action="store_true")
+
+        p_prune = proj.add_parser("prune", help="清理目录或 task.db 已缺失的失效登记项")
+        p_prune.add_argument("--dry-run", action="store_true", help="仅预览待清理项，不写入变更")
+        p_prune.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径")
+        p_prune.add_argument("--json", action="store_true")
 
         artifacts = sub.add_parser("artifact", help="关联或移除任务、节点的产物").add_subparsers(
             dest="action", required=True
@@ -566,24 +596,105 @@ class InkloopCLI:
         else:
             print(result.format_line())
 
+    def _cmd_project(self, args, project_arg: Path) -> None:
+        registry = ProjectRegistry(path=args.registry)
+        if args.action == "add":
+            target_dir = args.path if args.path is not None else project_arg
+            entry, status = registry.add(target_dir, alias=args.alias)
+            payload = {
+                "status": status,
+                "id": entry.id,
+                "name": entry.name,
+                "alias": entry.alias,
+                "path": str(entry.path),
+                "registry": str(registry.path),
+            }
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                labels = {"added": "已登记项目：", "updated": "已更新项目别名：", "unchanged": "项目已在登记册中："}
+                alias_str = f"（别名：{entry.alias}）" if entry.alias else ""
+                print(f"{labels.get(status, status)}{entry.id}  {entry.path}{alias_str}")
+        elif args.action == "list":
+            manager = ProjectManager(registry=registry)
+            listing = manager.list_projects()
+            if args.json:
+                print(json.dumps(listing, ensure_ascii=False, indent=2))
+            else:
+                items = listing["projects"]
+                if not items:
+                    print("暂无已登记项目。可运行 inkloop project add [项目目录] 登记。")
+                    return
+                for item in items:
+                    state = item["task_title"] if item["available"] else f"不可用（{item['error']}）"
+                    print(f"  {item['id']}  {item['display_name']}  {state}  {item['short_path']}")
+        elif args.action == "remove":
+            removed = registry.remove(args.ref)
+            payload = {"status": "removed", "id": removed.id, "path": str(removed.path), "registry": str(registry.path)}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"已移出项目登记册：{removed.id}  {removed.path}")
+        elif args.action == "prune":
+            removed = registry.prune(dry_run=args.dry_run)
+            payload = {
+                "dry_run": bool(args.dry_run),
+                "removed": [{"id": e.id, "path": str(e.path)} for e in removed],
+                "registry": str(registry.path),
+            }
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                if not removed:
+                    print("没有需要清理的失效项目。")
+                    return
+                prefix = "待清理失效项目（dry-run）：" if args.dry_run else "已清理失效项目："
+                print(prefix)
+                for entry in removed:
+                    print(f"  {entry.id}  {entry.path}")
+
     def run(self, argv=None) -> None:
         args = self.parser.parse_args(argv)
-        db = Database(args.project.resolve() / ".inkloop" / "task.db")
+        explicit_project = args.project is not None
+        project_dir = (args.project if explicit_project else Path.cwd()).resolve()
+        db = Database(project_dir / ".inkloop" / "task.db")
         try:
             if args.command == "init":
                 db.initialize(args.title, args.goal)
                 print("已创建任务", args.title)
+                if args.register:
+                    entry, _ = ProjectRegistry(path=args.registry).add(project_dir, alias=args.alias or None)
+                    print(f"已登记项目：{entry.id}  {entry.path}")
                 return
             if args.command == "skill":
                 self._cmd_skill(args)
                 return
-            if not db.exists():
-                raise ValidationError("请先运行 inkloop init 任务名称")
+            if args.command == "project":
+                self._cmd_project(args, project_dir)
+                return
             if args.command == "serve":
                 if not 0 <= args.port <= 65535:
                     raise ValidationError("端口无效")
-                InkloopServer(db.path, args.port).serve_forever()
+                if args.single:
+                    if not db.exists():
+                        raise ValidationError("请先运行 inkloop init 任务名称")
+                    InkloopServer(db.path, args.port).serve_forever()
+                    return
+                registry = ProjectRegistry(path=args.registry)
+                if explicit_project:
+                    if not db.exists():
+                        raise ValidationError("请先运行 inkloop init 任务名称")
+                    InkloopServer(db.path, args.port, registry=registry).serve_forever()
+                    return
+                if db.exists():
+                    InkloopServer(db.path, args.port, registry=registry).serve_forever()
+                    return
+                if not registry.load():
+                    raise ValidationError("当前目录尚未初始化任务且暂无已登记项目；请运行 inkloop init 任务名称 或 inkloop project add <目录>")
+                InkloopServer(None, args.port, registry=registry).serve_forever()
                 return
+            if not db.exists():
+                raise ValidationError("请先运行 inkloop init 任务名称")
             service = TaskService(db)
             self._commands[args.command](service, args)
         except (ValueError, OSError, sqlite3.Error) as exc:

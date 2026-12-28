@@ -857,3 +857,74 @@ test("rejectedLabel and extractConclusionSummary distinguish dead-end stages cle
   );
   assert.equal(extractConclusionSummary(""), "");
 });
+
+test("ApiClient scopes task, artifact, and POST requests with projectId", async () => {
+  const calls = [];
+  const client = new ApiClient(async (url, opts) => {
+    calls.push({ url, opts });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ title: "ok" }),
+      json: async () => ({ id: "C-01" }),
+    };
+  });
+  client.setToken("tok-1");
+  client.setProjectId("api-3b7e1d");
+
+  assert.equal(
+    ApiClient.artifactUrl("A-01", "raw", { projectId: "api-3b7e1d", revId: 7, download: true }),
+    "/api/artifacts/A-01/raw?project=api-3b7e1d&rev=7&download=1"
+  );
+  assert.equal(client.artifactUrl("A-01", "meta"), "/api/artifacts/A-01/meta?project=api-3b7e1d");
+
+  await client.fetchTask();
+  await client.post("/api/comments", { node: "N-01", body: "hi" });
+  await client.fetchArtifactMeta("A-01", 2);
+
+  assert.equal(calls[0].url, "/api/task?project=api-3b7e1d");
+  assert.equal(calls[1].url, "/api/comments");
+  assert.equal(calls[1].opts.headers["X-Inkloop"], "tok-1");
+  assert.equal(calls[1].opts.headers["X-Inkloop-Project"], "api-3b7e1d");
+  assert.equal(calls[2].url, "/api/artifacts/A-01/meta?project=api-3b7e1d&rev=2");
+});
+
+test("TaskStore isolates drafts per project and resets transient view state on switchProject", () => {
+  const store = new TaskStore({ projectId: "proj-a", selectedId: "N-01" });
+  store.activeView = "pool";
+  store.filter = "pending";
+  store.hideDone = false;
+  store.collapsedNodes.add("N-02");
+  store.focusedRootId = "N-02";
+  store.saveDraft("N-01", "项目 A 的草稿");
+
+  // Switching to proj-b saves active composer draft under proj-a:N-01 and resets transient state
+  store.switchProject("proj-b", { currentDraft: "项目 A 更新后的草稿" });
+  assert.equal(store.projectId, "proj-b");
+  assert.equal(store.activeView, "graph");
+  assert.equal(store.filter, "all");
+  assert.equal(store.hideDone, true);
+  assert.equal(store.collapsedNodes.size, 0);
+  assert.equal(store.focusedRootId, "");
+  assert.equal(store.getDraft("N-01"), "");
+
+  store.selectedId = "N-01";
+  store.saveDraft("N-01", "项目 B 的草稿");
+
+  // Switching back to proj-a restores proj-a's draft without colliding with proj-b:N-01
+  store.switchProject("proj-a", { currentDraft: "项目 B 最终草稿" });
+  assert.equal(store.getDraft("N-01"), "项目 A 更新后的草稿");
+  assert.equal(store.getDraft("N-01", "proj-b"), "项目 B 最终草稿");
+});
+
+test("MarkdownRenderer attaches project query param to embedded artifact image URLs", () => {
+  const md = new MarkdownRenderer();
+  const task = {
+    project: { id: "beta-123456" },
+    artifacts: [{ id: "A-01", location: "docs/arch.svg" }],
+    nodes: [],
+  };
+  const map = MarkdownRenderer.collectImageArtifacts(task);
+  const html = md._createParser(map, "", task.project.id).parse("![架构图](docs/arch.svg)");
+  assert.match(html, /src="\/api\/artifacts\/A-01\/raw\?project=beta-123456"/);
+});

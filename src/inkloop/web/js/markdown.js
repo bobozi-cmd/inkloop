@@ -1,5 +1,6 @@
 import { Marked } from "../vendor/marked.esm.js";
 import DOMPurify from "../vendor/purify.es.mjs";
+import { ApiClient } from "./api.js";
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif"]);
 const SANITIZE_BASE = {
@@ -95,7 +96,7 @@ export class MarkdownRenderer {
     return /^(https?:|mailto:)/i.test(trimmed);
   }
 
-  _createParser(artifactMap, basePath) {
+  _createParser(artifactMap, basePath, projectId = null) {
     const instance = new Marked({ gfm: true, breaks: true });
     instance.use({
       renderer: {
@@ -105,7 +106,8 @@ export class MarkdownRenderer {
           const matched = norm ? artifactMap.get(norm) : null;
           if (matched) {
             const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-            return `<span class="md-img-wrap"><img class="md-img" src="/api/artifacts/${encodeURIComponent(matched.id)}/raw" alt="${escapeHtml(alt)}" data-artifact-id="${escapeHtml(matched.id)}"${titleAttr}></span>`;
+            const imgSrc = ApiClient.artifactUrl(matched.id, "raw", { projectId });
+            return `<span class="md-img-wrap"><img class="md-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(alt)}" data-artifact-id="${escapeHtml(matched.id)}"${titleAttr}></span>`;
           }
           if (MarkdownRenderer.isWebUrl(href)) {
             const label = alt || href;
@@ -132,18 +134,20 @@ export class MarkdownRenderer {
 
   renderToHtml(source, options = {}) {
     const { task = null, basePath = "" } = options;
+    const projectId = options.projectId ?? task?.project?.id ?? null;
     const artifactMap = MarkdownRenderer.collectImageArtifacts(task);
-    const rawHtml = this._createParser(artifactMap, basePath).parse(String(source || ""));
+    const rawHtml = this._createParser(artifactMap, basePath, projectId).parse(String(source || ""));
     return DOMPurify.sanitize(rawHtml, SANITIZE_BASE);
   }
 
   renderInto(container, source, options = {}) {
     const { task = null, basePath = "", onOpenArtifact = null } = options;
+    const projectId = options.projectId ?? task?.project?.id ?? null;
     const artifactMap = MarkdownRenderer.collectImageArtifacts(task);
     const artifactById = new Map();
     for (const item of artifactMap.values()) artifactById.set(item.id, item);
 
-    const rawHtml = this._createParser(artifactMap, basePath).parse(String(source || ""));
+    const rawHtml = this._createParser(artifactMap, basePath, projectId).parse(String(source || ""));
     const fragment = DOMPurify.sanitize(rawHtml, { ...SANITIZE_BASE, RETURN_DOM_FRAGMENT: true });
 
     for (const input of [...fragment.querySelectorAll("input")]) {

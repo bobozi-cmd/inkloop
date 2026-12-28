@@ -60,6 +60,13 @@ export class DialogManager {
     );
   }
 
+  closeTransient() {
+    if (this.artifactDialog.open) this.artifactDialog.close();
+    if (this.historyDialog.open) this.historyDialog.close();
+    this._artifactTarget = null;
+    this._historyArtifactId = null;
+  }
+
   _populateNodeOptions(selectEl, selectedId = "") {
     selectEl.replaceChildren(el("option", "", "不关联节点"));
     selectEl.firstChild.value = "";

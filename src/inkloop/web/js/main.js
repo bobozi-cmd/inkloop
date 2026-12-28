@@ -3,10 +3,25 @@ import { CanvasView } from "./canvas.js";
 import { DialogManager } from "./dialogs.js";
 import { GlobalInfoView } from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
-import { $, KIND_LABELS, NodePanelView, el, shortcuts } from "./panel.js";
+import { $, KIND_LABELS, NodePanelView, el, icon, shortcuts } from "./panel.js";
 import { PoolView } from "./pool-view.js";
 import { TaskStore } from "./store.js";
 import { FileViewerDialog, TextEditorDialog } from "./viewer.js";
+
+function parseLocationState() {
+  const params = new URLSearchParams(location.search);
+  const projectId = (params.get("project") || "").trim();
+  const hash = location.hash.slice(1);
+  const view = hash === "global" ? "global" : hash === "pool" ? "pool" : "graph";
+  const selectedId = hash && hash !== "global" && hash !== "pool" ? hash : "";
+  return { projectId, view, selectedId };
+}
+
+function buildAppUrl(projectId, hash = "") {
+  const qs = projectId ? "?project=" + encodeURIComponent(projectId) : "";
+  const cleanHash = hash ? (hash.startsWith("#") ? hash : "#" + hash) : "";
+  return "/" + qs + cleanHash;
+}
 
 export class InkloopApp {
   constructor() {
@@ -17,13 +32,27 @@ export class InkloopApp {
     this.globalViewEl = $("#globalView");
     this.panelEl = $("#panel");
     this.composerField = $("#composer textarea");
+    this.projectSwitchWrap = $("#projectSwitchWrap");
+    this.projectSwitchBtn = $("#projectSwitchBtn");
+    this.projectSwitchLabel = $("#projectSwitchLabel");
+    this.projectSwitchChev = $("#projectSwitchChev");
+    this.projectMenu = $("#projectMenu");
+    this.projectAlert = $("#projectAlert");
+    this.projectAlertText = $("#projectAlertText");
+    this.projectAlertSwitch = $("#projectAlertSwitch");
 
-    const hash = location.hash.slice(1);
-    const initialView = hash === "global" ? "global" : hash === "pool" ? "pool" : "graph";
-    const initialId = hash && hash !== "global" && hash !== "pool" ? hash : "";
+    const { projectId: initialProjectId, view: initialView, selectedId: initialId } = parseLocationState();
     this._pendingDeepLink = initialId;
+    this._projectEpoch = 0;
+    this._loadAbort = null;
+    this._projectMenuOpen = false;
+    this._projectSearch = "";
+    this._projectsRefreshTimer = 0;
+
     this.api = new ApiClient();
+    if (initialProjectId) this.api.setProjectId(initialProjectId);
     this.store = new TaskStore({
+      projectId: initialProjectId,
       selectedId: initialId,
       collapsed: this.phone.matches && !initialId,
     });
@@ -131,6 +160,10 @@ export class InkloopApp {
     this._syncViewDom();
   }
 
+  _replaceUrl(hash = "") {
+    history.replaceState(null, "", buildAppUrl(this.store.projectId, hash));
+  }
+
   _syncViewDom() {
     const view = this.store.activeView;
     const isGlobal = view === "global";
@@ -151,13 +184,13 @@ export class InkloopApp {
     if (!this.store.setActiveView(view)) return;
     this._syncViewDom();
     if (view === "global") {
-      history.replaceState(null, "", "#global");
+      this._replaceUrl("global");
       this.globalView.render();
     } else if (view === "pool") {
-      history.replaceState(null, "", "#pool");
+      this._replaceUrl("pool");
       this.render();
     } else {
-      history.replaceState(null, "", this.store.selectedId ? "#" + this.store.selectedId : "#");
+      this._replaceUrl(this.store.selectedId || "");
       this.canvas.resetViewport();
       this.render();
     }
@@ -176,7 +209,7 @@ export class InkloopApp {
     this.store.collapsed = false;
     this.choose(nodeId);
     if (scrollToPending) this.store.resolvedTab = false;
-    history.replaceState(null, "", "#" + nodeId);
+    this._replaceUrl(nodeId);
     this.canvas.resetViewport();
     this.render();
     if (scrollToPending) {
@@ -187,7 +220,7 @@ export class InkloopApp {
 
   choose(id) {
     if (!this.store.selectNode(id, this.composerField.value)) return;
-    if (id && this.store.activeView !== "global") history.replaceState(null, "", "#" + id);
+    if (id && this.store.activeView !== "global") this._replaceUrl(id);
     this.composerField.value = this.store.getDraft(id);
     $("#error").textContent = "";
     $("#stream").scrollTop = 0;
@@ -195,25 +228,276 @@ export class InkloopApp {
     this.panel.syncComposer();
   }
 
+  setProjectMenuOpen(open) {
+    const canOpen = this._canOpenProjectMenu();
+    this._projectMenuOpen = Boolean(open && canOpen);
+    this.projectSwitchBtn.setAttribute("aria-expanded", String(this._projectMenuOpen));
+    this.projectMenu.hidden = !this._projectMenuOpen;
+    if (this._projectMenuOpen) {
+      this.poolView.setMenuOpen(false);
+      this._projectSearch = "";
+      this._renderProjectMenu();
+      this.refreshProjects();
+    }
+  }
+
+  _canOpenProjectMenu() {
+    const items = this.store.projects || [];
+    if (items.length > 1) return true;
+    if (this.store.projectError && items.length >= 1) return true;
+    return false;
+  }
+
+  _currentProjectInfo() {
+    const currentId = this.store.projectId || this.store.task?.project?.id || this.store.defaultProjectId || "";
+    const fromList = (this.store.projects || []).find(p => p.id === currentId);
+    if (fromList) return fromList;
+    if (this.store.task?.project) return this.store.task.project;
+    if (currentId) {
+      return { id: currentId, display_name: currentId, path: "", short_path: "" };
+    }
+    return null;
+  }
+
+  _renderProjectSwitcher() {
+    const info = this._currentProjectInfo();
+    const canOpen = this._canOpenProjectMenu();
+    if (!info && !canOpen) {
+      this.projectSwitchWrap.hidden = true;
+      return;
+    }
+    this.projectSwitchWrap.hidden = false;
+    this.projectSwitchLabel.textContent = info?.display_name || "选择项目";
+    this.projectSwitchBtn.title = info?.path || info?.short_path || "切换项目";
+    this.projectSwitchChev.hidden = !canOpen;
+    this.projectSwitchBtn.classList.toggle("staticOnly", !canOpen);
+    this.projectSwitchBtn.classList.toggle("isError", Boolean(this.store.projectError));
+    this.projectSwitchBtn.disabled = !canOpen && !this.store.projectError;
+
+    const helpLead = $("#helpLead");
+    if (helpLead) {
+      helpLead.textContent = info?.short_path
+        ? `当前项目：${info.short_path}。在项目目录运行命令，评论保存在本机，AI 需主动读取任务。`
+        : "在项目目录运行。评论保存在本机，AI 需主动读取任务。";
+    }
+
+    if (this._projectMenuOpen) {
+      if (!canOpen) this.setProjectMenuOpen(false);
+      else this._renderProjectMenu();
+    }
+  }
+
+  _renderProjectMenu() {
+    const items = this.store.projects || [];
+    const currentId = this.store.projectId || this.store.task?.project?.id || "";
+    const query = this._projectSearch.trim().toLowerCase();
+    const filtered = query
+      ? items.filter(p =>
+          [p.display_name, p.name, p.alias, p.task_title, p.short_path, p.path]
+            .filter(Boolean)
+            .some(v => String(v).toLowerCase().includes(query))
+        )
+      : items;
+
+    const head = el("div", "projectMenuHead", `切换项目（${items.length}）`);
+    const list = el("div", "projectMenuList");
+    if (!filtered.length) {
+      list.append(el("div", "projectMenuEmpty", query ? "没有匹配的项目" : "暂无可切换项目"));
+    } else {
+      for (const item of filtered) {
+        const isActive = item.id === currentId;
+        if (item.available) {
+          const link = el("a", "projectItem" + (isActive ? " active" : ""));
+          link.href = buildAppUrl(item.id);
+          link.title = item.path || item.short_path || item.display_name;
+          const top = el("div", "projectItemTop");
+          if (isActive) {
+            const chk = icon("check");
+            chk.classList.add("projectItemCheck");
+            top.append(chk);
+          }
+          top.append(el("span", "projectItemName", item.display_name));
+          if (item.disambiguated) {
+            top.append(el("span", "projectDisambig", "同名已区分"));
+          }
+          const subText = [item.task_title, item.short_path].filter(Boolean).join(" · ");
+          link.append(top, el("span", "projectItemSub", subText));
+          link.onclick = e => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+              this.setProjectMenuOpen(false);
+              return;
+            }
+            e.preventDefault();
+            this.switchProject(item.id);
+          };
+          list.append(link);
+        } else {
+          const row = el("div", "projectItem unavailable");
+          row.setAttribute("aria-disabled", "true");
+          row.title = item.path || item.short_path || item.display_name;
+          const top = el("div", "projectItemTop");
+          top.append(el("span", "projectItemName", item.display_name));
+          const subText = [item.error || "项目不可用", item.short_path].filter(Boolean).join(" · ");
+          row.append(top, el("span", "projectItemSub", subText));
+          list.append(row);
+        }
+      }
+    }
+
+    const existingSearch = this.projectMenu.querySelector(".projectSearchInput");
+    if (items.length > 5 && existingSearch) {
+      const oldHead = this.projectMenu.querySelector(".projectMenuHead");
+      if (oldHead) oldHead.replaceWith(head);
+      const oldList = this.projectMenu.querySelector(".projectMenuList");
+      if (oldList) oldList.replaceWith(list);
+      else this.projectMenu.append(list);
+      return;
+    }
+
+    const parts = [head];
+    if (items.length > 5) {
+      const searchWrap = el("div", "projectSearchWrap");
+      const input = el("input", "projectSearchInput");
+      input.type = "search";
+      input.placeholder = "筛选项目…";
+      input.setAttribute("aria-label", "筛选项目");
+      input.value = this._projectSearch;
+      input.oninput = e => {
+        this._projectSearch = e.target.value;
+        this._renderProjectMenu();
+      };
+      searchWrap.append(input);
+      parts.push(searchWrap);
+    }
+    parts.push(list);
+    this.projectMenu.replaceChildren(...parts);
+  }
+
+  _syncProjectAlert() {
+    if (!this.store.projectError) {
+      this.projectAlert.hidden = true;
+      return;
+    }
+    this.projectAlert.hidden = false;
+    this.projectAlertText.textContent = this.store.projectError;
+    const hasAlt = (this.store.projects || []).some(p => p.available && p.id !== this.store.projectId);
+    this.projectAlertSwitch.hidden = !hasAlt;
+  }
+
+  switchProject(nextProjectId, { pushHistory = true, hash = "" } = {}) {
+    const targetId = (nextProjectId || "").trim();
+    if (!targetId || targetId === this.store.projectId) {
+      this.setProjectMenuOpen(false);
+      return true;
+    }
+    if (this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen() || !this.panel.leaveEditor()) {
+      return false;
+    }
+    this.setProjectMenuOpen(false);
+    this.poolView.setMenuOpen(false);
+    this.viewer.close();
+    this.dialogs.closeTransient();
+
+    this._projectEpoch++;
+    if (this._loadAbort) {
+      this._loadAbort.abort();
+      this._loadAbort = null;
+    }
+    this.store.loading = null;
+
+    const cleanHash = (hash || "").replace(/^#/, "");
+    const nextView = cleanHash === "global" ? "global" : cleanHash === "pool" ? "pool" : "graph";
+    const nextSelected = cleanHash && cleanHash !== "global" && cleanHash !== "pool" ? cleanHash : "";
+    this._pendingDeepLink = nextSelected;
+
+    this.store.switchProject(targetId, {
+      currentDraft: this.composerField.value,
+      view: nextView,
+      selectedId: nextSelected,
+    });
+    this.api.setProjectId(targetId);
+
+    $("#filter").value = $("#filter").dataset.last = "all";
+    this.composerField.value = this.store.getDraft(nextSelected);
+    $("#error").textContent = "";
+    $("#title").textContent = "正在切换项目…";
+    $("#goal").textContent = "";
+    $("#nodes").replaceChildren();
+    $("#links").replaceChildren();
+    this.panelEl.hidden = true;
+    $("#reveal").hidden = true;
+    this.canvas.resetViewport();
+    this._syncViewDom();
+    this._syncProjectAlert();
+    this._renderProjectSwitcher();
+
+    if (pushHistory) {
+      history.pushState({ projectId: targetId }, "", buildAppUrl(targetId, cleanHash));
+    }
+    this.load();
+    return true;
+  }
+
+  async refreshProjects() {
+    try {
+      const data = await this.api.fetchProjects();
+      if (data.token && !this.api.token) this.api.setToken(data.token);
+      this.store.setProjects(data);
+      this._renderProjectSwitcher();
+      this._syncProjectAlert();
+    } catch {
+      // Non-fatal: task polling continues to drive online status.
+    }
+  }
+
   async load() {
     if (this.store.loading) return this.store.loading;
-    this.store.loading = (async () => {
+    const epoch = this._projectEpoch;
+    const reqProjectId = this.store.projectId;
+    const controller = new AbortController();
+    this._loadAbort = controller;
+
+    const promise = (async () => {
       let raw;
       let next = null;
       try {
-        raw = await this.api.fetchTask();
+        raw = await this.api.fetchTask({ projectId: reqProjectId || null, signal: controller.signal });
+        if (epoch !== this._projectEpoch || reqProjectId !== this.store.projectId) return;
         if (raw !== this.store.previousRaw) {
           next = JSON.parse(raw);
         }
-      } catch {
+      } catch (err) {
+        if (err?.name === "AbortError" || epoch !== this._projectEpoch || reqProjectId !== this.store.projectId) {
+          return;
+        }
+        if (err?.status === 404) {
+          $("#live").textContent = "本地在线";
+          $("#live").className = "on";
+          this.store.projectError = err.message || "该项目不存在或已不可用";
+          if (!this.store.task) $("#title").textContent = "项目不可用";
+          this._renderProjectSwitcher();
+          this._syncProjectAlert();
+          this.refreshProjects();
+          return;
+        }
         $("#live").textContent = "重新连接中";
         $("#live").className = "";
         return;
       }
+      if (epoch !== this._projectEpoch || reqProjectId !== this.store.projectId) return;
       $("#live").textContent = "本地在线";
       $("#live").className = "on";
+      if (this.store.projectError) {
+        this.store.projectError = "";
+        this._syncProjectAlert();
+      }
       if (!next) return;
       this.api.setToken(next.token);
+      if (next.project?.id && !this.store.projectId) {
+        this.store.projectId = next.project.id;
+        this.api.setProjectId(next.project.id);
+        this._replaceUrl(location.hash.slice(1));
+      }
       if (this.store.isEditing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen()) {
         if (this.store.task) this.store.task.token = next.token;
         return;
@@ -230,8 +514,11 @@ export class InkloopApp {
         console.error(err);
       }
     })();
-    await this.store.loading;
-    this.store.loading = null;
+
+    this.store.loading = promise;
+    await promise;
+    if (this.store.loading === promise) this.store.loading = null;
+    if (this._loadAbort === controller) this._loadAbort = null;
   }
 
   async changeComment(item, action, body) {
@@ -239,6 +526,7 @@ export class InkloopApp {
     this.store.setSaving(true);
     $("#error").textContent = "";
     const node = this.store.selectedId;
+    const projectId = this.store.projectId;
     try {
       await this.api.post(
         "/api/comments" + (action ? "/" + action : ""),
@@ -250,7 +538,7 @@ export class InkloopApp {
       }
       if (!item) {
         if (this.composerField.value === body) this.composerField.value = "";
-        this.store.clearDraft(node);
+        this.store.clearDraft(node, projectId);
         this.store.resolvedTab = false;
       }
       this.store.invalidateCache();
@@ -298,13 +586,14 @@ export class InkloopApp {
     if (Array.isArray(expectedDeleted) && expectedDeleted.length) {
       payload.expected_deleted = expectedDeleted;
     }
+    const projectId = this.store.projectId;
     const result = await this.mutateNode("/api/nodes/delete", payload, "未确认删除。");
     if (!result) {
       this.store.invalidateCache();
       await this.load();
       return;
     }
-    for (const id of result.deleted || [node.id]) this.store.clearDraft(id);
+    for (const id of result.deleted || [node.id]) this.store.clearDraft(id, projectId);
     if ((result.deleted || [node.id]).includes(this.store.selectedId)) this.choose("");
     await this.load();
   }
@@ -333,6 +622,11 @@ export class InkloopApp {
   render() {
     const task = this.store.task;
     if (!task) return;
+    const projName = task.project?.display_name || "";
+    document.title = projName ? `${projName} · ${task.title} — Inkloop` : `${task.title} — Inkloop`;
+    this._renderProjectSwitcher();
+    this._syncProjectAlert();
+
     const groups = this.store.getGroups();
     let preferredId = "";
     if (this._pendingDeepLink) {
@@ -375,14 +669,13 @@ export class InkloopApp {
     const current = this.store.resolveCurrentNode(viewNodes, viewFilter, preferredId);
     this.choose(current?.id || "");
     if (preferredId && current?.id === preferredId && this.store.activeView !== "global") {
-      history.replaceState(null, "", "#" + current.id);
+      this._replaceUrl(current.id);
     }
     this.panelEl.hidden = !current || this.store.collapsed;
     $("#reveal").hidden = !current || !this.store.collapsed;
 
     this.poolView.renderPool(groups);
 
-    // Canvas top bar: drill-down breadcrumb + semantic folding toggles
     const focusBar = $("#focusBar");
     if (this.store.activeView === "graph" && graphPlan.focusMode && graphPlan.focusedNode) {
       focusBar.hidden = false;
@@ -463,7 +756,7 @@ export class InkloopApp {
               this._syncViewDom();
               this.store.collapsed = false;
               this.choose(res.targetId);
-              if (res.targetId) history.replaceState(null, "", "#" + res.targetId);
+              if (res.targetId) this._replaceUrl(res.targetId);
             }
             this.canvas.resetViewport();
             this.render();
@@ -504,6 +797,49 @@ export class InkloopApp {
   }
 
   _bindGlobalEvents() {
+    this.projectSwitchBtn.onclick = e => {
+      e.stopPropagation();
+      if (!this._canOpenProjectMenu()) return;
+      this.setProjectMenuOpen(!this._projectMenuOpen);
+    };
+    this.projectAlertSwitch.onclick = e => {
+      e.stopPropagation();
+      if (this._canOpenProjectMenu()) {
+        this.setProjectMenuOpen(true);
+      }
+    };
+    document.addEventListener("click", e => {
+      if (this._projectMenuOpen && !e.target.closest("#projectSwitchWrap")) {
+        this.setProjectMenuOpen(false);
+      }
+    });
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && this._projectMenuOpen) {
+        this.setProjectMenuOpen(false);
+      }
+    });
+    window.addEventListener("popstate", () => {
+      const { projectId, view, selectedId } = parseLocationState();
+      if (projectId && projectId !== this.store.projectId) {
+        const ok = this.switchProject(projectId, { pushHistory: false, hash: location.hash });
+        if (!ok) {
+          history.pushState({ projectId: this.store.projectId }, "", buildAppUrl(this.store.projectId, this.store.selectedId));
+        }
+        return;
+      }
+      if (selectedId) {
+        this.jumpToNode(selectedId);
+      } else {
+        this.setView(view);
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        this.refreshProjects();
+        this.load();
+      }
+    });
+
     $("#viewGraphBtn").onclick = () => this.setView("graph");
     $("#viewPoolBtn").onclick = () => this.setView("pool");
     $("#viewGlobalBtn").onclick = () => this.setView("global");
@@ -591,8 +927,12 @@ export class InkloopApp {
   }
 
   start() {
+    this.refreshProjects();
     this.load();
     setInterval(() => this.load(), 2500);
+    this._projectsRefreshTimer = setInterval(() => {
+      if (!document.hidden) this.refreshProjects();
+    }, 15000);
   }
 }
 

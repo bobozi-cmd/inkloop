@@ -230,7 +230,8 @@ export class GlobalInfoView {
       thumbBtn.title = "点击放大查看 · " + item.location;
       const img = el("img");
       const latestRevId = revisions[0]?.id ?? null;
-      img.src = ApiClient.artifactUrl(item.id, "raw", { revId: latestRevId });
+      const projectId = this.store.projectId || this.store.task?.project?.id || null;
+      img.src = ApiClient.artifactUrl(item.id, "raw", { revId: latestRevId, projectId });
       img.alt = title;
       img.loading = "lazy";
       img.onerror = () => {

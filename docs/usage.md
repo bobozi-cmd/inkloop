@@ -13,7 +13,23 @@ project=/path/to/project
 ./inkloop --project "$project" serve --port 7843
 ```
 
-打开 <http://127.0.0.1:7843/>，你会看到「补充启动说明」。任务保存在目标项目的 `.inkloop/task.db`。一个目录有一个当前任务，后续用 `add` 增加节点。已有任务时跳过 `init`，直接启动服务即可。默认端口是 7842，多个项目同时运行时各用一个端口。
+打开 <http://127.0.0.1:7843/>，你会看到「补充启动说明」。任务保存在目标项目的 `.inkloop/task.db`。一个目录有一个当前任务，后续用 `add` 增加节点。已有任务时跳过 `init`，直接启动服务即可。默认端口是 7842。
+
+### 用一个入口切换多个项目
+
+同时维护多个项目时，不必为每个项目单独开终端和端口。先把已初始化的项目登记到本机列表（保存在 `~/.inkloop/projects.json`），再启动一次 `./inkloop serve` 即可在顶栏切换：
+
+```sh
+./inkloop project add /path/to/project-a
+./inkloop project add /path/to/project-b --alias "订单服务"
+./inkloop project list
+./inkloop serve
+```
+
+- 打开 <http://127.0.0.1:7842/>，点顶栏品牌右侧的项目名称即可切换；按住 `⌘` 或 `Ctrl` 点击其他项目（或中键点击）会在新标签页打开，支持多标签页并排查看不同项目，草稿和文件预览按项目隔离。
+- 服务运行期间执行 `./inkloop project add` 登记新项目后，无需重启 `./inkloop serve`，切换列表会自动加载。
+- 解除登记运行 `./inkloop project remove <项目编号或路径>`（不会删除磁盘上的目录和任务库），清理已移动或删除的失效条目运行 `./inkloop project prune`。
+- 如果只想锁定服务当前单个项目、不加载其他已登记项目，可加 `--single`：`./inkloop --project "$project" serve --single`。
 
 下文用 `./inkloop show` 这样的简写，默认读取当前目录。在其他项目上操作时，**每条命令都要指定同一个项目**，例如 `./inkloop --project "$project" show`。换了终端要重新设置 `project`。
 

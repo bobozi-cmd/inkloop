@@ -1,0 +1,518 @@
+"""Explicit user-level project registry and multi-project runtime context manager."""
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import threading
+from typing import Optional, Sequence
+
+from .db import Database
+from .domain import ForbiddenError, NotFoundError, ValidationError
+from .files import ArtifactFileService
+from .models import TaskService
+
+REGISTRY_ENV = "INKLOOP_REGISTRY"
+DEFAULT_REGISTRY_REL = Path(".inkloop") / "projects.json"
+REGISTRY_VERSION = 1
+PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+SLUG_BAD_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def default_registry_path(home_dir: Optional[Path] = None) -> Path:
+    """Return the user-level registry file path (env INKLOOP_REGISTRY overrides default)."""
+    if home_dir is None:
+        env_path = os.environ.get(REGISTRY_ENV, "").strip()
+        if env_path:
+            return Path(env_path).expanduser()
+        base = Path.home().expanduser().resolve()
+    else:
+        base = Path(home_dir).expanduser().resolve()
+    return base / DEFAULT_REGISTRY_REL
+
+
+def format_short_path(path: Path, home_dir: Optional[Path] = None) -> str:
+    """Shorten paths under the user's home directory using a leading '~'."""
+    resolved = Path(path).resolve()
+    home = (Path.home() if home_dir is None else Path(home_dir)).expanduser().resolve()
+    try:
+        rel = resolved.relative_to(home)
+        return "~" if str(rel) == "." else "~/" + rel.as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def clean_alias(raw: Optional[str]) -> str:
+    """Validate and normalize an optional single-line display alias."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValidationError("项目别名必须是字符串")
+    cleaned = raw.strip()
+    if len(cleaned) > 64 or any(ord(ch) < 32 for ch in cleaned):
+        raise ValidationError("项目别名必须是 64 字以内的单行文本")
+    return cleaned
+
+
+def make_project_id(resolved_path: Path) -> str:
+    """Derive a stable, URL-safe, opaque-suffixed identifier from a normalized project path."""
+    digest = hashlib.sha256(str(resolved_path).encode("utf-8")).hexdigest()
+    raw_name = (resolved_path.name or "").lower()
+    slug = SLUG_BAD_RE.sub("-", raw_name).strip("-_")[:24].strip("-_")
+    if slug and slug[0].isalnum():
+        return f"{slug}-{digest[:6]}"
+    return f"proj-{digest[:8]}"
+
+
+@dataclass(frozen=True)
+class ProjectEntry:
+    """A single registered (or ephemeral startup) Inkloop project."""
+
+    id: str
+    path: Path
+    alias: str = ""
+    added_at: str = ""
+    registered: bool = True
+
+    @property
+    def name(self) -> str:
+        return self.path.name or str(self.path)
+
+    @property
+    def db_path(self) -> Path:
+        return self.path / ".inkloop" / "task.db"
+
+    def to_record(self) -> dict:
+        return {
+            "id": self.id,
+            "path": str(self.path),
+            "alias": self.alias,
+            "added_at": self.added_at,
+        }
+
+
+def compute_display_labels(entries: Sequence[ProjectEntry], home_dir: Optional[Path] = None) -> dict:
+    """Compute minimal disambiguated display names for a list of projects.
+
+    Returns ``{project_id: (display_name, disambiguated)}``.
+    Entries with an explicit alias always display the alias (``disambiguated=False``).
+    Entries without an alias share a basename group; colliding basenames add parent
+    directory segments from right to left until every item in the collision group is unique.
+    """
+    result = {}
+    by_basename = {}
+    for entry in entries:
+        if entry.alias:
+            result[entry.id] = (entry.alias, False)
+        else:
+            by_basename.setdefault(entry.name, []).append(entry)
+
+    for basename, group in by_basename.items():
+        if len(group) == 1:
+            result[group[0].id] = (basename, False)
+            continue
+
+        segs_by_id = {}
+        for entry in group:
+            parts = [p for p in entry.path.parts if p not in ("/", "\\", "")]
+            segs_by_id[entry.id] = parts or [entry.name]
+
+        pending = list(group)
+        depth = 2
+        max_depth = max(len(segs) for segs in segs_by_id.values())
+        while pending and depth <= max_depth:
+            candidates = {}
+            for entry in pending:
+                segs = segs_by_id[entry.id]
+                label = "/".join(segs[-depth:]) if len(segs) >= depth else "/".join(segs)
+                candidates.setdefault(label, []).append(entry)
+            next_pending = []
+            for label, items in candidates.items():
+                if len(items) == 1:
+                    result[items[0].id] = (label, True)
+                else:
+                    next_pending.extend(items)
+            pending = next_pending
+            depth += 1
+
+        for entry in pending:
+            result[entry.id] = (format_short_path(entry.path, home_dir=home_dir), True)
+
+    return result
+
+
+class ProjectRegistry:
+    """Manages ~/.inkloop/projects.json with atomic writes and symlink safety."""
+
+    def __init__(self, path: Optional[Path] = None, home_dir: Optional[Path] = None):
+        self.home_dir = (Path.home() if home_dir is None else Path(home_dir)).expanduser().resolve()
+        if path is not None:
+            self.path = Path(path).expanduser()
+        else:
+            self.path = default_registry_path(home_dir=home_dir)
+
+    def _check_safe_paths(self, for_write: bool = False) -> None:
+        parent = self.path.parent
+        if parent.is_symlink():
+            raise ForbiddenError(f"{parent} 是软链接，已拒绝访问项目登记册")
+        if parent.exists() and not parent.is_dir():
+            raise ValidationError(f"{parent} 不是目录，无法读取项目登记册")
+        if self.path.is_symlink():
+            raise ForbiddenError(f"{self.path} 是软链接，已拒绝访问项目登记册")
+        if self.path.exists() and not self.path.is_file():
+            raise ValidationError(f"{self.path} 不是普通文件，无法读取项目登记册")
+        if for_write and not parent.exists():
+            # Ensure immediate parent directory itself is not blocked by an ancestor file.
+            pass
+
+    def stat_signature(self) -> tuple:
+        if self.path.is_symlink():
+            raise ForbiddenError(f"{self.path} 是软链接，已拒绝访问项目登记册")
+        try:
+            st = self.path.stat()
+            return (True, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return (False, 0, 0)
+
+    def load(self) -> list:
+        self._check_safe_paths(for_write=False)
+        if not self.path.exists():
+            return []
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValidationError(f"项目登记册格式损坏，请检查或修复：{self.path}") from exc
+        if not isinstance(raw, dict) or raw.get("version") != REGISTRY_VERSION or not isinstance(raw.get("projects"), list):
+            raise ValidationError(f"项目登记册格式损坏，请检查或修复：{self.path}")
+        entries = []
+        seen_paths = set()
+        seen_ids = set()
+        for item in raw["projects"]:
+            if not isinstance(item, dict):
+                raise ValidationError(f"项目登记册条目格式无效：{self.path}")
+            pid = item.get("id")
+            raw_path = item.get("path")
+            if not isinstance(pid, str) or not PROJECT_ID_RE.match(pid):
+                raise ValidationError(f"项目登记册包含无效的项目编号：{pid}")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValidationError(f"项目登记册包含无效的项目路径：{pid}")
+            resolved = Path(raw_path).expanduser().resolve()
+            if resolved in seen_paths or pid in seen_ids:
+                continue
+            seen_paths.add(resolved)
+            seen_ids.add(pid)
+            alias = clean_alias(item.get("alias", ""))
+            added_at = item.get("added_at") if isinstance(item.get("added_at"), str) else ""
+            entries.append(ProjectEntry(id=pid, path=resolved, alias=alias, added_at=added_at, registered=True))
+        return entries
+
+    def save(self, entries: Sequence[ProjectEntry]) -> None:
+        self._check_safe_paths(for_write=True)
+        parent = self.path.parent
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = {
+            "version": REGISTRY_VERSION,
+            "projects": [entry.to_record() for entry in entries if entry.registered],
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".projects-", suffix=".tmp", dir=str(parent))
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    def add(self, project_path: Path, alias: Optional[str] = None) -> tuple:
+        root = Path(project_path).expanduser().resolve()
+        if not root.is_dir():
+            raise ValidationError(f"项目目录不存在：{root}")
+        db_file = root / ".inkloop" / "task.db"
+        if not db_file.is_file():
+            raise ValidationError(f"目标目录尚未初始化 Inkloop 任务（缺少 {db_file}），请先运行 inkloop --project {root} init 任务名称")
+        cleaned_alias = clean_alias(alias) if alias is not None else None
+        entries = self.load()
+        for idx, existing in enumerate(entries):
+            if existing.path == root:
+                if cleaned_alias is not None and cleaned_alias != existing.alias:
+                    updated = ProjectEntry(
+                        id=existing.id,
+                        path=existing.path,
+                        alias=cleaned_alias,
+                        added_at=existing.added_at,
+                        registered=True,
+                    )
+                    entries[idx] = updated
+                    self.save(entries)
+                    return updated, "updated"
+                return existing, "unchanged"
+        used_ids = {e.id for e in entries}
+        base_id = make_project_id(root)
+        pid = base_id
+        suffix = 2
+        while pid in used_ids:
+            pid = f"{base_id[:58]}-{suffix}"
+            suffix += 1
+        now = datetime.now(timezone.utc).isoformat()
+        entry = ProjectEntry(
+            id=pid,
+            path=root,
+            alias=cleaned_alias or "",
+            added_at=now,
+            registered=True,
+        )
+        entries.append(entry)
+        self.save(entries)
+        return entry, "added"
+
+    def remove(self, ref: str) -> ProjectEntry:
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValidationError("请提供要移除的项目编号或路径")
+        key = ref.strip()
+        entries = self.load()
+        target_idx = None
+        for idx, entry in enumerate(entries):
+            if entry.id == key:
+                target_idx = idx
+                break
+        if target_idx is None:
+            resolved = Path(key).expanduser().resolve()
+            for idx, entry in enumerate(entries):
+                if entry.path == resolved:
+                    target_idx = idx
+                    break
+        if target_idx is None:
+            raise NotFoundError(f"未在项目登记册中找到：{key}")
+        removed = entries.pop(target_idx)
+        self.save(entries)
+        return removed
+
+    def prune(self, dry_run: bool = False) -> list:
+        entries = self.load()
+        kept = []
+        removed = []
+        for entry in entries:
+            if entry.path.is_dir() and entry.db_path.is_file():
+                kept.append(entry)
+            else:
+                removed.append(entry)
+        if removed and not dry_run:
+            self.save(kept)
+        return removed
+
+
+class ProjectContext:
+    """Holds per-project Database, TaskService, and ArtifactFileService instances."""
+
+    def __init__(self, entry: ProjectEntry):
+        self.entry = entry
+        self.db = Database(entry.db_path)
+        self.service = TaskService(self.db)
+        self.files = ArtifactFileService(self.db.project_root)
+
+    def check_available(self) -> tuple:
+        if not self.entry.path.is_dir():
+            return False, "项目目录不存在"
+        if not self.entry.db_path.is_file():
+            return False, "缺少 .inkloop/task.db"
+        return True, ""
+
+
+class ProjectManager:
+    """Thread-safe multi-project resolver with automatic registry hot-reload."""
+
+    def __init__(
+        self,
+        default_db_path: Optional[Path] = None,
+        registry: Optional[ProjectRegistry] = None,
+        home_dir: Optional[Path] = None,
+    ):
+        self.registry = registry
+        self.home_dir = (
+            registry.home_dir
+            if registry is not None
+            else (Path.home() if home_dir is None else Path(home_dir)).expanduser().resolve()
+        )
+        self._default_root: Optional[Path] = None
+        if default_db_path is not None:
+            self._default_root = Path(default_db_path).resolve().parent.parent
+        self._lock = threading.RLock()
+        self._registry_sig = None
+        self._entries: list = []
+        self._entry_by_id: dict = {}
+        self._default_project_id: Optional[str] = None
+        self._contexts: dict = {}
+        self._title_cache: dict = {}
+        self._reload_locked(force=True)
+
+    @property
+    def default_project_id(self) -> Optional[str]:
+        with self._lock:
+            self._reload_locked()
+            return self._default_project_id
+
+    def _reload_locked(self, force: bool = False) -> None:
+        if self.registry is not None:
+            sig = self.registry.stat_signature()
+            if not force and sig == self._registry_sig:
+                return
+            reg_entries = self.registry.load()
+            self._registry_sig = sig
+        else:
+            if not force and self._entries:
+                return
+            reg_entries = []
+
+        entries = list(reg_entries)
+        default_id = None
+
+        if self._default_root is not None:
+            matched = next((e for e in entries if e.path == self._default_root), None)
+            if matched is not None:
+                default_id = matched.id
+            else:
+                ephemeral = ProjectEntry(
+                    id=make_project_id(self._default_root),
+                    path=self._default_root,
+                    alias="",
+                    added_at="",
+                    registered=False,
+                )
+                entries.insert(0, ephemeral)
+                default_id = ephemeral.id
+        else:
+            first_available = next((e for e in entries if e.path.is_dir() and e.db_path.is_file()), None)
+            if first_available is not None:
+                default_id = first_available.id
+            elif entries:
+                default_id = entries[0].id
+
+        self._entries = entries
+        self._entry_by_id = {e.id: e for e in entries}
+        self._default_project_id = default_id
+
+        # Evict cached contexts for removed or repointed entries.
+        stale_ids = [
+            pid for pid, ctx in self._contexts.items() if pid not in self._entry_by_id or self._entry_by_id[pid].path != ctx.entry.path
+        ]
+        for pid in stale_ids:
+            del self._contexts[pid]
+
+    def _read_task_title_locked(self, entry: ProjectEntry) -> tuple:
+        if not entry.path.is_dir():
+            return False, "", "项目目录不存在"
+        db_file = entry.db_path
+        if not db_file.is_file():
+            return False, "", "缺少 .inkloop/task.db"
+        try:
+            st = db_file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return False, "", "无法访问 .inkloop/task.db"
+        cache_key = str(db_file)
+        cached = self._title_cache.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        try:
+            with closing(sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2)) as conn:
+                row = conn.execute("SELECT title FROM task WHERE id=1").fetchone()
+                if not row:
+                    res = (False, "", "任务数据未初始化")
+                else:
+                    res = (True, str(row[0] or ""), "")
+        except sqlite3.Error:
+            res = (False, "", "无法读取任务数据库")
+        self._title_cache[cache_key] = (sig, res)
+        return res
+
+    def _entry_meta(self, entry: ProjectEntry, labels: dict) -> dict:
+        display_name, disambiguated = labels.get(entry.id, (entry.name, False))
+        return {
+            "id": entry.id,
+            "name": entry.name,
+            "display_name": display_name,
+            "disambiguated": disambiguated,
+            "alias": entry.alias,
+            "path": str(entry.path),
+            "short_path": format_short_path(entry.path, home_dir=self.home_dir),
+            "registered": entry.registered,
+        }
+
+    def list_projects(self) -> dict:
+        with self._lock:
+            self._reload_locked()
+            labels = compute_display_labels(self._entries, home_dir=self.home_dir)
+            items = []
+            for entry in self._entries:
+                available, task_title, error = self._read_task_title_locked(entry)
+                meta = self._entry_meta(entry, labels)
+                meta.update(
+                    {
+                        "available": available,
+                        "task_title": task_title,
+                        "error": error,
+                    }
+                )
+                items.append(meta)
+            return {
+                "default_project_id": self._default_project_id,
+                "projects": items,
+            }
+
+    def resolve(self, project_id: Optional[str] = None) -> tuple:
+        with self._lock:
+            self._reload_locked()
+            if project_id is not None and project_id != "":
+                if not PROJECT_ID_RE.match(project_id):
+                    raise NotFoundError("项目不存在或已从登记册移除")
+                entry = self._entry_by_id.get(project_id)
+                if entry is None:
+                    raise NotFoundError("项目不存在或已从登记册移除")
+            else:
+                if not self._default_project_id or self._default_project_id not in self._entry_by_id:
+                    raise NotFoundError("当前没有可用项目，请先运行 inkloop project add 登记项目")
+                entry = self._entry_by_id[self._default_project_id]
+
+            ctx = self._contexts.get(entry.id)
+            if ctx is None or ctx.entry.path != entry.path:
+                ctx = ProjectContext(entry)
+                self._contexts[entry.id] = ctx
+
+            available, reason = ctx.check_available()
+            if not available:
+                raise NotFoundError(f"项目不可用：{reason}")
+
+            labels = compute_display_labels(self._entries, home_dir=self.home_dir)
+            return ctx, self._entry_meta(entry, labels)
+
+    def get_default_context(self) -> Optional[ProjectContext]:
+        with self._lock:
+            self._reload_locked()
+            if not self._default_project_id or self._default_project_id not in self._entry_by_id:
+                return None
+            entry = self._entry_by_id[self._default_project_id]
+            ctx = self._contexts.get(entry.id)
+            if ctx is None or ctx.entry.path != entry.path:
+                ctx = ProjectContext(entry)
+                self._contexts[entry.id] = ctx
+            return ctx

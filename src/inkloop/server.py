@@ -4,12 +4,12 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
-from .db import Database
 from .domain import ArtifactFreshness, CommentAction, InkloopError, NotFoundError, ValidationError
-from .files import ArtifactFileService
 from .models import TaskService
+from .projects import ProjectManager, ProjectRegistry
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {
@@ -97,12 +97,25 @@ class InkloopRequestHandler(BaseHTTPRequestHandler):
 
 
 class InkloopServer:
-    """Owns the local HTTP server, CSRF token, routing table, and domain services."""
+    """Owns the local HTTP server, CSRF token, routing table, and multi-project manager."""
 
-    def __init__(self, db_path, port: int = 7842, web_dir: Path = WEB):
-        self.db = Database(db_path)
-        self.service = TaskService(self.db)
-        self.files = ArtifactFileService(self.db.project_root)
+    def __init__(
+        self,
+        db_path=None,
+        port: int = 7842,
+        web_dir: Path = WEB,
+        *,
+        registry: Optional[ProjectRegistry] = None,
+        manager: Optional[ProjectManager] = None,
+    ):
+        if manager is not None:
+            self.projects = manager
+        else:
+            self.projects = ProjectManager(default_db_path=db_path, registry=registry)
+        default_ctx = self.projects.get_default_context()
+        self.db = default_ctx.db if default_ctx else None
+        self.service = default_ctx.service if default_ctx else None
+        self.files = default_ctx.files if default_ctx else None
         self.port = port
         self.web_dir = Path(web_dir)
         self.token = secrets.token_urlsafe(24)
@@ -125,7 +138,7 @@ class InkloopServer:
         }
         for action in CommentAction:
             self._post_routes[f"/api/comments/{action.value}"] = (
-                lambda data, act=action.value: self._post_comment_action(act, data)
+                lambda service, data, act=action.value: self._post_comment_action(service, act, data)
             )
 
     @staticmethod
@@ -135,33 +148,58 @@ class InkloopServer:
             return parts[2], parts[3]
         return None, None
 
+    @staticmethod
+    def _extract_project_id(query: dict, handler: InkloopRequestHandler) -> Optional[str]:
+        raw_q = query.get("project", [""])[0].strip()
+        raw_h = (handler.headers.get("X-Inkloop-Project") or "").strip()
+        if raw_q and raw_h and raw_q != raw_h:
+            raise ValidationError("请求中的项目标识不一致")
+        return raw_h or raw_q or None
+
     def dispatch_get(self, handler: InkloopRequestHandler) -> None:
         parsed = urlsplit(handler.path)
         route = parsed.path
+        query = parse_qs(parsed.query)
+        if route == "/api/projects":
+            try:
+                payload = self.projects.list_projects()
+                payload["token"] = self.token
+                return handler.send_data(payload)
+            except InkloopError as exc:
+                return handler.send_data({"error": str(exc)}, code=exc.status_code)
         if route == "/api/task":
-            payload = self.service.snapshot().to_dict()
-            payload["token"] = self.token
-            return handler.send_data(payload)
+            try:
+                project_id = self._extract_project_id(query, handler)
+                ctx, project_meta = self.projects.resolve(project_id)
+                payload = ctx.service.snapshot().to_dict()
+                payload["project"] = project_meta
+                payload["token"] = self.token
+                return handler.send_data(payload)
+            except InkloopError as exc:
+                return handler.send_data({"error": str(exc)}, code=exc.status_code)
+            except sqlite3.Error:
+                return handler.send_data({"error": "读取任务失败，请稍后重试"}, code=503)
         if route in ASSETS:
             name, mime = ASSETS[route]
             return handler.send_data((self.web_dir / name).read_bytes(), mime)
         ref, action = self._parse_artifact_route(route)
         if ref:
             try:
-                query = parse_qs(parsed.query)
+                project_id = self._extract_project_id(query, handler)
+                ctx, _ = self.projects.resolve(project_id)
                 rev_id = None
                 if "rev" in query and query["rev"][0] != "":
                     raw_rev = query["rev"][0]
                     if not raw_rev.isascii() or not raw_rev.isdigit():
                         raise ValidationError("版本号无效")
                     rev_id = int(raw_rev)
-                artifact = self.service.artifacts.get(ref, revision_id=rev_id)
+                artifact = ctx.service.artifacts.get(ref, revision_id=rev_id)
                 if not artifact:
                     raise NotFoundError("产物不存在")
                 if action == "meta":
-                    return handler.send_data(self.files.inspect(artifact).to_dict())
+                    return handler.send_data(ctx.files.inspect(artifact).to_dict())
                 download = query.get("download", ["0"])[0] == "1"
-                content = self.files.read(artifact, download=download)
+                content = ctx.files.read(artifact, download=download)
                 return handler.send_raw(content.data, content.content_type, content.csp, content.disposition)
             except InkloopError as exc:
                 return handler.send_data({"error": str(exc)}, code=exc.status_code)
@@ -170,12 +208,16 @@ class InkloopServer:
         handler.send_error(404)
 
     def dispatch_post(self, handler: InkloopRequestHandler) -> None:
-        endpoint = self._post_routes.get(handler.path)
+        parsed = urlsplit(handler.path)
+        endpoint = self._post_routes.get(parsed.path)
         if endpoint is None:
             return handler.send_error(404)
+        query = parse_qs(parsed.query)
         try:
+            project_id = self._extract_project_id(query, handler)
+            ctx, _ = self.projects.resolve(project_id)
             data = handler._read_json_body()
-            payload, status_code = endpoint(data)
+            payload, status_code = endpoint(ctx.service, data)
             handler.send_data(payload, code=status_code)
         except InkloopError as exc:
             handler.send_data({"error": str(exc)}, code=exc.status_code)
@@ -184,9 +226,9 @@ class InkloopServer:
         except sqlite3.Error:
             handler.send_data({"error": "保存失败，请稍后重试"}, code=503)
 
-    def _post_artifact_attach(self, data: dict):
+    def _post_artifact_attach(self, service: TaskService, data: dict):
         target = data.get("target")
-        ref = self.service.artifacts.attach(
+        ref = service.artifacts.attach(
             target,
             data.get("location"),
             title=data.get("title", ""),
@@ -198,13 +240,13 @@ class InkloopServer:
         )
         return {"id": ref}, 200
 
-    def _post_artifact_remove(self, data: dict):
+    def _post_artifact_remove(self, service: TaskService, data: dict):
         rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
-        return {"id": self.service.artifacts.detach(data.get("id"), revision=rev)}, 200
+        return {"id": service.artifacts.detach(data.get("id"), revision=rev)}, 200
 
-    def _post_artifact_update(self, data: dict):
+    def _post_artifact_update(self, service: TaskService, data: dict):
         rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
-        ref = self.service.artifacts.update(
+        ref = service.artifacts.update(
             data.get("id"),
             title=data["title"] if "title" in data else None,
             category=data["category"] if "category" in data else None,
@@ -216,13 +258,13 @@ class InkloopServer:
         )
         return {"id": ref}, 200
 
-    def _post_artifact_freshness(self, data: dict):
+    def _post_artifact_freshness(self, service: TaskService, data: dict):
         freshness = ArtifactFreshness.parse(data.get("freshness"))
         rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
         if freshness == ArtifactFreshness.STALE:
-            ref = self.service.artifacts.mark_stale(data.get("id"), data.get("reason", ""), revision=rev)
+            ref = service.artifacts.mark_stale(data.get("id"), data.get("reason", ""), revision=rev)
         else:
-            ref = self.service.artifacts.mark_synced(
+            ref = service.artifacts.mark_synced(
                 data.get("id"),
                 location=data["location"] if "location" in data else None,
                 node_ref=data["node"] if "node" in data else None,
@@ -232,9 +274,9 @@ class InkloopServer:
             )
         return {"id": ref, "freshness": freshness.value}, 200
 
-    def _post_artifact_promote(self, data: dict):
+    def _post_artifact_promote(self, service: TaskService, data: dict):
         rev = _require_revision(data, "全局信息版本无效") if "revision" in data else None
-        ref = self.service.artifacts.promote(
+        ref = service.artifacts.promote(
             data.get("id"),
             target_ref=data.get("target") or None,
             title=data.get("title", ""),
@@ -245,11 +287,11 @@ class InkloopServer:
         )
         return {"id": ref}, 200
 
-    def _post_requirement_create(self, data: dict):
-        return self.service.requirements.create_requirement(data.get("title"), data.get("body", "")), 201
+    def _post_requirement_create(self, service: TaskService, data: dict):
+        return service.requirements.create_requirement(data.get("title"), data.get("body", "")), 201
 
-    def _post_requirement_stage(self, data: dict):
-        result = self.service.requirements.add_stage(
+    def _post_requirement_stage(self, service: TaskService, data: dict):
+        result = service.requirements.add_stage(
             data.get("requirement"),
             data.get("kind"),
             data.get("title"),
@@ -259,52 +301,52 @@ class InkloopServer:
         )
         return result, 201
 
-    def _post_edge_add(self, data: dict):
-        result = self.service.requirements.add_edge(
+    def _post_edge_add(self, service: TaskService, data: dict):
+        result = service.requirements.add_edge(
             data.get("from"),
             data.get("to"),
             data.get("relation", "flow"),
         )
         return result, 200
 
-    def _post_edge_remove(self, data: dict):
-        result = self.service.requirements.remove_edge(data.get("from"), data.get("to"))
+    def _post_edge_remove(self, service: TaskService, data: dict):
+        result = service.requirements.remove_edge(data.get("from"), data.get("to"))
         return result, 200
 
-    def _post_node_update(self, data: dict):
+    def _post_node_update(self, service: TaskService, data: dict):
         rev = _require_revision(data, "缺少节点版本")
         fields = {k: data[k] for k in ("title", "body", "status") if k in data}
-        self.service.update_node(data.get("id"), fields, rev)
+        service.update_node(data.get("id"), fields, rev)
         return {"id": data["id"]}, 200
 
-    def _post_node_delete(self, data: dict):
+    def _post_node_delete(self, service: TaskService, data: dict):
         rev = _require_revision(data, "缺少节点版本")
         expected_deleted = data["expected_deleted"] if "expected_deleted" in data else None
         if "expected_deleted" in data and expected_deleted is None:
             raise ValidationError("待删除节点范围无效")
-        removed = self.service.delete_node(data.get("id"), rev, expected_deleted)
+        removed = service.delete_node(data.get("id"), rev, expected_deleted)
         return {"id": data["id"], "deleted": removed}, 200
 
-    def _post_node_bind(self, data: dict):
+    def _post_node_bind(self, service: TaskService, data: dict):
         rev = _require_revision(data, "缺少节点版本")
-        return self.service.requirements.bind(data.get("id"), True, rev), 200
+        return service.requirements.bind(data.get("id"), True, rev), 200
 
-    def _post_node_unbind(self, data: dict):
+    def _post_node_unbind(self, service: TaskService, data: dict):
         rev = _require_revision(data, "缺少节点版本")
-        return self.service.requirements.bind(data.get("id"), False, rev), 200
+        return service.requirements.bind(data.get("id"), False, rev), 200
 
-    def _post_node_reject(self, data: dict):
+    def _post_node_reject(self, service: TaskService, data: dict):
         rev = _require_revision(data, "缺少节点版本")
-        rejected = self.service.requirements.reject(data.get("id"), data.get("reason", ""), rev)
+        rejected = service.requirements.reject(data.get("id"), data.get("reason", ""), rev)
         return {"id": data["id"], "rejected": rejected}, 200
 
-    def _post_comment_create(self, data: dict):
-        return {"id": self.service.comments.post_comment(data.get("node"), data.get("body"))}, 201
+    def _post_comment_create(self, service: TaskService, data: dict):
+        return {"id": service.comments.post_comment(data.get("node"), data.get("body"))}, 201
 
-    def _post_comment_action(self, action: str, data: dict):
+    def _post_comment_action(self, service: TaskService, action: str, data: dict):
         rev = _require_revision(data, "缺少评论版本")
         ref = data.get("id")
-        self.service.comments.apply_action(action, ref, data.get("body"), rev)
+        service.comments.apply_action(action, ref, data.get("body"), rev)
         return {"id": ref}, 200
 
     def build_http_server(self) -> ThreadingHTTPServer:
@@ -315,9 +357,18 @@ class InkloopServer:
     def serve_forever(self) -> None:
         with self.build_http_server() as httpd:
             print(f"Inkloop · http://127.0.0.1:{httpd.server_port}/", flush=True)
+            listing = self.projects.list_projects()
+            items = listing.get("projects", [])
+            default_id = listing.get("default_project_id")
+            default_item = next((p for p in items if p["id"] == default_id), None)
+            if default_item:
+                print(
+                    f"默认项目：{default_item['display_name']} ({default_item['short_path']}) · 共 {len(items)} 个项目",
+                    flush=True,
+                )
             httpd.serve_forever()
 
 
-def server(path, port: int = 7842) -> ThreadingHTTPServer:
+def server(path=None, port: int = 7842, *, registry: Optional[ProjectRegistry] = None) -> ThreadingHTTPServer:
     """Compatibility factory returning a configured ThreadingHTTPServer instance."""
-    return InkloopServer(path, port).build_http_server()
+    return InkloopServer(path, port, registry=registry).build_http_server()

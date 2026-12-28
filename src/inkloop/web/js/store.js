@@ -2,7 +2,11 @@ export const STAGE_ORDER = ["node", "request", "design", "implementation"];
 export const ACTIVE_STATUS_ORDER = { blocked: 0, active: 1, todo: 2, done: 3, rejected: 4 };
 
 export class TaskStore {
-  constructor({ selectedId = "", collapsed = false } = {}) {
+  constructor({ selectedId = "", collapsed = false, projectId = "" } = {}) {
+    this.projectId = projectId || "";
+    this.projects = [];
+    this.defaultProjectId = "";
+    this.projectError = "";
     this.task = null;
     this.selectedId = selectedId;
     this.previousRaw = null;
@@ -220,16 +224,52 @@ export class TaskStore {
     return (this.task?.artifacts || []).filter(item => item.freshness === "stale").length;
   }
 
-  saveDraft(nodeId, value) {
-    if (nodeId) this.drafts.set(nodeId, value);
+  setProjects(listing) {
+    this.projects = Array.isArray(listing?.projects) ? listing.projects : [];
+    this.defaultProjectId = listing?.default_project_id || "";
+    this.notify("projects");
   }
 
-  getDraft(nodeId) {
-    return (nodeId && this.drafts.get(nodeId)) || "";
+  _draftKey(nodeId, projectId = this.projectId) {
+    if (!nodeId) return "";
+    return projectId ? `${projectId}:${nodeId}` : nodeId;
   }
 
-  clearDraft(nodeId) {
-    if (nodeId) this.drafts.delete(nodeId);
+  saveDraft(nodeId, value, projectId = this.projectId) {
+    const key = this._draftKey(nodeId, projectId);
+    if (key) this.drafts.set(key, value);
+  }
+
+  getDraft(nodeId, projectId = this.projectId) {
+    const key = this._draftKey(nodeId, projectId);
+    return (key && this.drafts.get(key)) || "";
+  }
+
+  clearDraft(nodeId, projectId = this.projectId) {
+    const key = this._draftKey(nodeId, projectId);
+    if (key) this.drafts.delete(key);
+  }
+
+  switchProject(nextProjectId, { currentDraft = null, view = "graph", selectedId = "" } = {}) {
+    if (this.selectedId && currentDraft != null) {
+      this.saveDraft(this.selectedId, currentDraft, this.projectId);
+    }
+    this.projectId = nextProjectId || "";
+    this.projectError = "";
+    this.task = null;
+    this.previousRaw = null;
+    this.selectedId = selectedId || "";
+    this.resolvedTab = false;
+    this.filter = "all";
+    this.activeView = view === "global" || view === "pool" ? view : "graph";
+    this.hideDone = true;
+    this.hideRejectedBranches = true;
+    this.collapsedNodes = new Set();
+    this.focusedRootId = "";
+    this.poolRejectedOpen = false;
+    this.globalCategory = "all";
+    this.globalStaleOnly = false;
+    this.notify("project");
   }
 
   selectNode(id, currentDraft = null) {

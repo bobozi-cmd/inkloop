@@ -48,7 +48,24 @@ export class PoolView {
     this.pendingMenu.hidden = !this.menuOpen;
   }
 
+  clear() {
+    this.setMenuOpen(false);
+    this.pendingBtn.hidden = true;
+    this.pendingBadge.textContent = "0";
+    this.pendingMenu.replaceChildren();
+    this.contentEl.replaceChildren();
+    this.toggleRejectedBtn.hidden = true;
+    $("#poolCount").textContent = "";
+  }
+
   renderPendingMenu(groups) {
+    if (!this.store.isProjectReady()) {
+      this.setMenuOpen(false);
+      this.pendingBtn.hidden = true;
+      this.pendingBadge.textContent = "0";
+      this.pendingMenu.replaceChildren();
+      return;
+    }
     const items = this.store.getPendingItems(groups);
     const totalComments = items.reduce((sum, item) => sum + item.pendingComments.length, 0);
     this.pendingBtn.hidden = totalComments === 0;

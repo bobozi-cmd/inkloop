@@ -61,7 +61,7 @@ export class NodePanelView {
     this.composerField = $("#composer textarea");
     this._activeEditor = null;
     this.store.subscribe((_store, reason) => {
-      if (reason === "saving" || reason === "editing" || reason === "selection") {
+      if (reason === "saving" || reason === "editing" || reason === "selection" || reason === "project" || reason === "task") {
         this.syncComposer();
       }
     });
@@ -81,10 +81,11 @@ export class NodePanelView {
   }
 
   syncComposer() {
+    const ready = this.store.isProjectReady();
     const submit = $("#composer button[type=submit]");
-    if (submit) submit.disabled = !this.composerField.value.trim() || this.store.saving || this.store.isEditing;
+    if (submit) submit.disabled = !ready || !this.composerField.value.trim() || this.store.saving || this.store.isEditing;
     const expand = $("#expandComposer");
-    if (expand) expand.disabled = this.store.saving || this.store.isEditing;
+    if (expand) expand.disabled = !ready || this.store.saving || this.store.isEditing;
   }
 
   createNodeCard(node, matches, bound, onSelect, foldOptions = null) {

@@ -149,24 +149,46 @@ class InkloopServer:
         return None, None
 
     @staticmethod
+    def _error_payload(exc: InkloopError) -> dict:
+        payload = {"error": str(exc)}
+        if getattr(exc, "code", None):
+            payload["code"] = exc.code
+        return payload
+
+    @staticmethod
     def _extract_project_id(query: dict, handler: InkloopRequestHandler) -> Optional[str]:
-        raw_q = query.get("project", [""])[0].strip()
-        raw_h = (handler.headers.get("X-Inkloop-Project") or "").strip()
-        if raw_q and raw_h and raw_q != raw_h:
+        has_query = "project" in query
+        has_header = "X-Inkloop-Project" in handler.headers
+
+        q_proj = None
+        if has_query:
+            q_vals = query["project"]
+            if len(q_vals) != 1 or not q_vals[0].strip():
+                raise ValidationError("项目标识不能为空")
+            q_proj = q_vals[0].strip()
+
+        h_proj = None
+        if has_header:
+            raw_h = handler.headers.get("X-Inkloop-Project")
+            if raw_h is None or not raw_h.strip():
+                raise ValidationError("项目标识不能为空")
+            h_proj = raw_h.strip()
+
+        if q_proj and h_proj and q_proj != h_proj:
             raise ValidationError("请求中的项目标识不一致")
-        return raw_h or raw_q or None
+        return h_proj or q_proj
 
     def dispatch_get(self, handler: InkloopRequestHandler) -> None:
         parsed = urlsplit(handler.path)
         route = parsed.path
-        query = parse_qs(parsed.query)
+        query = parse_qs(parsed.query, keep_blank_values=True)
         if route == "/api/projects":
             try:
                 payload = self.projects.list_projects()
                 payload["token"] = self.token
                 return handler.send_data(payload)
             except InkloopError as exc:
-                return handler.send_data({"error": str(exc)}, code=exc.status_code)
+                return handler.send_data(self._error_payload(exc), code=exc.status_code)
         if route == "/api/task":
             try:
                 project_id = self._extract_project_id(query, handler)
@@ -176,7 +198,7 @@ class InkloopServer:
                 payload["token"] = self.token
                 return handler.send_data(payload)
             except InkloopError as exc:
-                return handler.send_data({"error": str(exc)}, code=exc.status_code)
+                return handler.send_data(self._error_payload(exc), code=exc.status_code)
             except sqlite3.Error:
                 return handler.send_data({"error": "读取任务失败，请稍后重试"}, code=503)
         if route in ASSETS:
@@ -202,7 +224,7 @@ class InkloopServer:
                 content = ctx.files.read(artifact, download=download)
                 return handler.send_raw(content.data, content.content_type, content.csp, content.disposition)
             except InkloopError as exc:
-                return handler.send_data({"error": str(exc)}, code=exc.status_code)
+                return handler.send_data(self._error_payload(exc), code=exc.status_code)
             except ValueError as exc:
                 return handler.send_data({"error": str(exc)}, code=400)
         handler.send_error(404)
@@ -212,7 +234,7 @@ class InkloopServer:
         endpoint = self._post_routes.get(parsed.path)
         if endpoint is None:
             return handler.send_error(404)
-        query = parse_qs(parsed.query)
+        query = parse_qs(parsed.query, keep_blank_values=True)
         try:
             project_id = self._extract_project_id(query, handler)
             ctx, _ = self.projects.resolve(project_id)
@@ -220,7 +242,7 @@ class InkloopServer:
             payload, status_code = endpoint(ctx.service, data)
             handler.send_data(payload, code=status_code)
         except InkloopError as exc:
-            handler.send_data({"error": str(exc)}, code=exc.status_code)
+            handler.send_data(self._error_payload(exc), code=exc.status_code)
         except ValueError as exc:
             handler.send_data({"error": str(exc)}, code=400)
         except sqlite3.Error:

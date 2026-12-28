@@ -4,6 +4,7 @@ export const ACTIVE_STATUS_ORDER = { blocked: 0, active: 1, todo: 2, done: 3, re
 export class TaskStore {
   constructor({ selectedId = "", collapsed = false, projectId = "" } = {}) {
     this.projectId = projectId || "";
+    this.loadedProjectId = "";
     this.projects = [];
     this.defaultProjectId = "";
     this.projectError = "";
@@ -129,7 +130,17 @@ export class TaskStore {
 
   setTask(nextTask) {
     this.task = nextTask;
+    this.loadedProjectId = nextTask?.project?.id || this.projectId || "";
     this.notify("task");
+  }
+
+  isProjectReady(expectedProjectId = null) {
+    if (!this.task || this.projectError) return false;
+    if (this.projectId && this.loadedProjectId !== this.projectId) return false;
+    if (expectedProjectId != null && expectedProjectId !== "" && expectedProjectId !== this.loadedProjectId) {
+      return false;
+    }
+    return true;
   }
 
   commitSnapshot(rawText) {
@@ -255,6 +266,7 @@ export class TaskStore {
       this.saveDraft(this.selectedId, currentDraft, this.projectId);
     }
     this.projectId = nextProjectId || "";
+    this.loadedProjectId = "";
     this.projectError = "";
     this.task = null;
     this.previousRaw = null;

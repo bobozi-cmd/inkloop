@@ -118,10 +118,14 @@ export class GlobalInfoView {
 
   _bindEvents() {
     this.staleToggle.onclick = () => {
+      if (!this.store.isProjectReady()) return;
       this.store.globalStaleOnly = !this.store.globalStaleOnly;
       this.render();
     };
-    this.addBtn.onclick = () => this.actions.openGlobalAdd();
+    this.addBtn.onclick = () => {
+      if (!this.store.isProjectReady()) return;
+      this.actions.openGlobalAdd(this.store.loadedProjectId);
+    };
     document.addEventListener("click", e => {
       for (const menu of this.gridEl.querySelectorAll(".cardMore[open]")) {
         if (!menu.contains(e.target)) menu.open = false;
@@ -165,7 +169,7 @@ export class GlobalInfoView {
     }
   }
 
-  _buildMoreMenu(item) {
+  _buildMoreMenu(item, ownerProjectId) {
     const details = el("details", "cardMore");
     const summary = el("summary", "gBtn iconBtn");
     summary.title = "更多操作";
@@ -185,7 +189,8 @@ export class GlobalInfoView {
     editBtn.prepend(icon("edit"));
     editBtn.onclick = () => {
       details.open = false;
-      this.actions.openGlobalEdit(item);
+      if (!this.store.isProjectReady(ownerProjectId)) return;
+      this.actions.openGlobalEdit(item, ownerProjectId);
     };
 
     const copyBtn = el("button", "moreMenuItem", "复制路径");
@@ -206,7 +211,8 @@ export class GlobalInfoView {
     removeBtn.prepend(icon("trash"));
     removeBtn.onclick = () => {
       details.open = false;
-      this.actions.removeGlobal(item);
+      if (!this.store.isProjectReady(ownerProjectId)) return;
+      this.actions.removeGlobal(item, ownerProjectId);
     };
 
     menu.append(editBtn, copyBtn, removeBtn);
@@ -214,7 +220,7 @@ export class GlobalInfoView {
     return details;
   }
 
-  _buildCard(item) {
+  _buildCard(item, ownerProjectId) {
     const isStale = item.freshness === "stale";
     const isWeb = MarkdownRenderer.isWebUrl(item.location);
     const isImg = MarkdownRenderer.isImagePath(item.location);
@@ -297,13 +303,19 @@ export class GlobalInfoView {
     const syncBtn = el("button", isStale ? "gBtn primaryBtn" : "gBtn", isStale ? "确认更新" : "更新");
     syncBtn.type = "button";
     syncBtn.prepend(icon("refresh"));
-    syncBtn.onclick = () => this.actions.openGlobalSync(item);
+    syncBtn.onclick = () => {
+      if (!this.store.isProjectReady(ownerProjectId)) return;
+      this.actions.openGlobalSync(item, ownerProjectId);
+    };
     foot.append(syncBtn);
 
     if (!isStale) {
       const staleBtn = el("button", "gBtn warnBtn", "标记待更新");
       staleBtn.type = "button";
-      staleBtn.onclick = () => this.actions.openGlobalStale(item);
+      staleBtn.onclick = () => {
+        if (!this.store.isProjectReady(ownerProjectId)) return;
+        this.actions.openGlobalStale(item, ownerProjectId);
+      };
       foot.append(staleBtn);
     }
 
@@ -312,11 +324,14 @@ export class GlobalInfoView {
       const histBtn = el("button", "gBtn", histLabel);
       histBtn.type = "button";
       histBtn.prepend(icon("history"));
-      histBtn.onclick = () => this.actions.openGlobalHistory(item);
+      histBtn.onclick = () => {
+        if (!this.store.isProjectReady(ownerProjectId)) return;
+        this.actions.openGlobalHistory(item);
+      };
       foot.append(histBtn);
     }
 
-    foot.append(this._buildMoreMenu(item));
+    foot.append(this._buildMoreMenu(item, ownerProjectId));
     body.append(foot);
 
     card.append(body);
@@ -324,7 +339,22 @@ export class GlobalInfoView {
   }
 
   render() {
-    if (!this.store.task) return;
+    if (!this.store.isProjectReady()) {
+      this.addBtn.disabled = true;
+      this.staleToggle.disabled = true;
+      this.staleToggle.setAttribute("aria-pressed", "false");
+      this.staleToggle.classList.remove("hasStale");
+      $("#globalStaleToggleCount").textContent = "0";
+      this.catsEl.replaceChildren();
+      this.gridEl.replaceChildren();
+      this.emptyEl.hidden = false;
+      $("#globalEmptyTitle").textContent = this.store.projectError ? "当前项目不可用" : "正在加载全局信息…";
+      $("#globalEmptyDesc").textContent = this.store.projectError || "新项目数据加载完成后将显示全局信息。";
+      return;
+    }
+    this.addBtn.disabled = false;
+    this.staleToggle.disabled = false;
+    const ownerProjectId = this.store.loadedProjectId;
     const allItems = this.store.task.artifacts || [];
     const staleCount = this.store.getStaleGlobalCount();
     this._renderCategoryPills(allItems);
@@ -334,7 +364,7 @@ export class GlobalInfoView {
     this.staleToggle.classList.toggle("hasStale", staleCount > 0);
 
     const shown = this.store.getGlobalArtifacts();
-    this.gridEl.replaceChildren(...shown.map(item => this._buildCard(item)));
+    this.gridEl.replaceChildren(...shown.map(item => this._buildCard(item, ownerProjectId)));
     this.emptyEl.hidden = shown.length > 0;
     if (!shown.length) {
       $("#globalEmptyTitle").textContent = allItems.length ? "当前筛选条件下没有全局信息" : "尚未登记全局信息";

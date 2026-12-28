@@ -277,6 +277,206 @@ class MultiProjectTests(unittest.TestCase):
         self.assertEqual(len(single_list["projects"]), 1)
         self.assertEqual(single_list["projects"][0]["name"], "ephemeral-proj")
 
+    def test_explicit_empty_or_whitespace_project_id_is_rejected_without_touching_default(self):
+        proj = self.init_project("default-proj", "默认项目", "默认节点")
+        (proj / "doc.txt").write_text("HELLO", encoding="utf-8")
+        self.run_cli("--project", str(proj), "artifact", "add", "N-01", "doc.txt")
+        registry = ProjectRegistry(self.registry_path)
+        registry.add(proj)
+
+        httpd = server(proj / ".inkloop" / "task.db", 0, registry=registry)
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        # Omitted project parameter still falls back to default project
+        st_ok, raw_ok = req("/api/task")
+        self.assertEqual(st_ok, 200)
+        token = json.loads(raw_ok)["token"]
+        initial_nodes = len(json.loads(raw_ok)["nodes"])
+
+        # Explicit empty or whitespace query/header on GET must be rejected (400)
+        for bad_get, hdrs in [
+            ("/api/task?project=", {}),
+            ("/api/task?project=%20%20", {}),
+            ("/api/task", {"X-Inkloop-Project": ""}),
+            ("/api/task", {"X-Inkloop-Project": "   "}),
+            ("/api/artifacts/A-01/raw?project=", {}),
+            ("/api/artifacts/A-01/raw?project=%20", {}),
+        ]:
+            st, _ = req(bad_get, **hdrs)
+            self.assertEqual(st, 400, f"expected 400 for GET {bad_get} {hdrs}")
+
+        # Explicit empty or whitespace query/header on POST must be rejected (400) and NOT mutate default DB
+        payload = json.dumps({"title": "不应写入默认库"})
+        for bad_post, hdrs in [
+            ("/api/requirements?project=", {"X-Inkloop": token}),
+            ("/api/requirements?project=%20%20", {"X-Inkloop": token}),
+            ("/api/requirements", {"X-Inkloop": token, "X-Inkloop-Project": ""}),
+            ("/api/requirements", {"X-Inkloop": token, "X-Inkloop-Project": "   "}),
+        ]:
+            st, _ = req(bad_post, payload, **hdrs)
+            self.assertEqual(st, 400, f"expected 400 for POST {bad_post} {hdrs}")
+
+        after_nodes = len(json.loads(req("/api/task")[1])["nodes"])
+        self.assertEqual(after_nodes, initial_nodes)
+
+        # Completely omitting project on POST succeeds on default project
+        st_create, _ = req("/api/requirements", json.dumps({"title": "省略项目正常写入"}), **{"X-Inkloop": token})
+        self.assertEqual(st_create, 201)
+        self.assertEqual(len(json.loads(req("/api/task")[1])["nodes"]), initial_nodes + 1)
+
+    def test_explicit_non_standard_db_path_coexisting_with_task_db(self):
+        from inkloop import Database
+
+        proj = self.init_project("dual-db-proj", "主库 task.db", "主库节点")
+        alt_db_path = (proj / ".inkloop" / "alt.db").resolve()
+        Database(alt_db_path).initialize("备用库 alt.db", "仅命中 alt.db")
+        (proj / "readme.txt").write_text("SHARED_ROOT_FILE", encoding="utf-8")
+
+        registry = ProjectRegistry(self.registry_path)
+        registry.add(proj)
+
+        srv = InkloopServer(alt_db_path, 0, registry=registry)
+        self.assertEqual(srv.db.path.resolve(), alt_db_path)
+
+        httpd = srv.build_http_server()
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        st, raw = req("/api/task")
+        self.assertEqual(st, 200)
+        snap = json.loads(raw)
+        self.assertEqual(snap["title"], "备用库 alt.db")
+        token = snap["token"]
+
+        # Writes hit alt.db only, leaving coexisting task.db untouched
+        st_post, _ = req("/api/requirements", json.dumps({"title": "写入 alt.db 的需求"}), **{"X-Inkloop": token})
+        self.assertEqual(st_post, 201)
+        self.assertEqual(len(json.loads(req("/api/task")[1])["nodes"]), 1)
+
+        task_db_nodes = json.loads(self.run_cli("--project", str(proj), "show", "--json"))["nodes"]
+        self.assertEqual([n["title"] for n in task_db_nodes], ["主库节点"])
+
+        # Project root artifact file still resolves under proj/
+        st_att, att_raw = req(
+            "/api/artifacts",
+            json.dumps({"target": "N-01", "location": "readme.txt"}),
+            **{"X-Inkloop": token},
+        )
+        self.assertEqual(st_att, 200)
+        art_id = json.loads(att_raw)["id"]
+        st_file, file_body = req(f"/api/artifacts/{art_id}/raw")
+        self.assertEqual((st_file, file_body.decode()), (200, "SHARED_ROOT_FILE"))
+
+    def test_special_uri_characters_in_project_paths_do_not_misread_or_create_files(self):
+        special_root = self.tmp / "uri-chars"
+        special_root.mkdir()
+        specs = [
+            ("a%20b", "百分比标题"),
+            ("a b", "空格标题"),
+            ("api#team", "井号标题"),
+            ("proj?v=1", "问号标题"),
+        ]
+        registry = ProjectRegistry(self.registry_path)
+        entries_by_dir = {}
+        for dirname, title in specs:
+            proj = self.init_project(f"uri-chars/{dirname}", title)
+            entry, _ = registry.add(proj)
+            entries_by_dir[dirname] = entry
+
+        before_names = sorted(p.name for p in special_root.iterdir())
+        mgr = ProjectManager(registry=registry)
+        listing = mgr.list_projects()
+        after_names = sorted(p.name for p in special_root.iterdir())
+
+        # Listing must not create any stray files (e.g. truncated 'api' next to 'api#team')
+        self.assertEqual(before_names, after_names)
+
+        by_id = {p["id"]: p for p in listing["projects"]}
+        for dirname, title in specs:
+            item = by_id[entries_by_dir[dirname].id]
+            self.assertTrue(item["available"], f"{dirname} should be available, got error={item['error']}")
+            self.assertEqual(item["task_title"], title)
+
+    def test_corrupted_first_project_skips_to_healthy_default_and_explicit_returns_404_code(self):
+        bad_proj = self.init_project("bad-first", "损坏前标题")
+        good_proj = self.init_project("good-second", "健康项目", "健康节点")
+
+        registry = ProjectRegistry(self.registry_path)
+        bad_entry, _ = registry.add(bad_proj)
+        good_entry, _ = registry.add(good_proj)
+
+        # Corrupt the first registered project's DB file on disk
+        (bad_proj / ".inkloop" / "task.db").write_bytes(b"corrupted-not-sqlite-content")
+
+        httpd = server(None, 0, registry=registry)
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        # /api/projects marks first unavailable and picks the healthy second project as default
+        st_list, raw_list = req("/api/projects")
+        self.assertEqual(st_list, 200)
+        listing = json.loads(raw_list)
+        token = listing["token"]
+        self.assertEqual(listing["default_project_id"], good_entry.id)
+        by_id = {p["id"]: p for p in listing["projects"]}
+        self.assertFalse(by_id[bad_entry.id]["available"])
+        self.assertTrue(by_id[good_entry.id]["available"])
+
+        # Default GET /api/task succeeds with the healthy project
+        st_def, raw_def = req("/api/task")
+        self.assertEqual(st_def, 200)
+        self.assertEqual(json.loads(raw_def)["title"], "健康项目")
+
+        # Explicit GET/POST targeting corrupted project returns 404 + project_unavailable (never falls back!)
+        st_bad_get, raw_bad_get = req(f"/api/task?project={bad_entry.id}")
+        self.assertEqual(st_bad_get, 404)
+        self.assertEqual(json.loads(raw_bad_get).get("code"), "project_unavailable")
+
+        st_bad_post, raw_bad_post = req(
+            "/api/requirements",
+            json.dumps({"title": "不应落到健康项目"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": bad_entry.id},
+        )
+        self.assertEqual(st_bad_post, 404)
+        self.assertEqual(json.loads(raw_bad_post).get("code"), "project_unavailable")
+
+        # Healthy project must remain untouched
+        self.assertEqual(len(json.loads(req(f"/api/task?project={good_entry.id}")[1])["nodes"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -891,6 +891,10 @@ test("ApiClient scopes task, artifact, and POST requests with projectId", async 
 
 test("TaskStore isolates drafts per project and resets transient view state on switchProject", () => {
   const store = new TaskStore({ projectId: "proj-a", selectedId: "N-01" });
+  store.setTask({ title: "A", goal: "", project: { id: "proj-a" }, artifacts: [], nodes: [] });
+  assert.equal(store.isProjectReady("proj-a"), true);
+  assert.equal(store.isProjectReady("proj-b"), false);
+
   store.activeView = "pool";
   store.filter = "pending";
   store.hideDone = false;
@@ -898,15 +902,30 @@ test("TaskStore isolates drafts per project and resets transient view state on s
   store.focusedRootId = "N-02";
   store.saveDraft("N-01", "项目 A 的草稿");
 
-  // Switching to proj-b saves active composer draft under proj-a:N-01 and resets transient state
+  // Switching to proj-b saves active composer draft under proj-a:N-01, resets transient state,
+  // and marks project NOT ready until proj-b's snapshot arrives.
   store.switchProject("proj-b", { currentDraft: "项目 A 更新后的草稿" });
   assert.equal(store.projectId, "proj-b");
+  assert.equal(store.loadedProjectId, "");
+  assert.equal(store.isProjectReady(), false);
+  assert.equal(store.isProjectReady("proj-a"), false);
+  assert.equal(store.isProjectReady("proj-b"), false);
   assert.equal(store.activeView, "graph");
   assert.equal(store.filter, "all");
   assert.equal(store.hideDone, true);
   assert.equal(store.collapsedNodes.size, 0);
   assert.equal(store.focusedRootId, "");
   assert.equal(store.getDraft("N-01"), "");
+
+  // Once proj-b finishes loading, writes for proj-b are allowed while stale proj-a targets remain blocked.
+  store.setTask({ title: "B", goal: "", project: { id: "proj-b" }, artifacts: [], nodes: [] });
+  assert.equal(store.isProjectReady("proj-b"), true);
+  assert.equal(store.isProjectReady("proj-a"), false);
+
+  // If current project enters an error state, writes are blocked again.
+  store.projectError = "项目不可用";
+  assert.equal(store.isProjectReady("proj-b"), false);
+  store.projectError = "";
 
   store.selectedId = "N-01";
   store.saveDraft("N-01", "项目 B 的草稿");

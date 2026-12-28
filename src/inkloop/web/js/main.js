@@ -71,9 +71,9 @@ export class InkloopApp {
       actions: {
         load: () => this.load(),
         leaveEditor: () => this.panel.leaveEditor(),
-        deleteNode: (node, expectedDeleted) => this.deleteNode(node, expectedDeleted),
-        removeGlobalArtifact: item => this.removeGlobalArtifact(item),
-        changeComment: (item, action, body) => this.changeComment(item, action, body),
+        deleteNode: (node, expectedDeleted, projectId) => this.deleteNode(node, expectedDeleted, projectId),
+        removeGlobalArtifact: (item, projectId) => this.removeGlobalArtifact(item, projectId),
+        changeComment: (item, action, body, projectId) => this.changeComment(item, action, body, projectId),
         jumpToNode: nodeId => this.jumpToNode(nodeId),
         openGlobalView: () => this.setView("global"),
         onNodeSaved: (id, modeType, resetFilter) => {
@@ -102,12 +102,12 @@ export class InkloopApp {
       store: this.store,
       viewer: this.viewer,
       actions: {
-        openGlobalAdd: () => this.dialogs.openGlobalAdd(),
-        openGlobalEdit: item => this.dialogs.openGlobalEdit(item),
-        openGlobalSync: item => this.dialogs.openGlobalSync(item),
-        openGlobalStale: item => this.dialogs.openGlobalStale(item),
+        openGlobalAdd: projectId => this.dialogs.openGlobalAdd(projectId),
+        openGlobalEdit: (item, projectId) => this.dialogs.openGlobalEdit(item, projectId),
+        openGlobalSync: (item, projectId) => this.dialogs.openGlobalSync(item, projectId),
+        openGlobalStale: (item, projectId) => this.dialogs.openGlobalStale(item, projectId),
         openGlobalHistory: item => this.dialogs.openGlobalHistory(item),
-        removeGlobal: item => this.dialogs.openRemoveGlobal(item),
+        removeGlobal: (item, projectId) => this.dialogs.openRemoveGlobal(item, projectId),
         jumpToNode: nodeId => this.jumpToNode(nodeId),
       },
     });
@@ -384,6 +384,29 @@ export class InkloopApp {
     this.projectAlertSwitch.hidden = !hasAlt;
   }
 
+  _clearProjectUi(loadingTitle = "正在切换项目…") {
+    this._lastGraphPlan = null;
+    $("#newReq").disabled = true;
+    $("#globalCount").textContent = "";
+    $("#globalStaleBadge").hidden = true;
+    $("#globalStaleBadge").textContent = "";
+    $("#title").textContent = loadingTitle;
+    $("#goal").textContent = "";
+    $("#fraction").textContent = "";
+    $("#bar").max = 1;
+    $("#bar").value = 0;
+    $("#focusBar").hidden = true;
+    $("#toggleDoneBtn").hidden = true;
+    $("#toggleRejectedBranchBtn").hidden = true;
+    $("#nodes").replaceChildren();
+    $("#links").replaceChildren();
+    this.panelEl.hidden = true;
+    $("#reveal").hidden = true;
+    this.poolView.clear();
+    this.globalView.render();
+    this.panel.syncComposer();
+  }
+
   switchProject(nextProjectId, { pushHistory = true, hash = "" } = {}) {
     const targetId = (nextProjectId || "").trim();
     if (!targetId || targetId === this.store.projectId) {
@@ -396,7 +419,7 @@ export class InkloopApp {
     this.setProjectMenuOpen(false);
     this.poolView.setMenuOpen(false);
     this.viewer.close();
-    this.dialogs.closeTransient();
+    this.dialogs.closeAllForProjectSwitch();
 
     this._projectEpoch++;
     if (this._loadAbort) {
@@ -420,14 +443,9 @@ export class InkloopApp {
     $("#filter").value = $("#filter").dataset.last = "all";
     this.composerField.value = this.store.getDraft(nextSelected);
     $("#error").textContent = "";
-    $("#title").textContent = "正在切换项目…";
-    $("#goal").textContent = "";
-    $("#nodes").replaceChildren();
-    $("#links").replaceChildren();
-    this.panelEl.hidden = true;
-    $("#reveal").hidden = true;
     this.canvas.resetViewport();
     this._syncViewDom();
+    this._clearProjectUi("正在切换项目…");
     this._syncProjectAlert();
     this._renderProjectSwitcher();
 
@@ -473,8 +491,16 @@ export class InkloopApp {
         if (err?.status === 404) {
           $("#live").textContent = "本地在线";
           $("#live").className = "on";
+          if (this.store.selectedId && this.composerField.value) {
+            this.store.saveDraft(this.store.selectedId, this.composerField.value, this.store.projectId);
+          }
           this.store.projectError = err.message || "该项目不存在或已不可用";
-          if (!this.store.task) $("#title").textContent = "项目不可用";
+          this.store.task = null;
+          this.store.loadedProjectId = "";
+          this.store.previousRaw = null;
+          this.viewer.close();
+          this.dialogs.closeAllForProjectSwitch();
+          this._clearProjectUi("项目不可用");
           this._renderProjectSwitcher();
           this._syncProjectAlert();
           this.refreshProjects();
@@ -521,16 +547,22 @@ export class InkloopApp {
     if (this._loadAbort === controller) this._loadAbort = null;
   }
 
-  async changeComment(item, action, body) {
+  async changeComment(item, action, body, expectedProjectId = this.store.loadedProjectId) {
     if (this.store.saving) return;
+    if (!this.store.isProjectReady(expectedProjectId)) {
+      $("#error").textContent = "当前项目尚未就绪或已切换，已取消操作。";
+      return;
+    }
     this.store.setSaving(true);
     $("#error").textContent = "";
     const node = this.store.selectedId;
-    const projectId = this.store.projectId;
+    const projectId = expectedProjectId || this.store.loadedProjectId;
     try {
       await this.api.post(
         "/api/comments" + (action ? "/" + action : ""),
-        item ? { id: item.id, revision: item.revision, body } : { node, body }
+        item ? { id: item.id, revision: item.revision, body } : { node, body },
+        "请稍后重试",
+        { projectId }
       );
       if (action === "edit") {
         this.panel.closeActiveEditor();
@@ -554,12 +586,16 @@ export class InkloopApp {
     if (!item) $("#stream").scrollTop = $("#stream").scrollHeight;
   }
 
-  async mutateNode(url, payload, errPrefix = "操作失败。") {
+  async mutateNode(url, payload, errPrefix = "操作失败。", expectedProjectId = this.store.loadedProjectId) {
     if (this.store.saving) return null;
+    if (!this.store.isProjectReady(expectedProjectId)) {
+      $("#error").textContent = errPrefix + "当前项目尚未就绪或已切换。";
+      return null;
+    }
     this.store.setSaving(true);
     $("#error").textContent = "";
     try {
-      const result = await this.api.post(url, payload);
+      const result = await this.api.post(url, payload, "请稍后重试", { projectId: expectedProjectId });
       this.canvas.resetViewport();
       this.store.invalidateCache();
       await this.store.loading;
@@ -572,22 +608,23 @@ export class InkloopApp {
     }
   }
 
-  async removeGlobalArtifact(item) {
+  async removeGlobalArtifact(item, expectedProjectId = this.store.loadedProjectId) {
     const result = await this.mutateNode(
       "/api/artifacts/remove",
       { id: item.id, revision: item.revision },
-      "移除失败。"
+      "移除失败。",
+      expectedProjectId
     );
     if (result) await this.load();
   }
 
-  async deleteNode(node, expectedDeleted = null) {
+  async deleteNode(node, expectedDeleted = null, expectedProjectId = this.store.loadedProjectId) {
     const payload = { id: node.id, revision: node.revision };
     if (Array.isArray(expectedDeleted) && expectedDeleted.length) {
       payload.expected_deleted = expectedDeleted;
     }
-    const projectId = this.store.projectId;
-    const result = await this.mutateNode("/api/nodes/delete", payload, "未确认删除。");
+    const projectId = expectedProjectId || this.store.loadedProjectId;
+    const result = await this.mutateNode("/api/nodes/delete", payload, "未确认删除。", projectId);
     if (!result) {
       this.store.invalidateCache();
       await this.load();
@@ -599,10 +636,12 @@ export class InkloopApp {
   }
 
   async toggleBind(node, bind) {
+    const projectId = this.store.loadedProjectId;
     const result = await this.mutateNode(
       bind ? "/api/nodes/bind" : "/api/nodes/unbind",
       { id: node.id, revision: node.revision },
-      bind ? "纳入任务失败。" : "移出任务失败。"
+      bind ? "纳入任务失败。" : "移出任务失败。",
+      projectId
     );
     if (result) {
       this._pendingDeepLink = result.id || node.id;
@@ -611,10 +650,12 @@ export class InkloopApp {
   }
 
   async reopenNode(node) {
+    const projectId = this.store.loadedProjectId;
     const result = await this.mutateNode(
       "/api/nodes/update",
       { id: node.id, revision: node.revision, status: "todo" },
-      "重新打开失败。"
+      "重新打开失败。",
+      projectId
     );
     if (result) await this.load();
   }

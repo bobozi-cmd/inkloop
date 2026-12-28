@@ -41,10 +41,13 @@ export class DialogManager {
 
     this._nodeMode = null;
     this._artifactTarget = null;
+    this._artifactProjectId = "";
     this._globalMode = null;
     this._staleItem = null;
+    this._staleProjectId = "";
     this._historyArtifactId = null;
     this._rejectingNode = null;
+    this._rejectingProjectId = "";
     this._deleting = null;
 
     this._bindEvents();
@@ -64,7 +67,22 @@ export class DialogManager {
     if (this.artifactDialog.open) this.artifactDialog.close();
     if (this.historyDialog.open) this.historyDialog.close();
     this._artifactTarget = null;
+    this._artifactProjectId = "";
     this._historyArtifactId = null;
+  }
+
+  closeAllForProjectSwitch() {
+    this.closeTransient();
+    for (const dlg of [this.confirmDelete, this.rejectDialog, this.nodeDialog, this.globalDialog, this.staleDialog]) {
+      if (dlg.open) dlg.close();
+    }
+    this._nodeMode = null;
+    this._globalMode = null;
+    this._staleItem = null;
+    this._staleProjectId = "";
+    this._rejectingNode = null;
+    this._rejectingProjectId = "";
+    this._deleting = null;
   }
 
   _populateNodeOptions(selectEl, selectedId = "") {
@@ -105,8 +123,8 @@ export class DialogManager {
   }
 
   openNode(mode) {
-    if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
-    this._nodeMode = mode;
+    if (!this.store.isProjectReady() || this.store.saving || !this.actions.leaveEditor()) return;
+    this._nodeMode = { ...mode, projectId: this.store.loadedProjectId };
     this._setNodeExpanded(false);
     this._setNodePreviewMode(false);
     const preview = $("#flowPreview");
@@ -138,8 +156,9 @@ export class DialogManager {
   }
 
   openArtifacts(target) {
-    if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
+    if (!this.store.isProjectReady() || this.store.saving || !this.actions.leaveEditor()) return;
     this._artifactTarget = target;
+    this._artifactProjectId = this.store.loadedProjectId;
     this.artifactInput.value = $("#artifactError").textContent = "";
     this.artifactDialog.showModal();
     this.renderArtifacts();
@@ -228,12 +247,17 @@ export class DialogManager {
 
   async _changeArtifact(url, data) {
     if (this.store.saving) return;
+    const ownerProjectId = this._artifactProjectId;
+    if (!this.store.isProjectReady(ownerProjectId)) {
+      $("#artifactError").textContent = "当前项目已切换或不可用，请关闭后重试";
+      return;
+    }
     this.store.setSaving(true);
     $("#artifactError").textContent = "";
     const controls = this.artifactDialog.querySelectorAll("button,input");
     for (const input of controls) input.disabled = true;
     try {
-      await this.api.post(url, data, "更新失败");
+      await this.api.post(url, data, "更新失败", { projectId: ownerProjectId });
       if (data.location) this.artifactInput.value = "";
       await this.store.loading;
       this.store.invalidateCache();
@@ -271,8 +295,9 @@ export class DialogManager {
   }
 
   _openGlobalModal(mode) {
-    if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
-    this._globalMode = mode;
+    const ownerProjectId = mode.projectId || this.store.loadedProjectId;
+    if (!this.store.isProjectReady(ownerProjectId) || this.store.saving || !this.actions.leaveEditor()) return;
+    this._globalMode = { ...mode, projectId: ownerProjectId };
     const isAdd = mode.type === "add";
     const isEdit = mode.type === "edit";
     const isSync = mode.type === "sync";
@@ -399,31 +424,34 @@ export class DialogManager {
     }
   }
 
-  openGlobalAdd() {
-    this._openGlobalModal({ type: "add", nodeId: "" });
+  openGlobalAdd(projectId = "") {
+    this._openGlobalModal({ type: "add", nodeId: "", projectId });
   }
 
-  openGlobalEdit(item) {
+  openGlobalEdit(item, projectId = "") {
     this._openGlobalModal({
       type: "edit",
       item,
       nodeId: item.updated_by_node || "",
+      projectId,
       wasPathChanged: false,
       nodeTouched: false,
     });
   }
 
-  openGlobalSync(item) {
-    this._openGlobalModal({ type: "sync", item, nodeId: "" });
+  openGlobalSync(item, projectId = "") {
+    this._openGlobalModal({ type: "sync", item, nodeId: "", projectId });
   }
 
   openGlobalPromote(item, sourceNodeId) {
-    this._openGlobalModal({ type: "promote", item, sourceNodeId });
+    this._openGlobalModal({ type: "promote", item, sourceNodeId, projectId: this._artifactProjectId });
   }
 
-  openGlobalStale(item) {
-    if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
+  openGlobalStale(item, projectId = "") {
+    const ownerProjectId = projectId || this.store.loadedProjectId;
+    if (!this.store.isProjectReady(ownerProjectId) || this.store.saving || !this.actions.leaveEditor()) return;
     this._staleItem = item;
+    this._staleProjectId = ownerProjectId;
     $("#staleHeading").textContent = "标记待更新 · " + item.id;
     $("#staleText").textContent = `「${item.title || item.location}」将显示待更新提醒，便于后续迭代同步文档或重画图表。`;
     $("#staleReason").value = item.stale_reason || "";
@@ -493,16 +521,19 @@ export class DialogManager {
     }
   }
 
-  openRemoveGlobal(item) {
-    this._deleting = { type: "global", item };
+  openRemoveGlobal(item, projectId = "") {
+    const ownerProjectId = projectId || this.store.loadedProjectId;
+    if (!this.store.isProjectReady(ownerProjectId) || this.store.saving || !this.actions.leaveEditor()) return;
+    this._deleting = { type: "global", item, projectId: ownerProjectId };
     $("#deleteTitle").textContent = "移除这条全局信息？";
     $("#deleteText").textContent = `${item.id}（${item.title || item.location}）及其演进记录将从全局信息列表移除。不会删除磁盘上的原文件。`;
     this.confirmDelete.showModal();
   }
 
   openReject(node) {
-    if (!this.store.task || this.store.saving || !this.actions.leaveEditor()) return;
+    if (!this.store.isProjectReady() || this.store.saving || !this.actions.leaveEditor()) return;
     this._rejectingNode = node;
+    this._rejectingProjectId = this.store.loadedProjectId;
     const labelEl = $("#rejectForm label[for=rejectReason]");
     if (node.kind === "request") {
       $("#rejectTitle").textContent = "否决这条需求？";
@@ -540,7 +571,8 @@ export class DialogManager {
   }
 
   openDeleteComment(item) {
-    this._deleting = { type: "comment", item };
+    if (!this.store.isProjectReady()) return;
+    this._deleting = { type: "comment", item, projectId: this.store.loadedProjectId };
     $("#deleteTitle").textContent = "删除这条评论？";
     $("#deleteText").textContent =
       item.id + " 和它的所有回复都会从任务中移除。需要恢复时可运行 ./inkloop restore " + item.id + "。";
@@ -548,9 +580,10 @@ export class DialogManager {
   }
 
   openDeleteNode(node) {
+    if (!this.store.isProjectReady()) return;
     const downstream = this.store.getDeleteCascade(node);
     const expectedDeleted = [node.id, ...downstream.map(n => n.id)];
-    this._deleting = { type: "node", node, expectedDeleted };
+    this._deleting = { type: "node", node, expectedDeleted, projectId: this.store.loadedProjectId };
     $("#deleteTitle").textContent = "删除这个节点？";
     $("#deleteText").textContent = downstream.length
       ? node.id +
@@ -623,6 +656,11 @@ export class DialogManager {
       e.preventDefault();
       if (this.store.saving || !this._globalMode) return;
       const mode = this._globalMode;
+      const ownerProjectId = mode.projectId;
+      if (!this.store.isProjectReady(ownerProjectId)) {
+        $("#globalError").textContent = "当前项目已切换或不可用，已取消保存";
+        return;
+      }
       const form = e.currentTarget;
       let url = "/api/artifacts";
       let payload = {};
@@ -684,7 +722,7 @@ export class DialogManager {
       $("#globalError").textContent = "";
       for (const input of form.elements) input.disabled = true;
       try {
-        await this.api.post(url, payload, "保存失败，请稍后重试");
+        await this.api.post(url, payload, "保存失败，请稍后重试", { projectId: ownerProjectId });
         await this.store.loading;
         this.globalDialog.close();
         this.store.invalidateCache();
@@ -707,6 +745,11 @@ export class DialogManager {
     $("#staleForm").onsubmit = async e => {
       e.preventDefault();
       if (this.store.saving || !this._staleItem) return;
+      const ownerProjectId = this._staleProjectId;
+      if (!this.store.isProjectReady(ownerProjectId)) {
+        $("#staleError").textContent = "当前项目已切换或不可用，已取消操作";
+        return;
+      }
       const form = e.currentTarget;
       this.store.setSaving(true);
       $("#staleError").textContent = "";
@@ -720,7 +763,8 @@ export class DialogManager {
             freshness: "stale",
             reason: $("#staleReason").value.trim(),
           },
-          "标记失败，请稍后重试"
+          "标记失败，请稍后重试",
+          { projectId: ownerProjectId }
         );
         await this.store.loading;
         this.staleDialog.close();
@@ -757,6 +801,11 @@ export class DialogManager {
     $("#nodeForm").onsubmit = async e => {
       e.preventDefault();
       if (this.store.saving || !this._nodeMode) return;
+      const ownerProjectId = this._nodeMode.projectId;
+      if (!this.store.isProjectReady(ownerProjectId)) {
+        $("#formError").textContent = "当前项目已切换或不可用，已取消保存";
+        return;
+      }
       const values = { title: $("#nodeTitle").value.trim(), body: this.nodeBody.value };
       if (!values.title) {
         $("#formError").textContent = "请填写标题";
@@ -775,7 +824,7 @@ export class DialogManager {
       for (const input of form.elements) input.disabled = true;
       let saved = null;
       try {
-        const result = await this.api.post(url, values, "保存失败，请稍后再试");
+        const result = await this.api.post(url, values, "保存失败，请稍后再试", { projectId: ownerProjectId });
         await this.store.loading;
         this.nodeDialog.close();
         const resetFilter = mode.type !== "edit" || mode.node.status !== values.status;
@@ -799,6 +848,11 @@ export class DialogManager {
     $("#rejectForm").onsubmit = async e => {
       e.preventDefault();
       if (this.store.saving || !this._rejectingNode) return;
+      const ownerProjectId = this._rejectingProjectId;
+      if (!this.store.isProjectReady(ownerProjectId)) {
+        $("#rejectError").textContent = "当前项目已切换或不可用，已取消操作";
+        return;
+      }
       const form = e.currentTarget;
       this.store.setSaving(true);
       for (const input of form.elements) input.disabled = true;
@@ -811,7 +865,8 @@ export class DialogManager {
             revision: this._rejectingNode.revision,
             reason: $("#rejectReason").value.trim(),
           },
-          "否决失败，请稍后重试"
+          "否决失败，请稍后重试",
+          { projectId: ownerProjectId }
         );
         await this.store.loading;
         this.rejectDialog.close();
@@ -831,13 +886,15 @@ export class DialogManager {
     $("#cancelDelete").onclick = () => this.confirmDelete.close();
     $("#deleteNow").onclick = () => {
       this.confirmDelete.close();
-      if (!this._deleting) return;
-      if (this._deleting.type === "node") {
-        this.actions.deleteNode(this._deleting.node, this._deleting.expectedDeleted);
-      } else if (this._deleting.type === "global") {
-        this.actions.removeGlobalArtifact(this._deleting.item);
+      const target = this._deleting;
+      this._deleting = null;
+      if (!target || !this.store.isProjectReady(target.projectId)) return;
+      if (target.type === "node") {
+        this.actions.deleteNode(target.node, target.expectedDeleted, target.projectId);
+      } else if (target.type === "global") {
+        this.actions.removeGlobalArtifact(target.item, target.projectId);
       } else {
-        this.actions.changeComment(this._deleting.item, "delete");
+        this.actions.changeComment(target.item, "delete", undefined, target.projectId);
       }
     };
   }

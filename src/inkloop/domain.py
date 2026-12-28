@@ -7,14 +7,15 @@ from urllib.parse import urlsplit
 
 
 class InkloopError(ValueError):
-    """Base domain error carrying an HTTP status code."""
+    """Base domain error carrying an HTTP status code and optional machine code."""
 
     status_code = 400
 
-    def __init__(self, message: str, status_code: Optional[int] = None):
+    def __init__(self, message: str, status_code: Optional[int] = None, code: Optional[str] = None):
         super().__init__(message)
         if status_code is not None:
             self.status_code = status_code
+        self.code = code
 
 
 class ValidationError(InkloopError):

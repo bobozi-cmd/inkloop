@@ -78,6 +78,7 @@ class ProjectEntry:
     alias: str = ""
     added_at: str = ""
     registered: bool = True
+    db_file: Optional[Path] = None
 
     @property
     def name(self) -> str:
@@ -85,7 +86,7 @@ class ProjectEntry:
 
     @property
     def db_path(self) -> Path:
-        return self.path / ".inkloop" / "task.db"
+        return self.db_file if self.db_file is not None else (self.path / ".inkloop" / "task.db")
 
     def to_record(self) -> dict:
         return {
@@ -328,13 +329,14 @@ class ProjectContext:
         self.entry = entry
         self.db = Database(entry.db_path)
         self.service = TaskService(self.db)
-        self.files = ArtifactFileService(self.db.project_root)
+        self.files = ArtifactFileService(entry.path)
 
     def check_available(self) -> tuple:
         if not self.entry.path.is_dir():
             return False, "项目目录不存在"
         if not self.entry.db_path.is_file():
-            return False, "缺少 .inkloop/task.db"
+            rel = ".inkloop/task.db" if self.entry.db_file is None else self.entry.db_path.name
+            return False, f"缺少 {rel}"
         return True, ""
 
 
@@ -353,23 +355,34 @@ class ProjectManager:
             if registry is not None
             else (Path.home() if home_dir is None else Path(home_dir)).expanduser().resolve()
         )
+        self._default_db_path: Optional[Path] = None
         self._default_root: Optional[Path] = None
         if default_db_path is not None:
-            self._default_root = Path(default_db_path).resolve().parent.parent
+            self._default_db_path = Path(default_db_path).resolve()
+            self._default_root = self._default_db_path.parent.parent
         self._lock = threading.RLock()
         self._registry_sig = None
         self._entries: list = []
         self._entry_by_id: dict = {}
-        self._default_project_id: Optional[str] = None
+        self._explicit_default_id: Optional[str] = None
         self._contexts: dict = {}
         self._title_cache: dict = {}
         self._reload_locked(force=True)
+
+    def _effective_default_id_locked(self) -> Optional[str]:
+        if self._explicit_default_id and self._explicit_default_id in self._entry_by_id:
+            return self._explicit_default_id
+        for entry in self._entries:
+            available, _, _ = self._read_task_title_locked(entry)
+            if available:
+                return entry.id
+        return self._entries[0].id if self._entries else None
 
     @property
     def default_project_id(self) -> Optional[str]:
         with self._lock:
             self._reload_locked()
-            return self._default_project_id
+            return self._effective_default_id_locked()
 
     def _reload_locked(self, force: bool = False) -> None:
         if self.registry is not None:
@@ -384,36 +397,40 @@ class ProjectManager:
             reg_entries = []
 
         entries = list(reg_entries)
-        default_id = None
+        explicit_default_id = None
 
-        if self._default_root is not None:
-            matched = next((e for e in entries if e.path == self._default_root), None)
+        if self._default_db_path is not None and self._default_root is not None:
+            matched = next(
+                (e for e in entries if e.path == self._default_root and e.db_path == self._default_db_path),
+                None,
+            )
             if matched is not None:
-                default_id = matched.id
+                explicit_default_id = matched.id
             else:
+                standard_db = self._default_root / ".inkloop" / "task.db"
+                id_source = self._default_root if self._default_db_path == standard_db else self._default_db_path
                 ephemeral = ProjectEntry(
-                    id=make_project_id(self._default_root),
+                    id=make_project_id(id_source),
                     path=self._default_root,
                     alias="",
                     added_at="",
                     registered=False,
+                    db_file=self._default_db_path,
                 )
                 entries.insert(0, ephemeral)
-                default_id = ephemeral.id
-        else:
-            first_available = next((e for e in entries if e.path.is_dir() and e.db_path.is_file()), None)
-            if first_available is not None:
-                default_id = first_available.id
-            elif entries:
-                default_id = entries[0].id
+                explicit_default_id = ephemeral.id
 
         self._entries = entries
         self._entry_by_id = {e.id: e for e in entries}
-        self._default_project_id = default_id
+        self._explicit_default_id = explicit_default_id
 
         # Evict cached contexts for removed or repointed entries.
         stale_ids = [
-            pid for pid, ctx in self._contexts.items() if pid not in self._entry_by_id or self._entry_by_id[pid].path != ctx.entry.path
+            pid
+            for pid, ctx in self._contexts.items()
+            if pid not in self._entry_by_id
+            or self._entry_by_id[pid].path != ctx.entry.path
+            or self._entry_by_id[pid].db_path != ctx.entry.db_path
         ]
         for pid in stale_ids:
             del self._contexts[pid]
@@ -423,18 +440,20 @@ class ProjectManager:
             return False, "", "项目目录不存在"
         db_file = entry.db_path
         if not db_file.is_file():
-            return False, "", "缺少 .inkloop/task.db"
+            rel = ".inkloop/task.db" if entry.db_file is None else db_file.name
+            return False, "", f"缺少 {rel}"
         try:
             st = db_file.stat()
             sig = (st.st_mtime_ns, st.st_size)
         except OSError:
-            return False, "", "无法访问 .inkloop/task.db"
+            return False, "", "无法访问任务数据库"
         cache_key = str(db_file)
         cached = self._title_cache.get(cache_key)
         if cached is not None and cached[0] == sig:
             return cached[1]
         try:
-            with closing(sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2)) as conn:
+            db_uri = db_file.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(db_uri, uri=True, timeout=2)) as conn:
                 row = conn.execute("SELECT title FROM task WHERE id=1").fetchone()
                 if not row:
                     res = (False, "", "任务数据未初始化")
@@ -475,32 +494,36 @@ class ProjectManager:
                 )
                 items.append(meta)
             return {
-                "default_project_id": self._default_project_id,
+                "default_project_id": self._effective_default_id_locked(),
                 "projects": items,
             }
 
     def resolve(self, project_id: Optional[str] = None) -> tuple:
         with self._lock:
             self._reload_locked()
-            if project_id is not None and project_id != "":
+            if project_id is not None:
                 if not PROJECT_ID_RE.match(project_id):
-                    raise NotFoundError("项目不存在或已从登记册移除")
+                    raise NotFoundError("项目不存在或已从登记册移除", code="project_not_found")
                 entry = self._entry_by_id.get(project_id)
                 if entry is None:
-                    raise NotFoundError("项目不存在或已从登记册移除")
+                    raise NotFoundError("项目不存在或已从登记册移除", code="project_not_found")
             else:
-                if not self._default_project_id or self._default_project_id not in self._entry_by_id:
-                    raise NotFoundError("当前没有可用项目，请先运行 inkloop project add 登记项目")
-                entry = self._entry_by_id[self._default_project_id]
+                default_id = self._effective_default_id_locked()
+                if not default_id or default_id not in self._entry_by_id:
+                    raise NotFoundError(
+                        "当前没有可用项目，请先运行 inkloop project add 登记项目",
+                        code="project_unavailable",
+                    )
+                entry = self._entry_by_id[default_id]
+
+            available, _, reason = self._read_task_title_locked(entry)
+            if not available:
+                raise NotFoundError(f"项目不可用：{reason}", code="project_unavailable")
 
             ctx = self._contexts.get(entry.id)
-            if ctx is None or ctx.entry.path != entry.path:
+            if ctx is None or ctx.entry.path != entry.path or ctx.entry.db_path != entry.db_path:
                 ctx = ProjectContext(entry)
                 self._contexts[entry.id] = ctx
-
-            available, reason = ctx.check_available()
-            if not available:
-                raise NotFoundError(f"项目不可用：{reason}")
 
             labels = compute_display_labels(self._entries, home_dir=self.home_dir)
             return ctx, self._entry_meta(entry, labels)
@@ -508,11 +531,12 @@ class ProjectManager:
     def get_default_context(self) -> Optional[ProjectContext]:
         with self._lock:
             self._reload_locked()
-            if not self._default_project_id or self._default_project_id not in self._entry_by_id:
+            default_id = self._effective_default_id_locked()
+            if not default_id or default_id not in self._entry_by_id:
                 return None
-            entry = self._entry_by_id[self._default_project_id]
+            entry = self._entry_by_id[default_id]
             ctx = self._contexts.get(entry.id)
-            if ctx is None or ctx.entry.path != entry.path:
+            if ctx is None or ctx.entry.path != entry.path or ctx.entry.db_path != entry.db_path:
                 ctx = ProjectContext(entry)
                 self._contexts[entry.id] = ctx
             return ctx

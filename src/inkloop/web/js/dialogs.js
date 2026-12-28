@@ -408,35 +408,44 @@ export class DialogManager {
         } else if (typeof mode.baseRevision === "number" && latest.revision !== mode.baseRevision) {
           $("#globalError").textContent = `该全局信息已被其他操作更新（v${mode.baseRevision} → v${latest.revision}），直接保存将被拒绝。`;
         }
-      } else if (mode.type === "promote" && mode.targetId) {
-        const latestTarget = (snapshot.artifacts || []).find(a => a.id === mode.targetId) || null;
-        const ctxEl = $("#globalSyncContext");
-        if (!latestTarget) {
-          const msg = `目标全局信息 ${mode.targetId} 已被移除，已保留你的草稿；直接确认将被拒绝，请先复制内容再取消。`;
-          ctxEl.replaceChildren(el("div", "warning", msg));
-          ctxEl.hidden = false;
-          $("#globalError").textContent = msg;
-        } else if (typeof mode.targetBaseRevision === "number" && latestTarget.revision !== mode.targetBaseRevision) {
-          if ($("#globalTitle").value !== (mode.lastSyncedTitle ?? mode.baseTitle)) mode.dirtyTitle = true;
-          if ($("#globalCategory").value !== (mode.lastSyncedCategory ?? mode.baseCategory)) mode.dirtyCategory = true;
-          if ($("#globalSummary").value !== (mode.lastSyncedSummary ?? mode.baseSummary)) mode.dirtySummary = true;
-          if (!mode.dirtyTitle) {
-            $("#globalTitle").value = latestTarget.title || "";
-            mode.lastSyncedTitle = latestTarget.title || "";
+      } else if (mode.type === "promote") {
+        const selectedTarget = $("#globalTarget").value || "";
+        const targetId = mode.targetId || selectedTarget;
+        if (targetId) {
+          const latestTarget = (snapshot.artifacts || []).find(a => a.id === targetId) || null;
+          const ctxEl = $("#globalSyncContext");
+          if (typeof mode.targetBaseRevision !== "number" || mode.targetId !== targetId) {
+            const msg = `目标全局信息 ${targetId} 缺少原始版本基线，请重新选择目标后再确认。`;
+            ctxEl.replaceChildren(el("div", "warning", msg));
+            ctxEl.hidden = false;
+            $("#globalError").textContent = msg;
+          } else if (!latestTarget) {
+            const msg = `目标全局信息 ${targetId} 已被移除，已保留你的草稿；直接确认将被拒绝，请先复制内容再取消。`;
+            ctxEl.replaceChildren(el("div", "warning", msg));
+            ctxEl.hidden = false;
+            $("#globalError").textContent = msg;
+          } else if (latestTarget.revision !== mode.targetBaseRevision) {
+            if ($("#globalTitle").value !== (mode.lastSyncedTitle ?? mode.baseTitle)) mode.dirtyTitle = true;
+            if ($("#globalCategory").value !== (mode.lastSyncedCategory ?? mode.baseCategory)) mode.dirtyCategory = true;
+            if ($("#globalSummary").value !== (mode.lastSyncedSummary ?? mode.baseSummary)) mode.dirtySummary = true;
+            if (!mode.dirtyTitle) {
+              $("#globalTitle").value = latestTarget.title || "";
+              mode.lastSyncedTitle = latestTarget.title || "";
+            }
+            if (!mode.dirtyCategory) {
+              $("#globalCategory").value = latestTarget.category || "";
+              mode.lastSyncedCategory = latestTarget.category || "";
+            }
+            if (!mode.dirtySummary) {
+              $("#globalSummary").value = latestTarget.summary || "";
+              mode.lastSyncedSummary = latestTarget.summary || "";
+            }
+            this._syncCategoryPresetSelection();
+            const msg = `目标全局信息 ${targetId} 已被其他会话更新（v${mode.targetBaseRevision} → v${latestTarget.revision}，当前标题「${latestTarget.title || latestTarget.location}」），未改动字段已对齐最新版；直接确认将被拒绝以防覆盖他人更新。`;
+            ctxEl.replaceChildren(el("div", "warning", msg));
+            ctxEl.hidden = false;
+            $("#globalError").textContent = msg;
           }
-          if (!mode.dirtyCategory) {
-            $("#globalCategory").value = latestTarget.category || "";
-            mode.lastSyncedCategory = latestTarget.category || "";
-          }
-          if (!mode.dirtySummary) {
-            $("#globalSummary").value = latestTarget.summary || "";
-            mode.lastSyncedSummary = latestTarget.summary || "";
-          }
-          this._syncCategoryPresetSelection();
-          const msg = `目标全局信息 ${mode.targetId} 已被其他会话更新（v${mode.targetBaseRevision} → v${latestTarget.revision}，当前标题「${latestTarget.title || latestTarget.location}」），未改动字段已对齐最新版；直接确认将被拒绝以防覆盖他人更新。`;
-          ctxEl.replaceChildren(el("div", "warning", msg));
-          ctxEl.hidden = false;
-          $("#globalError").textContent = msg;
         }
       }
     }
@@ -483,6 +492,7 @@ export class DialogManager {
     if (this.globalDialog.open && this._globalMode) {
       this._stashGlobalDraft(this._globalMode);
       $("#submitGlobal").disabled = true;
+      $("#globalTarget").disabled = true;
       $("#globalError").textContent = warn;
     }
     if (this.staleDialog.open && this._staleItem) {
@@ -505,6 +515,7 @@ export class DialogManager {
     }
     if (this.globalDialog.open && this._globalMode && this.store.isProjectReady(this._globalMode.projectId)) {
       $("#submitGlobal").disabled = false;
+      $("#globalTarget").disabled = false;
       if ($("#globalError").textContent === warn) $("#globalError").textContent = "";
     }
     if (this.staleDialog.open && this._staleItem && this.store.isProjectReady(this._staleProjectId)) {
@@ -936,7 +947,7 @@ export class DialogManager {
       const targetBaseRevision = restoredTargetId
         ? typeof draft?.targetBaseRevision === "number"
           ? draft.targetBaseRevision
-          : latestTarget?.revision ?? null
+          : null
         : null;
       const baseTitle = restoredTargetId ? draft?.baseTitle ?? (latestTarget?.title || "") : "";
       const baseCategory = restoredTargetId ? draft?.baseCategory ?? (latestTarget?.category || "") : "";
@@ -981,12 +992,17 @@ export class DialogManager {
       $("#globalLocationHint").textContent = "原节点产物将作为历史快照保留不变。";
       $("#submitGlobal").textContent = "确认添加";
       if (!dbReplaced && restoredTargetId) {
-        if (!latestTarget) {
+        if (typeof targetBaseRevision !== "number") {
+          const msg = `目标全局信息 ${restoredTargetId} 缺少原始版本基线，请重新选择目标后再确认。`;
+          ctxEl.replaceChildren(el("div", "warning", msg));
+          ctxEl.hidden = false;
+          $("#globalError").textContent = msg;
+        } else if (!latestTarget) {
           const msg = `目标全局信息 ${restoredTargetId} 已被移除，已保留你的草稿；直接确认将被拒绝，请先复制内容再取消。`;
           ctxEl.replaceChildren(el("div", "warning", msg));
           ctxEl.hidden = false;
           $("#globalError").textContent = msg;
-        } else if (typeof targetBaseRevision === "number" && latestTarget.revision !== targetBaseRevision) {
+        } else if (latestTarget.revision !== targetBaseRevision) {
           const msg = `目标全局信息 ${restoredTargetId} 已被其他会话更新（v${targetBaseRevision} → v${latestTarget.revision}，当前标题「${latestTarget.title || latestTarget.location}」），未改动字段已对齐最新版；直接确认将被拒绝以防覆盖他人更新。`;
           ctxEl.replaceChildren(el("div", "warning", msg));
           ctxEl.hidden = false;
@@ -1000,7 +1016,9 @@ export class DialogManager {
     }
 
     this._renderCategoryPresets();
-    $("#submitGlobal").disabled = this.store.saving || !this.store.isProjectReady(ownerProjectId);
+    const canInteract = !this.store.saving && this.store.isProjectReady(ownerProjectId);
+    $("#submitGlobal").disabled = !canInteract;
+    $("#globalTarget").disabled = !canInteract;
     this.globalDialog.showModal();
     if (isSync) {
       $("#globalNote").focus();
@@ -1273,42 +1291,54 @@ export class DialogManager {
     };
     $("#globalCategory").oninput = () => this._syncCategoryPresetSelection();
     $("#globalTarget").onchange = e => {
-      const chosen = (this.store.task?.artifacts || []).find(a => a.id === e.target.value);
+      const mode = this._globalMode;
+      const selectedVal = e.target.value;
+      if (!mode || mode.type !== "promote") return;
+      if (!this.store.isProjectReady(mode.projectId)) {
+        e.target.value = mode.targetId || "";
+        return;
+      }
+      const chosen = selectedVal ? (this.store.task?.artifacts || []).find(a => a.id === selectedVal) : null;
       const ctxEl = $("#globalSyncContext");
       ctxEl.replaceChildren();
       ctxEl.hidden = true;
       $("#globalError").textContent = "";
       if (chosen) {
-        if (this._globalMode?.type === "promote") {
-          this._globalMode.targetId = chosen.id;
-          this._globalMode.targetBaseRevision = chosen.revision;
-          this._globalMode.baseTitle = chosen.title || "";
-          this._globalMode.baseCategory = chosen.category || "";
-          this._globalMode.baseSummary = chosen.summary || "";
-          this._globalMode.lastSyncedTitle = chosen.title || "";
-          this._globalMode.lastSyncedCategory = chosen.category || "";
-          this._globalMode.lastSyncedSummary = chosen.summary || "";
-          this._globalMode.dirtyTitle = false;
-          this._globalMode.dirtyCategory = false;
-          this._globalMode.dirtySummary = false;
-        }
+        mode.targetId = chosen.id;
+        mode.targetBaseRevision = chosen.revision;
+        mode.baseTitle = chosen.title || "";
+        mode.baseCategory = chosen.category || "";
+        mode.baseSummary = chosen.summary || "";
+        mode.lastSyncedTitle = chosen.title || "";
+        mode.lastSyncedCategory = chosen.category || "";
+        mode.lastSyncedSummary = chosen.summary || "";
+        mode.dirtyTitle = false;
+        mode.dirtyCategory = false;
+        mode.dirtySummary = false;
         $("#globalTitle").value = chosen.title || "";
         $("#globalCategory").value = chosen.category || "";
         $("#globalSummary").value = chosen.summary || "";
         this._syncCategoryPresetSelection();
-      } else if (this._globalMode?.type === "promote") {
-        this._globalMode.targetId = "";
-        this._globalMode.targetBaseRevision = null;
-        this._globalMode.baseTitle = "";
-        this._globalMode.baseCategory = "";
-        this._globalMode.baseSummary = "";
-        this._globalMode.lastSyncedTitle = "";
-        this._globalMode.lastSyncedCategory = "";
-        this._globalMode.lastSyncedSummary = "";
-        this._globalMode.dirtyTitle = false;
-        this._globalMode.dirtyCategory = false;
-        this._globalMode.dirtySummary = false;
-        $("#globalTitle").value = defaultGlobalTitle(this._globalMode.item.location);
+      } else if (selectedVal) {
+        mode.targetId = selectedVal;
+        mode.targetBaseRevision = null;
+        const msg = `目标全局信息 ${selectedVal} 不可用或缺少版本信息，请重新选择目标后再确认。`;
+        ctxEl.replaceChildren(el("div", "warning", msg));
+        ctxEl.hidden = false;
+        $("#globalError").textContent = msg;
+      } else {
+        mode.targetId = "";
+        mode.targetBaseRevision = null;
+        mode.baseTitle = "";
+        mode.baseCategory = "";
+        mode.baseSummary = "";
+        mode.lastSyncedTitle = "";
+        mode.lastSyncedCategory = "";
+        mode.lastSyncedSummary = "";
+        mode.dirtyTitle = false;
+        mode.dirtyCategory = false;
+        mode.dirtySummary = false;
+        $("#globalTitle").value = defaultGlobalTitle(mode.item.location);
         $("#globalCategory").value = "";
         $("#globalSummary").value = "";
         this._syncCategoryPresetSelection();
@@ -1403,12 +1433,11 @@ export class DialogManager {
           note: $("#globalNote").value.trim(),
         };
         if (targetId) {
-          if (mode.targetId === targetId && typeof mode.targetBaseRevision === "number") {
-            payload.revision = mode.targetBaseRevision;
-          } else {
-            const targetObj = (this.store.task?.artifacts || []).find(a => a.id === targetId);
-            if (targetObj) payload.revision = targetObj.revision;
+          if (mode.targetId !== targetId || typeof mode.targetBaseRevision !== "number") {
+            $("#globalError").textContent = "目标全局信息缺少原始版本基线，已取消提交；请重新选择目标后再试。";
+            return;
           }
+          payload.revision = mode.targetBaseRevision;
         }
       }
       this.store.setSaving(true);

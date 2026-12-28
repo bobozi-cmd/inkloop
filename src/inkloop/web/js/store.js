@@ -334,29 +334,31 @@ export class TaskStore {
     return "";
   }
 
-  getStaleDraft(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
-    if (!nodeId || !currentDbId) return null;
+  getStaleDrafts(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    if (!nodeId || !currentDbId) return [];
     const targetProject = projectId || "";
-    let latest = null;
+    const list = [];
     for (const [key, entry] of this.drafts.entries()) {
       if (!entry || typeof entry === "string") continue;
       if (entry.projectId !== targetProject || entry.nodeId !== nodeId) continue;
       if (entry.dbId && entry.dbId !== currentDbId && entry.text) {
-        latest = { key, ...entry };
+        list.push({ key, ...entry });
       }
     }
-    return latest;
+    return list.reverse();
+  }
+
+  getStaleDraft(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    return this.getStaleDrafts(nodeId, projectId, currentDbId)[0] || null;
+  }
+
+  clearDraftByKey(key) {
+    if (key) this.drafts.delete(key);
   }
 
   clearStaleDrafts(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
-    if (!nodeId) return;
-    const targetProject = projectId || "";
-    for (const [key, entry] of [...this.drafts.entries()]) {
-      if (!entry || typeof entry === "string") continue;
-      if (entry.projectId !== targetProject || entry.nodeId !== nodeId) continue;
-      if (entry.dbId && (!currentDbId || entry.dbId !== currentDbId)) {
-        this.drafts.delete(key);
-      }
+    for (const item of this.getStaleDrafts(nodeId, projectId, currentDbId)) {
+      this.drafts.delete(item.key);
     }
   }
 

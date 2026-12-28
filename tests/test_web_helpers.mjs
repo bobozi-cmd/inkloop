@@ -1077,9 +1077,18 @@ test("TaskStore binds composer drafts to dbId and exposes stale drafts when DB c
   store.saveDraft("N-01", "", "proj-a", "db-new");
   assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new")?.text, "旧库新评论草稿");
 
-  // Explicit dismissal clears the stale draft cleanly.
-  store.clearStaleDrafts("N-01", "proj-a", "db-new");
-  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new"), null);
+  // Two consecutive DB swaps accumulate 2 stale drafts; clearDraftByKey removes ONLY the displayed one.
+  store.saveDraft("N-01", "第二份库草稿", "proj-a", "db-new");
+  const twoStale = store.getStaleDrafts("N-01", "proj-a", "db-third");
+  assert.equal(twoStale.length, 2);
+  assert.equal(twoStale[0].text, "第二份库草稿");
+  assert.equal(twoStale[1].text, "旧库新评论草稿");
+  store.clearDraftByKey(twoStale[0].key);
+  const remaining = store.getStaleDrafts("N-01", "proj-a", "db-third");
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].text, "旧库新评论草稿");
+  store.clearDraftByKey(remaining[0].key);
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-third"), null);
 
   // Promote form draft preserves target and targetBaseRevision across switches.
   store.saveFormDraft(

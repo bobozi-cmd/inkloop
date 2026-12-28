@@ -135,22 +135,29 @@ export class NodePanelView {
     const projectId = this.store.loadedProjectId || this.store.projectId;
     const currentDbId = this.store.loadedDbId;
     const nodeId = this.store.selectedId;
-    const stale =
+    const staleList =
       this.store.isProjectReady() && nodeId && currentDbId
-        ? this.store.getStaleDraft(nodeId, projectId, currentDbId)
-        : null;
+        ? this.store.getStaleDrafts(nodeId, projectId, currentDbId)
+        : [];
+    const stale = staleList[0] || null;
     if (!stale) {
       box.hidden = true;
       box.replaceChildren();
       delete box.dataset.staleKey;
       return;
     }
-    const sig = `${stale.key}:${stale.text}`;
+    const sig = `${stale.key}:${staleList.length}:${stale.text}`;
     if (!box.hidden && box.dataset.staleKey === sig) return;
     box.dataset.staleKey = sig;
     box.hidden = false;
     const head = el("div", "staleDraftHead");
-    const msg = el("span", "", "原任务库已被替换，以下旧草稿已隔离保留（不会发送到当前新库）：");
+    const msg = el(
+      "span",
+      "",
+      staleList.length > 1
+        ? `原任务库已被替换，以下为最近 1 份旧草稿（共 ${staleList.length} 份，已隔离保留不会发送到当前新库）：`
+        : "原任务库已被替换，以下旧草稿已隔离保留（不会发送到当前新库）："
+    );
     const actions = el("div", "staleDraftActions");
     const copyBtn = el("button", "", "复制");
     copyBtn.type = "button";
@@ -165,7 +172,7 @@ export class NodePanelView {
     const clearBtn = el("button", "", "清除旧草稿");
     clearBtn.type = "button";
     clearBtn.onclick = () => {
-      this.store.clearStaleDrafts(nodeId, projectId, currentDbId);
+      this.store.clearDraftByKey(stale.key);
       this.syncStaleDraft();
     };
     actions.append(copyBtn, clearBtn);

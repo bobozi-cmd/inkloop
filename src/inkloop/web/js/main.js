@@ -228,7 +228,15 @@ export class InkloopApp {
     }
   }
 
+  _clearComposerOwner() {
+    this._composerOwner = { projectId: "", dbId: "", nodeId: "" };
+  }
+
   _resetComposerOwner(nodeId = this.store.selectedId) {
+    if (!this.composerField.value) {
+      this._clearComposerOwner();
+      return;
+    }
     this._composerOwner = {
       projectId: this.store.loadedProjectId || this.store.projectId || "",
       dbId: this.store.loadedDbId || "",
@@ -642,8 +650,10 @@ export class InkloopApp {
             this.store.saveDraft(compNodeId, this.composerField.value, compProjId, compDbId);
           }
           this.composerField.value = "";
-          this._composerOwner = { projectId: next.project?.id || this.store.projectId, dbId: nextDbId, nodeId: "" };
+          this._clearComposerOwner();
         }
+      } else {
+        this._clearComposerOwner();
       }
       const renderErrorMsg = "界面渲染失败，下一次刷新将自动重试。";
       this.store.setTask(next);
@@ -658,9 +668,9 @@ export class InkloopApp {
             const matched = this.store.getDraft(curId, this.store.loadedProjectId, this.store.loadedDbId);
             if (matched) {
               this.composerField.value = matched;
-              this._resetComposerOwner(curId);
             }
           }
+          this._resetComposerOwner(curId);
           this.panel.syncComposer();
         }
         this.store.commitSnapshot(raw);
@@ -1106,7 +1116,7 @@ export class InkloopApp {
           this._resetComposerOwner();
         }
       } else {
-        this._resetComposerOwner();
+        this._clearComposerOwner();
       }
       this.panel.syncComposer();
     };

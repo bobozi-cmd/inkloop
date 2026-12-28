@@ -27,6 +27,7 @@ export class InkloopApp {
     this.projectSwitchBtn = $("#projectSwitchBtn");
     this.projectSwitchLabel = $("#projectSwitchLabel");
     this.projectSwitchChev = $("#projectSwitchChev");
+    this.registryWarnBtn = $("#registryWarnBtn");
     this.projectMenu = $("#projectMenu");
     this.projectAlert = $("#projectAlert");
     this.projectAlertText = $("#projectAlertText");
@@ -276,7 +277,7 @@ export class InkloopApp {
   _canOpenProjectMenu() {
     const items = this.store.projects || [];
     if (items.length > 1) return true;
-    if (this.store.projectError && items.length >= 1) return true;
+    if ((this.store.projectError || this.store.registryError) && items.length >= 1) return true;
     return false;
   }
 
@@ -306,6 +307,11 @@ export class InkloopApp {
     this.projectSwitchBtn.classList.toggle("staticOnly", !canOpen);
     this.projectSwitchBtn.classList.toggle("isError", Boolean(this.store.projectError));
     this.projectSwitchBtn.disabled = !canOpen && !this.store.projectError;
+    if (this.registryWarnBtn) {
+      const regErr = this.store.registryError || "";
+      this.registryWarnBtn.hidden = !regErr;
+      this.registryWarnBtn.title = regErr ? `${regErr}（不影响当前项目读写）` : "";
+    }
 
     const helpLead = $("#helpLead");
     if (helpLead) {
@@ -333,6 +339,14 @@ export class InkloopApp {
       : items;
 
     const head = el("div", "projectMenuHead", `切换项目（${items.length}）`);
+    const regWarn = this.store.registryError
+      ? (() => {
+          const box = el("div", "projectRegistryWarn");
+          box.setAttribute("role", "status");
+          box.append(icon("alert"), el("span", "", `登记册损坏（不影响当前项目读写）：${this.store.registryError}`));
+          return box;
+        })()
+      : null;
     const list = el("div", "projectMenuList");
     if (!filtered.length) {
       list.append(el("div", "projectMenuEmpty", query ? "没有匹配的项目" : "暂无可切换项目"));
@@ -384,6 +398,13 @@ export class InkloopApp {
       }
       const oldHead = this.projectMenu.querySelector(".projectMenuHead");
       if (oldHead) oldHead.replaceWith(head);
+      const oldWarn = this.projectMenu.querySelector(".projectRegistryWarn");
+      if (regWarn) {
+        if (oldWarn) oldWarn.replaceWith(regWarn);
+        else head.after(regWarn);
+      } else if (oldWarn) {
+        oldWarn.remove();
+      }
       const oldList = this.projectMenu.querySelector(".projectMenuList");
       if (oldList) oldList.replaceWith(list);
       else this.projectMenu.append(list);
@@ -391,6 +412,7 @@ export class InkloopApp {
     }
 
     const parts = [head];
+    if (regWarn) parts.push(regWarn);
     if (items.length > 5) {
       const searchWrap = el("div", "projectSearchWrap");
       const input = el("input", "projectSearchInput");
@@ -1013,6 +1035,13 @@ export class InkloopApp {
       if (!this._canOpenProjectMenu()) return;
       this.setProjectMenuOpen(!this._projectMenuOpen);
     };
+    if (this.registryWarnBtn) {
+      this.registryWarnBtn.onclick = e => {
+        e.stopPropagation();
+        if (!this._canOpenProjectMenu()) return;
+        this.setProjectMenuOpen(!this._projectMenuOpen);
+      };
+    }
     this.projectAlertSwitch.onclick = e => {
       e.stopPropagation();
       if (this._canOpenProjectMenu()) {

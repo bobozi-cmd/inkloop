@@ -993,7 +993,9 @@ class TaskService:
 
     def snapshot(self) -> TaskSnapshot:
         with self.db.read_only() as conn:
-            task_row = conn.execute("SELECT title, goal, instance_id FROM task").fetchone()
+            task_row = conn.execute("SELECT title, goal, instance_id FROM task WHERE id=1").fetchone()
+            if not task_row:
+                raise NotFoundError("项目不可用：任务数据未初始化", code="project_unavailable")
             snap = TaskSnapshot(
                 title=task_row["title"],
                 goal=task_row["goal"],

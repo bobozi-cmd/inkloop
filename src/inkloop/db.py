@@ -67,8 +67,9 @@ class Database:
 
     SCHEMA_VERSION = 11
 
-    def __init__(self, path):
+    def __init__(self, path, connect_timeout: float = 5.0):
         self.path = Path(path)
+        self.connect_timeout = max(0.05, float(connect_timeout))
 
     @property
     def project_root(self) -> Path:
@@ -78,7 +79,7 @@ class Database:
         return self.path.is_file()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=5)
+        conn = sqlite3.connect(self.path, timeout=self.connect_timeout)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment'").fetchone():

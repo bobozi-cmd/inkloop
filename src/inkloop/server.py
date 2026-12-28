@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .domain import ArtifactFreshness, CommentAction, InkloopError, NotFoundError, ValidationError
 from .models import TaskService
-from .projects import ProjectManager, ProjectRegistry
+from .projects import ProjectManager, ProjectRegistry, is_sqlite_busy, is_sqlite_corrupt_or_not_inkloop
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {
@@ -156,6 +156,15 @@ class InkloopServer:
         return payload
 
     @staticmethod
+    def _sqlite_error_response(exc: sqlite3.Error, *, is_write: bool = False) -> tuple:
+        if is_sqlite_busy(exc):
+            return {"error": "数据库正忙，请稍后重试", "code": "project_busy"}, 503
+        if is_sqlite_corrupt_or_not_inkloop(exc):
+            return {"error": "项目不可用：无法读取任务数据库", "code": "project_unavailable"}, 404
+        msg = "保存失败，请稍后重试" if is_write else "读取任务失败，请稍后重试"
+        return {"error": msg}, 503
+
+    @staticmethod
     def _extract_project_id(query: dict, handler: InkloopRequestHandler) -> Optional[str]:
         has_query = "project" in query
         has_header = "X-Inkloop-Project" in handler.headers
@@ -211,8 +220,9 @@ class InkloopServer:
                 return handler.send_data(payload)
             except InkloopError as exc:
                 return handler.send_data(self._error_payload(exc), code=exc.status_code)
-            except sqlite3.Error:
-                return handler.send_data({"error": "读取任务失败，请稍后重试"}, code=503)
+            except sqlite3.Error as exc:
+                payload, code = self._sqlite_error_response(exc, is_write=False)
+                return handler.send_data(payload, code=code)
         if route in ASSETS:
             name, mime = ASSETS[route]
             return handler.send_data((self.web_dir / name).read_bytes(), mime)
@@ -239,6 +249,9 @@ class InkloopServer:
                 return handler.send_data(self._error_payload(exc), code=exc.status_code)
             except ValueError as exc:
                 return handler.send_data({"error": str(exc)}, code=400)
+            except sqlite3.Error as exc:
+                payload, code = self._sqlite_error_response(exc, is_write=False)
+                return handler.send_data(payload, code=code)
         handler.send_error(404)
 
     def dispatch_post(self, handler: InkloopRequestHandler) -> None:
@@ -259,8 +272,9 @@ class InkloopServer:
             handler.send_data(self._error_payload(exc), code=exc.status_code)
         except ValueError as exc:
             handler.send_data({"error": str(exc)}, code=400)
-        except sqlite3.Error:
-            handler.send_data({"error": "保存失败，请稍后重试"}, code=503)
+        except sqlite3.Error as exc:
+            payload, code = self._sqlite_error_response(exc, is_write=True)
+            handler.send_data(payload, code=code)
 
     def _post_artifact_attach(self, service: TaskService, data: dict):
         target = data.get("target")
@@ -400,6 +414,11 @@ class InkloopServer:
             if default_item:
                 print(
                     f"默认项目：{default_item['display_name']} ({default_item['short_path']}) · 共 {len(items)} 个项目",
+                    flush=True,
+                )
+            if listing.get("registry_error"):
+                print(
+                    f"警告：{listing['registry_error']}（已保留可用项目，不影响当前项目读写）",
                     flush=True,
                 )
             httpd.serve_forever()

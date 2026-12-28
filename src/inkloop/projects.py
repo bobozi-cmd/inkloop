@@ -439,10 +439,32 @@ def is_sqlite_busy(exc: sqlite3.Error) -> bool:
             for name in ("SQLITE_BUSY", "SQLITE_LOCKED")
             if hasattr(sqlite3, name)
         )
-        if code in busy_codes:
+        if code in busy_codes or (code & 0xFF) in busy_codes:
             return True
     msg = str(exc).lower()
     return "locked" in msg or "busy" in msg
+
+
+def is_sqlite_corrupt_or_not_inkloop(exc: sqlite3.Error) -> bool:
+    """Return True only when SQLite confirms corruption, non-SQLite file, or missing Inkloop task table."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        corrupt_codes = tuple(
+            getattr(sqlite3, name)
+            for name in ("SQLITE_CORRUPT", "SQLITE_NOTADB")
+            if hasattr(sqlite3, name)
+        )
+        if code in corrupt_codes or (code & 0xFF) in corrupt_codes:
+            return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "file is not a database",
+            "database disk image is malformed",
+            "no such table: task",
+        )
+    )
 
 
 _is_sqlite_busy = is_sqlite_busy

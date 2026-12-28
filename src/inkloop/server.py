@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .domain import ArtifactFreshness, CommentAction, InkloopError, NotFoundError, ValidationError
 from .models import TaskService
-from .projects import ProjectManager, ProjectRegistry, is_sqlite_busy
+from .projects import ProjectManager, ProjectRegistry, is_sqlite_busy, is_sqlite_corrupt_or_not_inkloop
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {
@@ -159,7 +159,7 @@ class InkloopServer:
     def _sqlite_error_response(exc: sqlite3.Error, *, is_write: bool = False) -> tuple:
         if is_sqlite_busy(exc):
             return {"error": "数据库正忙，请稍后重试", "code": "project_busy"}, 503
-        if isinstance(exc, sqlite3.DatabaseError):
+        if is_sqlite_corrupt_or_not_inkloop(exc):
             return {"error": "项目不可用：无法读取任务数据库", "code": "project_unavailable"}, 404
         msg = "保存失败，请稍后重试" if is_write else "读取任务失败，请稍后重试"
         return {"error": msg}, 503

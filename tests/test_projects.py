@@ -1121,6 +1121,91 @@ class MultiProjectTests(unittest.TestCase):
             lock_a.execute("ROLLBACK")
             lock_a.close()
 
+    def test_sqlite_error_classification_readonly_and_transient_return_503_only_corrupt_returns_404(self):
+        import sqlite3
+
+        proj_ro = self.init_project("ro-proj", "只读库项目", "只读节点")
+        proj_bad = self.init_project("corrupt-warm-proj", "热坏库项目", "坏库节点")
+        proj_empty = self.init_project("empty-sqlite-proj", "空表库项目", "空表节点")
+        registry = ProjectRegistry(self.registry_path)
+        entry_ro, _ = registry.add(proj_ro)
+        entry_bad, _ = registry.add(proj_bad)
+        entry_empty, _ = registry.add(proj_empty)
+
+        httpd = server(proj_ro / ".inkloop" / "task.db", 0, registry=registry)
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        # Warm all three project contexts.
+        st0, raw0 = req(f"/api/task?project={entry_ro.id}")
+        self.assertEqual(st0, 200)
+        token = json.loads(raw0)["token"]
+        self.assertEqual(req(f"/api/task?project={entry_bad.id}")[0], 200)
+        self.assertEqual(req(f"/api/task?project={entry_empty.id}")[0], 200)
+
+        # 1. Read-only task.db (chmod 444): POST write returns 503 "保存失败，请稍后重试", NEVER 404 project_unavailable!
+        ro_db = proj_ro / ".inkloop" / "task.db"
+        orig_mode = ro_db.stat().st_mode
+        os.chmod(ro_db, 0o444)
+        self.addCleanup(lambda: os.chmod(ro_db, orig_mode) if ro_db.exists() else None)
+        if os.geteuid() != 0:
+            st_ro_get, _ = req(f"/api/task?project={entry_ro.id}")
+            self.assertEqual(st_ro_get, 200)
+            st_ro_post, raw_ro_post = req(
+                "/api/comments",
+                json.dumps({"node": "N-01", "body": "只读库写入尝试"}),
+                **{"X-Inkloop": token, "X-Inkloop-Project": entry_ro.id},
+            )
+            self.assertEqual(st_ro_post, 503)
+            ro_payload = json.loads(raw_ro_post)
+            self.assertEqual(ro_payload.get("error"), "保存失败，请稍后重试")
+            self.assertNotEqual(ro_payload.get("code"), "project_unavailable")
+        os.chmod(ro_db, orig_mode)
+
+        # 2. Transient OperationalError / IntegrityError must stay 503 (never unmount tab with 404).
+        for exc in (
+            sqlite3.OperationalError("disk I/O error"),
+            sqlite3.OperationalError("unable to open database file"),
+            sqlite3.OperationalError("attempt to write a readonly database"),
+            sqlite3.IntegrityError("FOREIGN KEY constraint failed"),
+        ):
+            payload_r, code_r = InkloopServer._sqlite_error_response(exc, is_write=False)
+            self.assertEqual(code_r, 503, str(exc))
+            self.assertNotEqual(payload_r.get("code"), "project_unavailable")
+            payload_w, code_w = InkloopServer._sqlite_error_response(exc, is_write=True)
+            self.assertEqual(code_w, 503, str(exc))
+            self.assertEqual(payload_w.get("error"), "保存失败，请稍后重试")
+
+        # 3. Confirmed corruption (non-SQLite bytes) on warm context returns 404 project_unavailable.
+        (proj_bad / ".inkloop" / "task.db").write_bytes(b"corrupted-garbage-bytes")
+        st_bad, raw_bad = req(f"/api/task?project={entry_bad.id}")
+        self.assertEqual(st_bad, 404)
+        self.assertEqual(json.loads(raw_bad).get("code"), "project_unavailable")
+
+        # 4. Valid SQLite file missing Inkloop `task` table on warm context returns 404 project_unavailable.
+        empty_db = proj_empty / ".inkloop" / "task.db"
+        empty_db.unlink()
+        conn = sqlite3.connect(empty_db)
+        try:
+            conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
+        st_empty, raw_empty = req(f"/api/task?project={entry_empty.id}")
+        self.assertEqual(st_empty, 404)
+        self.assertEqual(json.loads(raw_empty).get("code"), "project_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

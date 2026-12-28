@@ -80,6 +80,14 @@ export class NodePanelView {
     if (this._activeEditor) this._activeEditor.close();
   }
 
+  suspendActiveEditor() {
+    if (!this._activeEditor) return false;
+    const { item, area } = this._activeEditor;
+    this.store.saveCommentEditDraft(item.id, area.value, this.store.projectId, this.store.selectedId);
+    this._activeEditor.close();
+    return true;
+  }
+
   syncComposer() {
     const ready = this.store.isProjectReady();
     const submit = $("#composer button[type=submit]");
@@ -262,14 +270,14 @@ export class NodePanelView {
     return button;
   }
 
-  _startInlineEdit(item, textEl, opsEl) {
+  _startInlineEdit(item, textEl, opsEl, initialBody = null) {
     const form = el("form", "editor");
     const area = el("textarea");
     const buttons = el("div", "buttons");
     area.setAttribute("aria-label", "编辑评论 " + item.id);
     area.maxLength = 8000;
     area.required = true;
-    area.value = item.body;
+    area.value = initialBody != null ? initialBody : item.body;
     const expand = el("button", "subtleIconBtn", "放大编辑");
     expand.type = "button";
     expand.prepend(icon("expand"));
@@ -298,10 +306,12 @@ export class NodePanelView {
     const cancel = el("button", "", "取消");
     const save = el("button", "primary", "保存");
     cancel.type = "button";
+    save.disabled = !area.value.trim() || !this.store.isProjectReady();
     buttons.append(expand, cancel, save);
     form.append(area, buttons);
     textEl.hidden = opsEl.hidden = true;
     textEl.after(form);
+    const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
     this._activeEditor = {
       area,
       item,
@@ -315,6 +325,7 @@ export class NodePanelView {
     this.store.setEditing(true);
     cancel.onclick = () => {
       if (!this.store.saving) {
+        this.store.clearCommentEditDraft(item.id, ownerProjectId);
         this._activeEditor?.close();
         this.actions.load();
       }
@@ -323,19 +334,20 @@ export class NodePanelView {
       e.preventDefault();
       if (this.store.saving || !area.value.trim()) return;
       save.disabled = cancel.disabled = area.readOnly = true;
-      await this.actions.changeComment(item, "edit", area.value);
+      await this.actions.changeComment(item, "edit", area.value, ownerProjectId);
       save.disabled = cancel.disabled = area.readOnly = false;
     };
     shortcuts(area, form);
     area.focus();
     area.setSelectionRange(area.value.length, area.value.length);
     area.oninput = () => {
-      save.disabled = !area.value.trim();
+      save.disabled = !area.value.trim() || !this.store.isProjectReady();
     };
   }
 
   _renderMessage(item, isAI = false, parentId = "") {
     const div = el("div", isAI ? "reply" : "thread");
+    if (!isAI && item.id) div.dataset.commentId = item.id;
     const by = el("div", "by");
     const avatar = el("span", "avatar");
     avatar.append(icon(isAI ? "ai" : "person"));
@@ -486,6 +498,20 @@ export class NodePanelView {
     $("#resolvedTab").setAttribute("aria-pressed", String(this.store.resolvedTab));
     const comments = current.comments.filter(c => c.resolved === this.store.resolvedTab);
     $("#threads").replaceChildren(...comments.map(c => this._renderMessage(c)));
+    if (!this._activeEditor) {
+      const pendingEdit = this.store.getPendingCommentEdit(this.store.loadedProjectId || this.store.projectId, current.id);
+      if (pendingEdit) {
+        const targetComment = comments.find(c => c.id === pendingEdit.commentId);
+        if (targetComment) {
+          const threadEl = [...$("#threads").children].find(node => node.dataset.commentId === targetComment.id);
+          const textEl = threadEl?.querySelector(":scope > .commentBody");
+          const opsEl = threadEl?.querySelector(":scope > .by > .ops");
+          if (textEl && opsEl) {
+            this._startInlineEdit(targetComment, textEl, opsEl, pendingEdit.body);
+          }
+        }
+      }
+    }
     $("#empty").hidden = comments.length > 0;
     $("#empty strong").textContent = this.store.resolvedTab ? "还没有已解决的讨论" : "暂无进行中的讨论";
     $("#empty p").textContent = this.store.resolvedTab

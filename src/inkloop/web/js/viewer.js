@@ -609,7 +609,7 @@ export class TextEditorDialog {
     };
     this.submitBtn.onclick = () => {
       const val = this.areaEl.value;
-      if (!val.trim()) return;
+      if (!val.trim() || !this.store.isProjectReady()) return;
       const fn = this._session?.onSubmit;
       this.dialog.close();
       if (fn) fn(val);

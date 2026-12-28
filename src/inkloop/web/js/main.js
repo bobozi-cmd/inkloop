@@ -5,17 +5,8 @@ import { GlobalInfoView } from "./global-view.js";
 import { MarkdownRenderer } from "./markdown.js";
 import { $, KIND_LABELS, NodePanelView, el, icon, shortcuts } from "./panel.js";
 import { PoolView } from "./pool-view.js";
-import { TaskStore } from "./store.js";
+import { TaskStore, parseLocationState } from "./store.js";
 import { FileViewerDialog, TextEditorDialog } from "./viewer.js";
-
-function parseLocationState() {
-  const params = new URLSearchParams(location.search);
-  const projectId = (params.get("project") || "").trim();
-  const hash = location.hash.slice(1);
-  const view = hash === "global" ? "global" : hash === "pool" ? "pool" : "graph";
-  const selectedId = hash && hash !== "global" && hash !== "pool" ? hash : "";
-  return { projectId, view, selectedId };
-}
 
 function buildAppUrl(projectId, hash = "") {
   const qs = projectId ? "?project=" + encodeURIComponent(projectId) : "";
@@ -41,8 +32,10 @@ export class InkloopApp {
     this.projectAlertText = $("#projectAlertText");
     this.projectAlertSwitch = $("#projectAlertSwitch");
 
-    const { projectId: initialProjectId, view: initialView, selectedId: initialId } = parseLocationState();
-    this._pendingDeepLink = initialId;
+    const initial = parseLocationState(location.search, location.hash);
+    const { projectId: initialProjectId, view: initialView, selectedId: initialId } = initial;
+    this._invalidProjectLink = Boolean(initial.invalidProjectLink);
+    this._pendingDeepLink = initial.invalidProjectLink ? "" : initialId;
     this._projectEpoch = 0;
     this._loadAbort = null;
     this._projectMenuOpen = false;
@@ -53,9 +46,12 @@ export class InkloopApp {
     if (initialProjectId) this.api.setProjectId(initialProjectId);
     this.store = new TaskStore({
       projectId: initialProjectId,
-      selectedId: initialId,
+      selectedId: initial.invalidProjectLink ? "" : initialId,
       collapsed: this.phone.matches && !initialId,
     });
+    if (initial.invalidProjectLink) {
+      this.store.projectError = initial.invalidReason;
+    }
     this.store.activeView = initialView;
     this.markdown = new MarkdownRenderer();
     this.viewer = new FileViewerDialog(this.store, this.api, this.markdown);
@@ -161,7 +157,20 @@ export class InkloopApp {
   }
 
   _replaceUrl(hash = "") {
+    if (this._invalidProjectLink) return;
     history.replaceState(null, "", buildAppUrl(this.store.projectId, hash));
+  }
+
+  _syncDocumentTitle(statusLabel = "") {
+    if (this.store.task && this.store.isProjectReady()) {
+      const projName = this.store.task.project?.display_name || "";
+      document.title = projName ? `${projName} · ${this.store.task.title} — Inkloop` : `${this.store.task.title} — Inkloop`;
+      return;
+    }
+    const info = this._currentProjectInfo();
+    const projName = info?.display_name || "";
+    const label = statusLabel || (this.store.projectError ? "项目不可用" : "正在加载…");
+    document.title = projName ? `${projName} · ${label} — Inkloop` : `${label} — Inkloop`;
   }
 
   _syncViewDom() {
@@ -249,6 +258,7 @@ export class InkloopApp {
   }
 
   _currentProjectInfo() {
+    if (this._invalidProjectLink) return null;
     const currentId = this.store.projectId || this.store.task?.project?.id || this.store.defaultProjectId || "";
     const fromList = (this.store.projects || []).find(p => p.id === currentId);
     if (fromList) return fromList;
@@ -346,6 +356,9 @@ export class InkloopApp {
 
     const existingSearch = this.projectMenu.querySelector(".projectSearchInput");
     if (items.length > 5 && existingSearch) {
+      if (existingSearch.value !== this._projectSearch) {
+        existingSearch.value = this._projectSearch;
+      }
       const oldHead = this.projectMenu.querySelector(".projectMenuHead");
       if (oldHead) oldHead.replaceWith(head);
       const oldList = this.projectMenu.querySelector(".projectMenuList");
@@ -405,21 +418,48 @@ export class InkloopApp {
     this.poolView.clear();
     this.globalView.render();
     this.panel.syncComposer();
+    this._syncDocumentTitle(loadingTitle);
+  }
+
+  _enterInvalidProjectLink(reason) {
+    this._invalidProjectLink = true;
+    this._projectEpoch++;
+    if (this._loadAbort) {
+      this._loadAbort.abort();
+      this._loadAbort = null;
+    }
+    this.store.loading = null;
+    this.panel.suspendActiveEditor();
+    this.viewer.close();
+    this.dialogs.closeAllForProjectSwitch({ preserveDrafts: true });
+    this.store.switchProject("", { currentDraft: this.composerField.value, view: this.store.activeView });
+    this.store.projectError = reason || "无效的项目链接，请从顶栏选择有效项目。";
+    this.api.setProjectId(null);
+    this._clearProjectUi("无效的项目链接");
+    this._renderProjectSwitcher();
+    this._syncProjectAlert();
+    this.refreshProjects();
   }
 
   switchProject(nextProjectId, { pushHistory = true, hash = "" } = {}) {
     const targetId = (nextProjectId || "").trim();
-    if (!targetId || targetId === this.store.projectId) {
+    if (!targetId || (!this._invalidProjectLink && targetId === this.store.projectId)) {
       this.setProjectMenuOpen(false);
       return true;
     }
-    if (this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen() || !this.panel.leaveEditor()) {
+    const allowSwitchFromUnavailable = Boolean(this.store.projectError);
+    if (this.store.saving) return false;
+    if (!allowSwitchFromUnavailable && (this.dialogs.isBlocking() || this.textEditor.isOpen() || !this.panel.leaveEditor())) {
       return false;
     }
+    if (allowSwitchFromUnavailable) {
+      this.panel.suspendActiveEditor();
+    }
+    this._invalidProjectLink = false;
     this.setProjectMenuOpen(false);
     this.poolView.setMenuOpen(false);
     this.viewer.close();
-    this.dialogs.closeAllForProjectSwitch();
+    this.dialogs.closeAllForProjectSwitch({ preserveDrafts: allowSwitchFromUnavailable });
 
     this._projectEpoch++;
     if (this._loadAbort) {
@@ -448,6 +488,7 @@ export class InkloopApp {
     this._clearProjectUi("正在切换项目…");
     this._syncProjectAlert();
     this._renderProjectSwitcher();
+    this._syncDocumentTitle("正在切换项目…");
 
     if (pushHistory) {
       history.pushState({ projectId: targetId }, "", buildAppUrl(targetId, cleanHash));
@@ -463,12 +504,17 @@ export class InkloopApp {
       this.store.setProjects(data);
       this._renderProjectSwitcher();
       this._syncProjectAlert();
+      if (this._invalidProjectLink) {
+        $("#live").textContent = "本地在线";
+        $("#live").className = "on";
+      }
     } catch {
       // Non-fatal: task polling continues to drive online status.
     }
   }
 
   async load() {
+    if (this._invalidProjectLink) return;
     if (this.store.loading) return this.store.loading;
     const epoch = this._projectEpoch;
     const reqProjectId = this.store.projectId;
@@ -480,12 +526,17 @@ export class InkloopApp {
       let next = null;
       try {
         raw = await this.api.fetchTask({ projectId: reqProjectId || null, signal: controller.signal });
-        if (epoch !== this._projectEpoch || reqProjectId !== this.store.projectId) return;
+        if (epoch !== this._projectEpoch || reqProjectId !== this.store.projectId || this._invalidProjectLink) return;
         if (raw !== this.store.previousRaw) {
           next = JSON.parse(raw);
         }
       } catch (err) {
-        if (err?.name === "AbortError" || epoch !== this._projectEpoch || reqProjectId !== this.store.projectId) {
+        if (
+          err?.name === "AbortError" ||
+          epoch !== this._projectEpoch ||
+          reqProjectId !== this.store.projectId ||
+          this._invalidProjectLink
+        ) {
           return;
         }
         if (err?.status === 404) {
@@ -494,15 +545,17 @@ export class InkloopApp {
           if (this.store.selectedId && this.composerField.value) {
             this.store.saveDraft(this.store.selectedId, this.composerField.value, this.store.projectId);
           }
+          this.panel.suspendActiveEditor();
           this.store.projectError = err.message || "该项目不存在或已不可用";
           this.store.task = null;
           this.store.loadedProjectId = "";
           this.store.previousRaw = null;
           this.viewer.close();
-          this.dialogs.closeAllForProjectSwitch();
+          this.dialogs.suspendForProjectUnavailable();
           this._clearProjectUi("项目不可用");
           this._renderProjectSwitcher();
           this._syncProjectAlert();
+          this._syncDocumentTitle("项目不可用");
           this.refreshProjects();
           return;
         }
@@ -510,7 +563,7 @@ export class InkloopApp {
         $("#live").className = "";
         return;
       }
-      if (epoch !== this._projectEpoch || reqProjectId !== this.store.projectId) return;
+      if (epoch !== this._projectEpoch || reqProjectId !== this.store.projectId || this._invalidProjectLink) return;
       $("#live").textContent = "本地在线";
       $("#live").className = "on";
       if (this.store.projectError) {
@@ -524,12 +577,17 @@ export class InkloopApp {
         this.api.setProjectId(next.project.id);
         this._replaceUrl(location.hash.slice(1));
       }
-      if (this.store.isEditing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen()) {
+      const recoveringFromEmpty = !this.store.task;
+      if (
+        !recoveringFromEmpty &&
+        (this.store.isEditing || this.store.saving || this.dialogs.isBlocking() || this.textEditor.isOpen())
+      ) {
         if (this.store.task) this.store.task.token = next.token;
         return;
       }
       const renderErrorMsg = "界面渲染失败，下一次刷新将自动重试。";
       this.store.setTask(next);
+      this.dialogs.syncProjectAvailability();
       try {
         this.render();
         this.store.commitSnapshot(raw);
@@ -565,6 +623,7 @@ export class InkloopApp {
         { projectId }
       );
       if (action === "edit") {
+        this.store.clearCommentEditDraft(item.id, projectId);
         this.panel.closeActiveEditor();
         if (body.trim() !== item.body) this.store.resolvedTab = false;
       }
@@ -663,8 +722,7 @@ export class InkloopApp {
   render() {
     const task = this.store.task;
     if (!task) return;
-    const projName = task.project?.display_name || "";
-    document.title = projName ? `${projName} · ${task.title} — Inkloop` : `${task.title} — Inkloop`;
+    this._syncDocumentTitle();
     this._renderProjectSwitcher();
     this._syncProjectAlert();
 
@@ -860,18 +918,22 @@ export class InkloopApp {
       }
     });
     window.addEventListener("popstate", () => {
-      const { projectId, view, selectedId } = parseLocationState();
-      if (projectId && projectId !== this.store.projectId) {
-        const ok = this.switchProject(projectId, { pushHistory: false, hash: location.hash });
+      const next = parseLocationState(location.search, location.hash);
+      if (next.invalidProjectLink) {
+        this._enterInvalidProjectLink(next.invalidReason);
+        return;
+      }
+      if (next.projectId && (this._invalidProjectLink || next.projectId !== this.store.projectId)) {
+        const ok = this.switchProject(next.projectId, { pushHistory: false, hash: location.hash });
         if (!ok) {
           history.pushState({ projectId: this.store.projectId }, "", buildAppUrl(this.store.projectId, this.store.selectedId));
         }
         return;
       }
-      if (selectedId) {
-        this.jumpToNode(selectedId);
+      if (next.selectedId) {
+        this.jumpToNode(next.selectedId);
       } else {
-        this.setView(view);
+        this.setView(next.view);
       }
     });
     document.addEventListener("visibilitychange", () => {
@@ -968,8 +1030,15 @@ export class InkloopApp {
   }
 
   start() {
-    this.refreshProjects();
-    this.load();
+    if (this._invalidProjectLink) {
+      this._clearProjectUi("无效的项目链接");
+      this._renderProjectSwitcher();
+      this._syncProjectAlert();
+      this.refreshProjects();
+    } else {
+      this.refreshProjects();
+      this.load();
+    }
     setInterval(() => this.load(), 2500);
     this._projectsRefreshTimer = setInterval(() => {
       if (!document.hidden) this.refreshProjects();

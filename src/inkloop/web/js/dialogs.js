@@ -71,7 +71,70 @@ export class DialogManager {
     this._historyArtifactId = null;
   }
 
-  closeAllForProjectSwitch() {
+  _nodeDraftKey(mode = this._nodeMode) {
+    if (!mode) return "";
+    return mode.type === "edit" && mode.node?.id ? `node:edit:${mode.node.id}` : "node:create";
+  }
+
+  _stashNodeDraft(mode = this._nodeMode) {
+    const key = this._nodeDraftKey(mode);
+    if (!key) return;
+    const title = $("#nodeTitle").value;
+    const body = this.nodeBody.value;
+    const status = $("#nodeStatus").value;
+    if (title || body) {
+      this.store.saveFormDraft(key, { title, body, status }, mode.projectId || this.store.projectId);
+    }
+  }
+
+  suspendForProjectUnavailable() {
+    this.closeTransient();
+    if (this.confirmDelete.open) this.confirmDelete.close();
+    this._deleting = null;
+    const warn = "当前项目暂时不可用，已暂停提交并保留已输入内容。";
+    if (this.nodeDialog.open && this._nodeMode) {
+      this._stashNodeDraft(this._nodeMode);
+      $("#submitNode").disabled = true;
+      $("#formError").textContent = warn;
+    }
+    if (this.globalDialog.open && this._globalMode) {
+      $("#submitGlobal").disabled = true;
+      $("#globalError").textContent = warn;
+    }
+    if (this.staleDialog.open && this._staleItem) {
+      $("#confirmStale").disabled = true;
+      $("#staleError").textContent = warn;
+    }
+    if (this.rejectDialog.open && this._rejectingNode) {
+      $("#confirmReject").disabled = true;
+      $("#rejectError").textContent = warn;
+    }
+  }
+
+  syncProjectAvailability() {
+    const warn = "当前项目暂时不可用，已暂停提交并保留已输入内容。";
+    if (this.nodeDialog.open && this._nodeMode && this.store.isProjectReady(this._nodeMode.projectId)) {
+      $("#submitNode").disabled = false;
+      if ($("#formError").textContent === warn) $("#formError").textContent = "";
+    }
+    if (this.globalDialog.open && this._globalMode && this.store.isProjectReady(this._globalMode.projectId)) {
+      $("#submitGlobal").disabled = false;
+      if ($("#globalError").textContent === warn) $("#globalError").textContent = "";
+    }
+    if (this.staleDialog.open && this._staleItem && this.store.isProjectReady(this._staleProjectId)) {
+      $("#confirmStale").disabled = false;
+      if ($("#staleError").textContent === warn) $("#staleError").textContent = "";
+    }
+    if (this.rejectDialog.open && this._rejectingNode && this.store.isProjectReady(this._rejectingProjectId)) {
+      $("#confirmReject").disabled = false;
+      if ($("#rejectError").textContent === warn) $("#rejectError").textContent = "";
+    }
+  }
+
+  closeAllForProjectSwitch({ preserveDrafts = false } = {}) {
+    if (preserveDrafts && this.nodeDialog.open && this._nodeMode) {
+      this._stashNodeDraft(this._nodeMode);
+    }
     this.closeTransient();
     for (const dlg of [this.confirmDelete, this.rejectDialog, this.nodeDialog, this.globalDialog, this.staleDialog]) {
       if (dlg.open) dlg.close();
@@ -129,28 +192,30 @@ export class DialogManager {
     this._setNodePreviewMode(false);
     const preview = $("#flowPreview");
     preview.replaceChildren();
+    const draft = this.store.getFormDraft(this._nodeDraftKey(this._nodeMode), this._nodeMode.projectId);
     if (mode.type === "edit") {
       const node = mode.node;
       $("#nodeHeading").textContent = "编辑" + (KIND_LABELS[node.kind] || "节点");
       preview.hidden = true;
-      $("#nodeTitle").value = node.title;
-      this.nodeBody.value = node.body;
-      this.nodeBody.maxLength = Math.max(8000, node.body.length);
+      $("#nodeTitle").value = draft ? draft.title : node.title;
+      this.nodeBody.value = draft ? draft.body : node.body;
+      this.nodeBody.maxLength = Math.max(8000, this.nodeBody.value.length);
       this.nodeBody.placeholder = STAGE_HINTS[node.kind] || "描述使用场景、目标或验收条件（支持 Markdown）…";
       $("#nodeState").hidden = node.status === "rejected";
-      $("#nodeStatus").value = node.status === "rejected" ? "todo" : node.status;
+      $("#nodeStatus").value = node.status === "rejected" ? "todo" : (draft?.status || node.status);
       $("#submitNode").textContent = "保存修改";
     } else {
       $("#nodeHeading").textContent = "新建需求";
       preview.hidden = false;
       preview.append(el("span", "stageLabel request", "需求"));
-      $("#nodeTitle").value = "";
-      this.nodeBody.value = "";
+      $("#nodeTitle").value = draft ? draft.title : "";
+      this.nodeBody.value = draft ? draft.body : "";
       this.nodeBody.maxLength = 8000;
       this.nodeBody.placeholder = "描述使用场景、目标或验收条件（支持 Markdown）…";
       $("#nodeState").hidden = true;
       $("#submitNode").textContent = "创建需求";
     }
+    $("#submitNode").disabled = false;
     $("#formError").textContent = "";
     this.nodeDialog.showModal();
   }
@@ -793,9 +858,24 @@ export class DialogManager {
       if (node) this.openDeleteNode(node);
     };
 
-    $("#cancelNode").onclick = () => this.nodeDialog.close();
+    $("#cancelNode").onclick = () => {
+      if (this._nodeMode) {
+        if (this.store.isProjectReady(this._nodeMode.projectId)) {
+          this.store.clearFormDraft(this._nodeDraftKey(this._nodeMode), this._nodeMode.projectId);
+        } else {
+          this._stashNodeDraft(this._nodeMode);
+        }
+      }
+      this.nodeDialog.close();
+    };
     this.nodeDialog.oncancel = e => {
-      if (this.store.saving) e.preventDefault();
+      if (this.store.saving) {
+        e.preventDefault();
+        return;
+      }
+      if (this._nodeMode && !this.store.isProjectReady(this._nodeMode.projectId)) {
+        this._stashNodeDraft(this._nodeMode);
+      }
     };
     shortcuts(this.nodeBody, $("#nodeForm"));
     $("#nodeForm").onsubmit = async e => {
@@ -825,6 +905,7 @@ export class DialogManager {
       let saved = null;
       try {
         const result = await this.api.post(url, values, "保存失败，请稍后再试", { projectId: ownerProjectId });
+        this.store.clearFormDraft(this._nodeDraftKey(mode), ownerProjectId);
         await this.store.loading;
         this.nodeDialog.close();
         const resetFilter = mode.type !== "edit" || mode.node.status !== values.status;

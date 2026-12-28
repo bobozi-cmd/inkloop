@@ -12,7 +12,7 @@ import {
 } from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
 import { extractConclusionSummary, rejectedLabel } from "../src/inkloop/web/js/panel.js";
-import { TaskStore } from "../src/inkloop/web/js/store.js";
+import { TaskStore, parseLocationState } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
 
 test("MarkdownRenderer.normalizePath resolves project-relative and basePath-relative paths safely", () => {
@@ -946,4 +946,54 @@ test("MarkdownRenderer attaches project query param to embedded artifact image U
   const map = MarkdownRenderer.collectImageArtifacts(task);
   const html = md._createParser(map, "", task.project.id).parse("![架构图](docs/arch.svg)");
   assert.match(html, /src="\/api\/artifacts\/A-01\/raw\?project=beta-123456"/);
+});
+
+test("parseLocationState distinguishes omitted project param from empty, whitespace, or duplicate params", () => {
+  assert.deepEqual(parseLocationState("", "#N-02"), {
+    projectId: "",
+    hasProjectParam: false,
+    invalidProjectLink: false,
+    invalidReason: "",
+    view: "graph",
+    selectedId: "N-02",
+  });
+  assert.deepEqual(parseLocationState("?project=inkloop-123", "#pool"), {
+    projectId: "inkloop-123",
+    hasProjectParam: true,
+    invalidProjectLink: false,
+    invalidReason: "",
+    view: "pool",
+    selectedId: "",
+  });
+  for (const badSearch of ["?project=", "?project=%20%20", "?project=a&project=b"]) {
+    const parsed = parseLocationState(badSearch, "");
+    assert.equal(parsed.hasProjectParam, true);
+    assert.equal(parsed.invalidProjectLink, true);
+    assert.equal(parsed.projectId, "");
+    assert.ok(parsed.invalidReason.length > 0);
+  }
+});
+
+test("TaskStore isolates formDrafts and commentEditDrafts per project across switches", () => {
+  const store = new TaskStore({ projectId: "proj-b", selectedId: "N-01" });
+  store.saveFormDraft("node:create", { title: "未提交标题", body: "未提交正文" }, "proj-b");
+  store.saveCommentEditDraft("C-01", "未保存评论修改", "proj-b", "N-01");
+
+  store.switchProject("proj-a");
+  assert.equal(store.getFormDraft("node:create"), null);
+  assert.equal(store.getPendingCommentEdit("proj-a", "N-01"), null);
+
+  store.switchProject("proj-b");
+  assert.deepEqual(store.getFormDraft("node:create"), { title: "未提交标题", body: "未提交正文" });
+  assert.deepEqual(store.getPendingCommentEdit("proj-b", "N-01"), {
+    commentId: "C-01",
+    body: "未保存评论修改",
+    nodeId: "N-01",
+    projectId: "proj-b",
+  });
+
+  store.clearFormDraft("node:create", "proj-b");
+  store.clearCommentEditDraft("C-01", "proj-b");
+  assert.equal(store.getFormDraft("node:create", "proj-b"), null);
+  assert.equal(store.getPendingCommentEdit("proj-b", "N-01"), null);
 });

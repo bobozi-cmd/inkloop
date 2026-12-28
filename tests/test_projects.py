@@ -477,6 +477,87 @@ class MultiProjectTests(unittest.TestCase):
         # Healthy project must remain untouched
         self.assertEqual(len(json.loads(req(f"/api/task?project={good_entry.id}")[1])["nodes"]), 1)
 
+    def test_transient_sqlite_lock_refuses_writes_without_redirecting_and_recovers_on_unlock(self):
+        import sqlite3
+
+        proj_a = self.init_project("lock-a", "项目 A", "A 节点")
+        proj_b = self.init_project("lock-b", "项目 B", "B 节点")
+
+        registry = ProjectRegistry(self.registry_path)
+        entry_a, _ = registry.add(proj_a)
+        entry_b, _ = registry.add(proj_b)
+
+        mgr = ProjectManager(registry=registry, probe_timeout=0.08)
+        httpd = InkloopServer(None, 0, manager=mgr).build_http_server()
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        # 1. Confirm default GET /api/task selects and pins A
+        st0, raw0 = req("/api/task")
+        self.assertEqual(st0, 200)
+        snap0 = json.loads(raw0)
+        self.assertEqual(snap0["title"], "项目 A")
+        token = snap0["token"]
+
+        # 2. Mutate A so title cache signature changes, then hold an EXCLUSIVE SQLite lock on A
+        self.run_cli("--project", str(proj_a), "add", "触发缓存失效节点")
+        locker = sqlite3.connect(proj_a / ".inkloop" / "task.db", isolation_level=None, timeout=1)
+        self.addCleanup(locker.close)
+        locker.execute("BEGIN EXCLUSIVE")
+        try:
+            # Explicit GET on locked A returns 503 project_busy (not 404 project_unavailable)
+            st_exp, raw_exp = req(f"/api/task?project={entry_a.id}")
+            self.assertEqual(st_exp, 503)
+            self.assertEqual(json.loads(raw_exp).get("code"), "project_busy")
+
+            # Omitted-project GET & POST stay pinned to A and refuse with 503 instead of redirecting to B
+            st_def_get, raw_def_get = req("/api/task")
+            self.assertEqual(st_def_get, 503)
+            self.assertEqual(json.loads(raw_def_get).get("code"), "project_busy")
+
+            st_def_post, raw_def_post = req(
+                "/api/requirements",
+                json.dumps({"title": "锁定期间不应写入 B"}),
+                **{"X-Inkloop": token},
+            )
+            self.assertEqual(st_def_post, 503)
+            self.assertEqual(json.loads(raw_def_post).get("code"), "project_busy")
+
+            # Project B must have zero new records
+            snap_b_locked = json.loads(req(f"/api/task?project={entry_b.id}")[1])
+            self.assertEqual([n["title"] for n in snap_b_locked["nodes"]], ["B 节点"])
+        finally:
+            locker.execute("ROLLBACK")
+            locker.close()
+
+        # 3. After unlock (with no further file mtime/size change), A recovers immediately!
+        st_rec, raw_rec = req(f"/api/task?project={entry_a.id}")
+        self.assertEqual(st_rec, 200)
+        self.assertEqual(json.loads(raw_rec)["title"], "项目 A")
+
+        # Omitted-project POST writes to A and B remains untouched
+        st_write, _ = req(
+            "/api/requirements",
+            json.dumps({"title": "解锁后写入 A"}),
+            **{"X-Inkloop": token},
+        )
+        self.assertEqual(st_write, 201)
+        snap_a_after = json.loads(req(f"/api/task?project={entry_a.id}")[1])
+        snap_b_after = json.loads(req(f"/api/task?project={entry_b.id}")[1])
+        self.assertIn("解锁后写入 A", [n["title"] for n in snap_a_after["nodes"]])
+        self.assertEqual([n["title"] for n in snap_b_after["nodes"]], ["B 节点"])
+
 
 if __name__ == "__main__":
     unittest.main()

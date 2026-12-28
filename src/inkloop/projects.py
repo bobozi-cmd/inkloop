@@ -13,7 +13,7 @@ import threading
 from typing import Optional, Sequence
 
 from .db import Database
-from .domain import ForbiddenError, NotFoundError, ValidationError
+from .domain import ForbiddenError, NotFoundError, ServiceUnavailableError, ValidationError
 from .files import ArtifactFileService
 from .models import TaskService
 
@@ -340,6 +340,20 @@ class ProjectContext:
         return True, ""
 
 
+def _is_sqlite_busy(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        busy_codes = tuple(
+            getattr(sqlite3, name)
+            for name in ("SQLITE_BUSY", "SQLITE_LOCKED")
+            if hasattr(sqlite3, name)
+        )
+        if code in busy_codes:
+            return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 class ProjectManager:
     """Thread-safe multi-project resolver with automatic registry hot-reload."""
 
@@ -348,6 +362,7 @@ class ProjectManager:
         default_db_path: Optional[Path] = None,
         registry: Optional[ProjectRegistry] = None,
         home_dir: Optional[Path] = None,
+        probe_timeout: float = 1.0,
     ):
         self.registry = registry
         self.home_dir = (
@@ -355,6 +370,7 @@ class ProjectManager:
             if registry is not None
             else (Path.home() if home_dir is None else Path(home_dir)).expanduser().resolve()
         )
+        self._probe_timeout = max(0.05, float(probe_timeout))
         self._default_db_path: Optional[Path] = None
         self._default_root: Optional[Path] = None
         if default_db_path is not None:
@@ -365,6 +381,7 @@ class ProjectManager:
         self._entries: list = []
         self._entry_by_id: dict = {}
         self._explicit_default_id: Optional[str] = None
+        self._pinned_default_id: Optional[str] = None
         self._contexts: dict = {}
         self._title_cache: dict = {}
         self._reload_locked(force=True)
@@ -372,9 +389,16 @@ class ProjectManager:
     def _effective_default_id_locked(self) -> Optional[str]:
         if self._explicit_default_id and self._explicit_default_id in self._entry_by_id:
             return self._explicit_default_id
+        if self._pinned_default_id and self._pinned_default_id in self._entry_by_id:
+            return self._pinned_default_id
+        self._pinned_default_id = None
         for entry in self._entries:
-            available, _, _ = self._read_task_title_locked(entry)
-            if available:
+            status, _, _ = self._probe_project_locked(entry)
+            if status == "ok":
+                self._pinned_default_id = entry.id
+                return entry.id
+            if status == "busy":
+                # Do not skip past a temporarily locked first project to silently route writes elsewhere.
                 return entry.id
         return self._entries[0].id if self._entries else None
 
@@ -423,6 +447,8 @@ class ProjectManager:
         self._entries = entries
         self._entry_by_id = {e.id: e for e in entries}
         self._explicit_default_id = explicit_default_id
+        if self._pinned_default_id and self._pinned_default_id not in self._entry_by_id:
+            self._pinned_default_id = None
 
         # Evict cached contexts for removed or repointed entries.
         stale_ids = [
@@ -435,34 +461,39 @@ class ProjectManager:
         for pid in stale_ids:
             del self._contexts[pid]
 
-    def _read_task_title_locked(self, entry: ProjectEntry) -> tuple:
+    def _probe_project_locked(self, entry: ProjectEntry) -> tuple:
+        """Probe project readability; returns (status, task_title, error) where status in {'ok','busy','unavailable'}.
+
+        Only successful ('ok') probes are cached by (mtime_ns, size) so transient locks or repairs recover immediately.
+        """
         if not entry.path.is_dir():
-            return False, "", "项目目录不存在"
+            return "unavailable", "", "项目目录不存在"
         db_file = entry.db_path
         if not db_file.is_file():
             rel = ".inkloop/task.db" if entry.db_file is None else db_file.name
-            return False, "", f"缺少 {rel}"
+            return "unavailable", "", f"缺少 {rel}"
         try:
             st = db_file.stat()
             sig = (st.st_mtime_ns, st.st_size)
         except OSError:
-            return False, "", "无法访问任务数据库"
+            return "unavailable", "", "无法访问任务数据库"
         cache_key = str(db_file)
         cached = self._title_cache.get(cache_key)
         if cached is not None and cached[0] == sig:
-            return cached[1]
+            return "ok", cached[1], ""
         try:
             db_uri = db_file.resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(db_uri, uri=True, timeout=2)) as conn:
+            with closing(sqlite3.connect(db_uri, uri=True, timeout=self._probe_timeout)) as conn:
                 row = conn.execute("SELECT title FROM task WHERE id=1").fetchone()
                 if not row:
-                    res = (False, "", "任务数据未初始化")
-                else:
-                    res = (True, str(row[0] or ""), "")
-        except sqlite3.Error:
-            res = (False, "", "无法读取任务数据库")
-        self._title_cache[cache_key] = (sig, res)
-        return res
+                    return "unavailable", "", "任务数据未初始化"
+                title = str(row[0] or "")
+        except sqlite3.Error as exc:
+            if _is_sqlite_busy(exc):
+                return "busy", "", "数据库正忙，请稍后重试"
+            return "unavailable", "", "无法读取任务数据库"
+        self._title_cache[cache_key] = (sig, title)
+        return "ok", title, ""
 
     def _entry_meta(self, entry: ProjectEntry, labels: dict) -> dict:
         display_name, disambiguated = labels.get(entry.id, (entry.name, False))
@@ -483,11 +514,12 @@ class ProjectManager:
             labels = compute_display_labels(self._entries, home_dir=self.home_dir)
             items = []
             for entry in self._entries:
-                available, task_title, error = self._read_task_title_locked(entry)
+                status, task_title, error = self._probe_project_locked(entry)
                 meta = self._entry_meta(entry, labels)
                 meta.update(
                     {
-                        "available": available,
+                        "available": status == "ok",
+                        "busy": status == "busy",
                         "task_title": task_title,
                         "error": error,
                     }
@@ -516,8 +548,10 @@ class ProjectManager:
                     )
                 entry = self._entry_by_id[default_id]
 
-            available, _, reason = self._read_task_title_locked(entry)
-            if not available:
+            status, _, reason = self._probe_project_locked(entry)
+            if status == "busy":
+                raise ServiceUnavailableError(reason, code="project_busy")
+            if status != "ok":
                 raise NotFoundError(f"项目不可用：{reason}", code="project_unavailable")
 
             ctx = self._contexts.get(entry.id)

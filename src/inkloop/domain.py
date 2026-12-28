@@ -44,6 +44,12 @@ class UnsupportedMediaError(InkloopError):
     status_code = 415
 
 
+class ServiceUnavailableError(InkloopError):
+    """Raised when a local resource (such as a locked SQLite database) is temporarily busy."""
+
+    status_code = 503
+
+
 class NodeStatus(str, Enum):
     TODO = "todo"
     ACTIVE = "active"

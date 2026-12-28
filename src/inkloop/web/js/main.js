@@ -31,7 +31,8 @@ export class InkloopApp {
     this.markdown = new MarkdownRenderer();
     this.viewer = new FileViewerDialog(this.store, this.api, this.markdown);
     this.textEditor = new TextEditorDialog(this.store, this.markdown, item => this.viewer.openArtifact(item));
-    this.canvas = new CanvasView(() => this.store.task);
+    this.canvas = new CanvasView(() => this._lastGraphPlan);
+    this._lastGraphPlan = null;
 
     this.dialogs = new DialogManager({
       store: this.store,
@@ -117,20 +118,9 @@ export class InkloopApp {
           this.render();
         },
         jumpToNode: (id, opts) => this.jumpToNode(id, opts),
-        toggleDoneGroup: (rootId, group) => {
+        toggleHideDone: flag => {
           if (this.store.saving || !this.panel.leaveEditor()) return;
-          const opened = this.store.toggleDoneGroup(rootId);
-          if (opened) {
-            const target = group.find(n => n.comments.some(c => c.pending)) || group[group.length - 1] || group[0];
-            this.choose(target.id);
-            this.store.collapsed = false;
-          }
-          this.canvas.resetViewport();
-          this.render();
-        },
-        toggleExpandAllDone: flag => {
-          if (this.store.saving || !this.panel.leaveEditor()) return;
-          this.store.setExpandAllDone(flag);
+          this.store.setHideDone(flag);
           this.canvas.resetViewport();
           this.render();
         },
@@ -378,15 +368,11 @@ export class InkloopApp {
     $("#bar").max = progress.total || 1;
     $("#bar").value = progress.done;
 
-    const graphDisplay = this.store.getGraphDisplay(groups);
+    const graphPlan = this.store.getGraphPlan(groups);
     const poolVisible = this.store.getPoolVisibleNodes(groups);
-    const viewNodes = this.store.activeView === "pool" ? poolVisible : graphDisplay.shownNodes;
+    const viewNodes = this.store.activeView === "pool" ? poolVisible : graphPlan.visibleNodes;
     const viewFilter = this.store.activeView === "pool" ? "all" : this.store.filter;
-    let current = this.store.resolveCurrentNode(viewNodes, viewFilter, preferredId);
-    if (!current && this.store.activeView === "graph" && graphDisplay.allDoneGroups.length && this.store.selectedId) {
-      // Keep selection if user clicked a collapsed group's node directly, or clear cleanly.
-      current = null;
-    }
+    const current = this.store.resolveCurrentNode(viewNodes, viewFilter, preferredId);
     this.choose(current?.id || "");
     if (preferredId && current?.id === preferredId && this.store.activeView !== "global") {
       history.replaceState(null, "", "#" + current.id);
@@ -396,17 +382,46 @@ export class InkloopApp {
 
     this.poolView.renderPool(groups);
 
+    // Canvas top bar: drill-down breadcrumb + semantic folding toggles
+    const focusBar = $("#focusBar");
+    if (this.store.activeView === "graph" && graphPlan.focusMode && graphPlan.focusedNode) {
+      focusBar.hidden = false;
+      $("#focusCrumb").textContent = `${task.title} / ${graphPlan.focusedNode.id} ${graphPlan.focusedNode.title}`;
+    } else {
+      focusBar.hidden = true;
+    }
+
     const toggleDoneBtn = $("#toggleDoneBtn");
-    if (this.store.activeView === "graph" && this.store.filter === "all" && this.store.expandAllDone && graphDisplay.allDoneGroups.length) {
+    if (this.store.activeView === "graph" && !graphPlan.focusMode && this.store.filter === "all" && graphPlan.allDoneGroups.length) {
+      const doneWarnIds = graphPlan.allDoneGroups
+        .filter(g => this.store.getGroupDeliveryFlags(g).hasUnfinishedBranches)
+        .map(g => g[0].id);
+      const warnText = doneWarnIds.length ? ` · ${doneWarnIds.length} 组含未完成分支` : "";
       toggleDoneBtn.hidden = false;
-      toggleDoneBtn.textContent = `收起已完成（${graphDisplay.allDoneGroups.length} 组）`;
+      toggleDoneBtn.setAttribute("aria-pressed", String(this.store.hideDone));
+      toggleDoneBtn.textContent = (this.store.hideDone ? "✓ " : "") + `收起已完成（${graphPlan.allDoneGroups.length} 组${warnText}）`;
+      toggleDoneBtn.title = doneWarnIds.length
+        ? `已完成需求中仍有未完成分支：${doneWarnIds.join(", ")}`
+        : "切换收起或展开已完成交付";
     } else {
       toggleDoneBtn.hidden = true;
     }
 
+    const toggleRejBtn = $("#toggleRejectedBranchBtn");
+    if (this.store.activeView === "graph" && this.store.filter === "all" && graphPlan.rejectedBranchCount) {
+      toggleRejBtn.hidden = false;
+      toggleRejBtn.setAttribute("aria-pressed", String(this.store.hideRejectedBranches));
+      toggleRejBtn.textContent = this.store.hideRejectedBranches
+        ? `✓ 折叠已终止分支（${graphPlan.rejectedBranchCount}）`
+        : `折叠已终止分支（${graphPlan.rejectedBranchCount}）`;
+    } else {
+      toggleRejBtn.hidden = true;
+    }
+
     const list = $("#nodes");
-    const cards = graphDisplay.shownNodes.map(node =>
-      this.panel.createNodeCard(
+    const cards = graphPlan.visibleNodes.map(node => {
+      const meta = graphPlan.foldMeta.get(node.id) || {};
+      return this.panel.createNodeCard(
         node,
         this.store.matchesFilter(node),
         true,
@@ -416,11 +431,48 @@ export class InkloopApp {
           this.store.collapsed = false;
           this.render();
           $("#nodes [aria-pressed=true]")?.focus({ preventScroll: true });
+        },
+        {
+          ...meta,
+          onToggleFold: id => {
+            if (this.store.saving || !this.panel.leaveEditor()) return;
+            this.store.toggleNodeCollapse(id);
+            this.canvas.resetViewport();
+            this.render();
+          },
+          onFocus: id => {
+            if (this.store.saving || !this.panel.leaveEditor()) return;
+            this.store.focusNode(id);
+            this.choose(id);
+            this.canvas.resetViewport();
+            this.render();
+          },
+          onExpandSources: sourceIds => {
+            if (this.store.saving || !this.panel.leaveEditor()) return;
+            for (const sid of sourceIds) this.store.collapsedNodes.delete(sid);
+            this.canvas.resetViewport();
+            this.render();
+          },
+          onExpandExternal: (extId, anchorNodeId) => {
+            if (this.store.saving || !this.panel.leaveEditor()) return;
+            const res = this.store.expandExternalSource(extId, groups, anchorNodeId);
+            if (res.filterReset) {
+              $("#filter").value = $("#filter").dataset.last = "all";
+            }
+            if (res.navigatedToPool) {
+              this._syncViewDom();
+              this.store.collapsed = false;
+              this.choose(res.targetId);
+              if (res.targetId) history.replaceState(null, "", "#" + res.targetId);
+            }
+            this.canvas.resetViewport();
+            this.render();
+          },
         }
-      )
-    );
-    if (this.store.filter === "all" && graphDisplay.allDoneGroups.length && !this.store.expandAllDone) {
-      cards.push(this.poolView.createDoneBucketCard(graphDisplay.allDoneGroups, graphDisplay.collapsedDoneGroups));
+      );
+    });
+    if (!graphPlan.focusMode && this.store.filter === "all" && graphPlan.foldedDoneGroups.length) {
+      cards.push(this.poolView.createDoneAnchorPill(graphPlan.foldedDoneGroups));
     }
     list.replaceChildren(...cards);
     if (!cards.length) {
@@ -442,8 +494,9 @@ export class InkloopApp {
       }
       list.append(hint);
     }
+    this._lastGraphPlan = { ...graphPlan, selectedId: current?.id || "" };
     if (this.store.activeView === "graph") {
-      this.canvas.layout(task);
+      this.canvas.layout(this._lastGraphPlan);
     }
     if (!current) return;
     const rootId = current.requirement_id || current.id;
@@ -456,7 +509,19 @@ export class InkloopApp {
     $("#viewGlobalBtn").onclick = () => this.setView("global");
     $("#toggleDoneBtn").onclick = () => {
       if (this.store.saving || !this.panel.leaveEditor()) return;
-      this.store.setExpandAllDone(false);
+      this.store.setHideDone(!this.store.hideDone);
+      this.canvas.resetViewport();
+      this.render();
+    };
+    $("#toggleRejectedBranchBtn").onclick = () => {
+      if (this.store.saving || !this.panel.leaveEditor()) return;
+      this.store.toggleHideRejectedBranches();
+      this.canvas.resetViewport();
+      this.render();
+    };
+    $("#exitFocusBtn").onclick = () => {
+      if (this.store.saving || !this.panel.leaveEditor()) return;
+      this.store.exitFocus();
       this.canvas.resetViewport();
       this.render();
     };

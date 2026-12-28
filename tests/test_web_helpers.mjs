@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ApiClient } from "../src/inkloop/web/js/api.js";
+import { computeTopologicalLayers } from "../src/inkloop/web/js/canvas.js";
 import {
   buildGlobalEditPayload,
   classifyRevisions,
@@ -10,6 +11,7 @@ import {
   normalizeLocalArtifactPath,
 } from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
+import { extractConclusionSummary, rejectedLabel } from "../src/inkloop/web/js/panel.js";
 import { TaskStore } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
 
@@ -430,7 +432,7 @@ test("ApiClient.artifactUrl builds query params for revision previews and downlo
   assert.equal(ApiClient.artifactUrl("A-01", "raw", { download: true }), "/api/artifacts/A-01/raw?download=1");
 });
 
-test("TaskStore classifies graph/pool buckets, folds completed groups, and surfaces cross-view pending items", () => {
+test("TaskStore classifies graph/pool buckets, folds with DAG reference-count visibility, and supports focus mode", () => {
   const store = new TaskStore();
   store.setTask({
     title: "Demo",
@@ -449,7 +451,12 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
         bound: true,
         comments: [{ id: "C-01", body: "post-merge question", pending: true, resolved: false }],
       },
-      { id: "N-05", title: "Active req", status: "active", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-05", title: "DAG req", status: "active", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-08", title: "Des A", status: "done", kind: "design", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-09", title: "Des B", status: "done", kind: "design", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-10", title: "Impl A", status: "active", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-11", title: "Impl B", status: "active", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-12", title: "Merge", status: "todo", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
       { id: "N-06", title: "Pool idea", status: "todo", kind: "request", requirement_id: "N-06", bound: false, comments: [] },
       {
         id: "N-07",
@@ -460,6 +467,17 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
         bound: false,
         comments: [{ id: "C-02", body: "review comment", pending: true, resolved: false }],
       },
+    ],
+    edges: [
+      { from: "N-02", to: "N-03", relation: "flow" },
+      { from: "N-03", to: "N-04", relation: "flow" },
+      { from: "N-05", to: "N-08", relation: "flow" },
+      { from: "N-05", to: "N-09", relation: "flow" },
+      { from: "N-08", to: "N-10", relation: "flow" },
+      { from: "N-09", to: "N-11", relation: "flow" },
+      { from: "N-10", to: "N-12", relation: "flow" },
+      { from: "N-11", to: "N-12", relation: "flow" },
+      { from: "N-04", to: "N-12", relation: "depends" },
     ],
   });
 
@@ -477,44 +495,89 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
   assert.deepEqual(buckets.poolRejected.map(g => g[0].id), ["N-07"]);
   assert.deepEqual(store.getBoundProgress(groups), { done: 2, total: 3 });
 
-  // By default graph shows only boundActive and folds boundDone; unbound requirements stay in pool.
-  const folded = store.getGraphDisplay(groups, "all");
-  assert.deepEqual(folded.shownNodes.map(n => n.id), ["N-05"]);
-  assert.deepEqual(folded.collapsedDoneGroups.map(g => g[0].id), ["N-02", "N-01"]);
+  // By default hideDone=true folds completed bound groups into foldedDoneGroups; DAG active nodes stay visible.
+  const plan0 = store.getGraphPlan(groups, "all");
+  assert.deepEqual(plan0.visibleNodes.map(n => n.id), ["N-05", "N-08", "N-09", "N-10", "N-11", "N-12"]);
+  assert.deepEqual(plan0.foldedDoneGroups.map(g => g[0].id), ["N-02", "N-01"]);
 
-  // Expanding a single done group reveals only that chain on the graph.
-  assert.equal(store.toggleDoneGroup("N-02"), true);
-  assert.deepEqual(store.getGraphDisplay(groups, "all").shownNodes.map(n => n.id), ["N-05", "N-02", "N-03", "N-04"]);
+  // Reference-count folding: collapsing Des A (N-08) hides exclusive Impl A (N-10),
+  // keeps shared convergence Merge (N-12) visible, and attaches a fold-ref edge + collapsedSources!
+  assert.equal(store.toggleNodeCollapse("N-08"), true);
+  const planFoldA = store.getGraphPlan(groups, "all");
+  assert.deepEqual(planFoldA.visibleNodes.map(n => n.id), ["N-05", "N-08", "N-09", "N-11", "N-12"]);
+  assert.equal(planFoldA.foldMeta.get("N-08").hiddenCount, 1);
+  assert.deepEqual(planFoldA.foldMeta.get("N-12").collapsedSources, ["N-08"]);
+  assert.equal(
+    planFoldA.visibleEdges.some(e => e.from === "N-08" && e.to === "N-12" && e.isFoldRef === true),
+    true
+  );
 
-  // expandAllDone reveals all bound done groups; setExpandAllDone(false) collapses everything back.
-  store.setExpandAllDone(true);
-  assert.deepEqual(store.getGraphDisplay(groups, "all").collapsedDoneGroups, []);
-  store.setExpandAllDone(false);
-  assert.equal(store.getGraphDisplay(groups, "all").collapsedDoneGroups.length, 2);
+  // Collapsing BOTH Des A (N-08) and Des B (N-09) hides Impl A, Impl B, AND Merge (N-12).
+  store.toggleNodeCollapse("N-09");
+  const planFoldBoth = store.getGraphPlan(groups, "all");
+  assert.deepEqual(planFoldBoth.visibleNodes.map(n => n.id), ["N-05", "N-08", "N-09"]);
+  store.toggleNodeCollapse("N-08");
+  store.toggleNodeCollapse("N-09");
 
-  // Pool defaults to open ideas only; rejected ideas hidden until opened.
-  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06"]);
-  assert.equal(store.togglePoolRejected(), true);
-  assert.deepEqual(store.getPoolVisibleNodes(groups).map(n => n.id), ["N-06", "N-07"]);
+  // Drill-down focus mode on N-05 includes its subgraph PLUS cross-requirement parent N-04 feeding into N-12.
+  store.focusNode("N-05");
+  const focusPlan = store.getGraphPlan(groups, "all");
+  assert.equal(focusPlan.focusMode, true);
+  assert.equal(focusPlan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.equal(focusPlan.visibleNodes.some(n => n.id === "N-01"), false);
+  store.exitFocus();
 
-  // Cross-view pending items surface comments from BOTH completed and rejected nodes.
+  // Topological layering places N-05(0) -> N-08/N-09(1) -> N-10/N-11(2) -> N-12(3).
+  const { layer } = computeTopologicalLayers(
+    ["N-05", "N-08", "N-09", "N-10", "N-11", "N-12"],
+    store.getEdges(),
+    ["N-05"]
+  );
+  assert.equal(layer.get("N-05"), 0);
+  assert.equal(layer.get("N-08"), 1);
+  assert.equal(layer.get("N-10"), 2);
+  assert.equal(layer.get("N-12"), 3);
+
+  // DAG-safe getDeleteCascade: deleting Des A (N-08) cascades to Impl A (N-10) but preserves shared Merge (N-12).
+  assert.deepEqual(
+    store.getDeleteCascade(store.getNode("N-08")).map(n => n.id),
+    ["N-10"]
+  );
+
+  // Turning off hideDone reveals completed roots in compact in-place folded form (`N-02 (+2)`).
+  store.setHideDone(false, groups);
+  const donePlan = store.getGraphPlan(groups, "all");
+  assert.equal(donePlan.visibleNodes.some(n => n.id === "N-02"), true);
+  assert.equal(donePlan.visibleNodes.some(n => n.id === "N-04"), false);
+  assert.equal(donePlan.foldMeta.get("N-02").hiddenCount, 2);
+  assert.equal(donePlan.foldMeta.get("N-02").hasPendingHidden, true);
+
+  // Cross-view pending items & expandForNode penetrate folded completed and rejected chains.
   const pending = store.getPendingItems(groups);
   assert.deepEqual(pending.map(p => [p.node.id, p.view, p.bucket]), [
     ["N-04", "graph", "bound_done"],
     ["N-07", "pool", "pool_rejected"],
   ]);
-
-  // expandForNode automatically expands collapsed buckets for deep links and pending jumps.
+  store.setHideDone(true, groups);
   store.poolRejectedOpen = false;
-  assert.equal(store.getNodeView("N-04", groups), "graph");
-  assert.equal(store.getNodeView("N-07", groups), "pool");
   store.expandForNode("N-04", groups);
   store.expandForNode("N-07", groups);
-  assert.equal(store.expandedDoneGroups.has("N-02"), true);
+  assert.equal(store.hideDone, false);
+  assert.equal(store.collapsedNodes.has("N-02"), false);
   assert.equal(store.poolRejectedOpen, true);
 
-  // Binding from design D while graph filter is "blocked" resets filter, keeps selection handoff to choose(),
-  // preserves D's unsent draft, restores R's draft, updates URL hash, and works in reverse for unbind too.
+  // Collapsing Impl A (N-10) when its only child Merge (N-12) stays visible via Impl B (N-11)
+  // sets isCollapsed=true with hiddenCount=0 (no fake `+1` badge) and fold-ref chip on N-12.
+  assert.equal(store.toggleNodeCollapse("N-10"), true);
+  const planZeroHidden = store.getGraphPlan(groups, "all");
+  assert.equal(planZeroHidden.foldMeta.get("N-10").isCollapsed, true);
+  assert.equal(planZeroHidden.foldMeta.get("N-10").hiddenCount, 0);
+  assert.deepEqual(planZeroHidden.foldMeta.get("N-12").collapsedSources, ["N-10"]);
+  store.toggleNodeCollapse("N-10");
+
+  // Binding from design D while graph filter is "blocked" and focus is on another root resets BOTH,
+  // keeps selection handoff to choose(), preserves D's unsent draft, restores R's draft, updates hash,
+  // and works in reverse for unbind too.
   const bindStore = new TaskStore({ selectedId: "N-06" });
   let composerValue = "根需求 R 的草稿";
   let currentHash = "#N-06";
@@ -525,6 +588,7 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
     return true;
   };
   bindStore.filter = "blocked";
+  bindStore.focusNode("N-01");
   bindStore.setActiveView("pool");
   bindStore.setTask({
     title: "Demo",
@@ -559,8 +623,9 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
   // revealNode MUST NOT mutate selectedId so choose() still runs draft save/restore and URL sync!
   assert.equal(bindStore.selectedId, "N-07");
   assert.equal(bindStore.filter, "all");
+  assert.equal(bindStore.focusedRootId, "");
   assert.equal(bindStore.activeView, "graph");
-  const shownAfterBind = bindStore.getGraphDisplay(bindGroups, bindStore.filter).shownNodes;
+  const shownAfterBind = bindStore.getGraphPlan(bindGroups, bindStore.filter).visibleNodes;
   assert.equal(shownAfterBind.some(n => n.id === "N-06"), true);
   const resolvedBind = bindStore.resolveCurrentNode(shownAfterBind, bindStore.filter, revealed.targetId);
   assert.equal(resolvedBind?.id, "N-06");
@@ -596,4 +661,199 @@ test("TaskStore classifies graph/pool buckets, folds completed groups, and surfa
   assert.equal(currentHash, "#N-06");
   assert.equal(composerValue, "根需求 R 的草稿");
   assert.equal(bindStore.getDraft("N-07"), "设计 D 修改后的草稿");
+});
+
+test("TaskStore rescues convergence node whose only remaining parent is in a hidden done group and tracks delivery flags", () => {
+  const store = new TaskStore();
+  store.setTask({
+    title: "Demo",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Done external", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Active req", status: "active", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-04", title: "Surviving merge", status: "done", kind: "implementation", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-05", title: "Done req with open branch", status: "done", kind: "request", requirement_id: "N-05", bound: true, comments: [] },
+      { id: "N-06", title: "Still active impl", status: "active", kind: "implementation", requirement_id: "N-05", bound: true, comments: [] },
+    ],
+    edges: [
+      // Same-req design N-03 was deleted; N-04 survives because external done node N-01 feeds into it.
+      { from: "N-01", to: "N-04", relation: "depends" },
+      { from: "N-05", to: "N-06", relation: "flow" },
+    ],
+  });
+
+  const groups = store.getGroups();
+  // Progress uses root status directly: N-01 (done) + N-05 (done) = 2 / 3 (N-02 stays active until explicitly closed).
+  assert.deepEqual(store.getBoundProgress(groups), { done: 2, total: 3 });
+  assert.deepEqual(store.getGroupDeliveryFlags(groups.get("N-02")), {
+    readyToComplete: true,
+    hasUnfinishedBranches: false,
+  });
+  assert.deepEqual(store.getGroupDeliveryFlags(groups.get("N-05")), {
+    readyToComplete: false,
+    hasUnfinishedBranches: true,
+  });
+
+  // With hideDone=true, N-01 is hidden, yet surviving convergence node N-04 MUST stay visible
+  // and report N-01 in hiddenExternalSources (distinct from manual collapsedSources).
+  const plan = store.getGraphPlan(groups, "all");
+  assert.equal(plan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.deepEqual(plan.foldMeta.get("N-04").hiddenExternalSources, ["N-01"]);
+  assert.deepEqual(plan.foldMeta.get("N-04").collapsedSources, []);
+  assert.deepEqual(store.revealNode("N-04", groups), { view: "graph", filterReset: false, targetId: "N-04" });
+
+  // Strict readyToComplete: blocked root or blocked design suppresses readyToComplete until unblocked.
+  const strictStore = new TaskStore();
+  strictStore.setTask({
+    title: "Strict",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Root blocked", status: "blocked", kind: "request", requirement_id: "N-01", bound: true, comments: [] },
+      { id: "N-02", title: "Design done", status: "done", kind: "design", requirement_id: "N-01", bound: true, comments: [] },
+      { id: "N-03", title: "Impl done", status: "done", kind: "implementation", requirement_id: "N-01", bound: true, comments: [] },
+      { id: "N-04", title: "Root active", status: "active", kind: "request", requirement_id: "N-04", bound: true, comments: [] },
+      { id: "N-05", title: "Design blocked", status: "blocked", kind: "design", requirement_id: "N-04", bound: true, comments: [] },
+      { id: "N-06", title: "Impl done", status: "done", kind: "implementation", requirement_id: "N-04", bound: true, comments: [] },
+    ],
+  });
+  const strictGroups = strictStore.getGroups();
+  assert.equal(strictStore.getGroupDeliveryFlags(strictGroups.get("N-01")).readyToComplete, false);
+  assert.equal(strictStore.getGroupDeliveryFlags(strictGroups.get("N-04")).readyToComplete, false);
+  strictStore.getNode("N-05").status = "done";
+  assert.equal(strictStore.getGroupDeliveryFlags(strictStore.getGroups().get("N-04")).readyToComplete, true);
+
+  // Clicking an external hidden source under `pending` filter resets conflicting filter, reveals that specific source,
+  // supports multiple external sources independently, and preserves M's selection and unsent draft.
+  const extStore = new TaskStore({ selectedId: "N-04" });
+  extStore.filter = "pending";
+  extStore.saveDraft("N-04", "M 的未发送草稿");
+  extStore.setTask({
+    title: "Ext",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Done X1", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Done X2", status: "done", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-03", title: "Active req", status: "active", kind: "request", requirement_id: "N-03", bound: true, comments: [] },
+      {
+        id: "N-04",
+        title: "Merge M",
+        status: "active",
+        kind: "implementation",
+        requirement_id: "N-03",
+        bound: true,
+        comments: [{ id: "C-01", body: "pending", pending: true, resolved: false }],
+      },
+    ],
+    edges: [
+      { from: "N-01", to: "N-04", relation: "depends" },
+      { from: "N-02", to: "N-04", relation: "depends" },
+    ],
+  });
+  const extGroups = extStore.getGroups();
+  const pendingPlan = extStore.getGraphPlan(extGroups, extStore.filter);
+  assert.equal(pendingPlan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.deepEqual(pendingPlan.foldMeta.get("N-04").hiddenExternalSources, ["N-01", "N-02"]);
+  const expRes = extStore.expandExternalSource("N-02", extGroups, "N-04");
+  assert.deepEqual(expRes, { expanded: true, filterReset: true, navigatedToPool: false, targetId: "" });
+  assert.equal(extStore.filter, "all");
+  assert.equal(extStore.selectedId, "N-04");
+  assert.equal(extStore.getDraft("N-04"), "M 的未发送草稿");
+  const afterExtPlan = extStore.getGraphPlan(extGroups, extStore.filter);
+  assert.equal(afterExtPlan.visibleNodes.some(n => n.id === "N-02"), true);
+  assert.equal(afterExtPlan.visibleNodes.some(n => n.id === "N-04"), true);
+
+  // Reverse combination: M belongs to a DONE group (hideDone=true) with pending comment, while external X is ACTIVE without pending.
+  // Clicking X under `pending` filter MUST keep M visible, selected, and preserve M's draft after filter resets!
+  const revStore = new TaskStore({ selectedId: "N-04" });
+  revStore.filter = "pending";
+  revStore.saveDraft("N-04", "已完成组 M 的草稿");
+  revStore.setTask({
+    title: "Rev",
+    goal: "",
+    artifacts: [],
+    nodes: [
+      { id: "N-01", title: "Active X", status: "active", kind: "node", requirement_id: null, bound: true, comments: [] },
+      { id: "N-02", title: "Done req", status: "done", kind: "request", requirement_id: "N-02", bound: true, comments: [] },
+      { id: "N-03", title: "Done des", status: "done", kind: "design", requirement_id: "N-02", bound: true, comments: [] },
+      {
+        id: "N-04",
+        title: "Done M",
+        status: "done",
+        kind: "implementation",
+        requirement_id: "N-02",
+        bound: true,
+        comments: [{ id: "C-01", body: "pending on done M", pending: true, resolved: false }],
+      },
+      { id: "N-05", title: "Pool X", status: "todo", kind: "request", requirement_id: "N-05", bound: false, comments: [] },
+    ],
+    edges: [
+      { from: "N-02", to: "N-03", relation: "flow" },
+      { from: "N-03", to: "N-04", relation: "flow" },
+      { from: "N-01", to: "N-04", relation: "depends" },
+      { from: "N-05", to: "N-04", relation: "depends" },
+    ],
+  });
+  const revGroups = revStore.getGroups();
+  assert.equal(revStore.hideDone, true);
+  const revPendingPlan = revStore.getGraphPlan(revGroups, revStore.filter);
+  assert.deepEqual(revPendingPlan.foldMeta.get("N-04").hiddenExternalSources, ["N-01", "N-05"]);
+  const revRes = revStore.expandExternalSource("N-01", revGroups, "N-04");
+  assert.deepEqual(revRes, { expanded: true, filterReset: true, navigatedToPool: false, targetId: "" });
+  assert.equal(revStore.hideDone, false);
+  const revAfterPlan = revStore.getGraphPlan(revGroups, revStore.filter);
+  assert.equal(revAfterPlan.visibleNodes.some(n => n.id === "N-01"), true);
+  assert.equal(revAfterPlan.visibleNodes.some(n => n.id === "N-04"), true);
+  assert.equal(revStore.resolveCurrentNode(revAfterPlan.visibleNodes, revStore.filter)?.id, "N-04");
+  assert.equal(revStore.getDraft("N-04"), "已完成组 M 的草稿");
+
+  // Pool external source N-05 navigates cleanly to pool view and hands off selection to choose() so M's draft is preserved.
+  const poolExtRes = revStore.expandExternalSource("N-05", revGroups, "N-04");
+  assert.deepEqual(poolExtRes, { expanded: true, filterReset: false, navigatedToPool: true, targetId: "N-05" });
+  assert.equal(revStore.activeView, "pool");
+  assert.equal(revStore.selectedId, "N-04");
+  assert.equal(revStore.getPoolVisibleNodes(revGroups).some(n => n.id === "N-05"), true);
+
+  // TaskStore.isExactLinearChain only returns true when edges match the exact stage sequence.
+  const chainNodes = [{ id: "N-01" }, { id: "N-02" }, { id: "N-03" }];
+  assert.equal(
+    TaskStore.isExactLinearChain(chainNodes, [
+      { from: "N-01", to: "N-02" },
+      { from: "N-02", to: "N-03" },
+    ]),
+    true
+  );
+  assert.equal(
+    TaskStore.isExactLinearChain(chainNodes, [
+      { from: "N-01", to: "N-02" },
+      { from: "N-01", to: "N-03" },
+    ]),
+    false
+  );
+  assert.equal(TaskStore.isExactLinearChain([{ id: "N-01" }, { id: "N-02" }], []), false);
+  assert.equal(
+    TaskStore.isExactLinearChain(chainNodes, [
+      { from: "N-01", to: "N-02" },
+      { from: "N-02", to: "N-03" },
+      { from: "N-01", to: "N-03" },
+    ]),
+    false
+  );
+});
+
+test("rejectedLabel and extractConclusionSummary distinguish dead-end stages cleanly", () => {
+  assert.equal(rejectedLabel("request"), "已否决");
+  assert.equal(rejectedLabel("design"), "未采纳");
+  assert.equal(rejectedLabel("implementation"), "已终止");
+  assert.equal(
+    extractConclusionSummary("尝试方案 B\n\n终止原因：压测收益仅 0.8%，不值得增加复杂度"),
+    "压测收益仅 0.8%，不值得增加复杂度"
+  );
+  assert.equal(
+    extractConclusionSummary("否决原因：接口改动过大", 8),
+    "接口改动过大"
+  );
+  assert.equal(extractConclusionSummary(""), "");
 });

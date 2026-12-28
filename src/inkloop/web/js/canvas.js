@@ -1,8 +1,50 @@
 import { $ } from "./panel.js";
+import { TaskStore } from "./store.js";
+
+/**
+ * Compute topological layers (longest incoming path depth) for a DAG.
+ * Exported so Node.js unit tests can verify DAG layering deterministically.
+ */
+export function computeTopologicalLayers(nodeIds, edges, rootOrder = []) {
+  const idSet = new Set(nodeIds);
+  const incoming = new Map(nodeIds.map(id => [id, []]));
+  const outgoing = new Map(nodeIds.map(id => [id, []]));
+  const indeg = new Map(nodeIds.map(id => [id, 0]));
+
+  for (const e of edges) {
+    if (!idSet.has(e.from) || !idSet.has(e.to) || e.from === e.to) continue;
+    outgoing.get(e.from).push(e.to);
+    incoming.get(e.to).push(e.from);
+    indeg.set(e.to, indeg.get(e.to) + 1);
+  }
+
+  const orderIndex = new Map(rootOrder.map((id, idx) => [id, idx]));
+  const queue = nodeIds
+    .filter(id => indeg.get(id) === 0)
+    .sort((a, b) => (orderIndex.get(a) ?? 9999) - (orderIndex.get(b) ?? 9999));
+
+  const layer = new Map(nodeIds.map(id => [id, 0]));
+  const topo = [];
+  while (queue.length) {
+    const u = queue.shift();
+    topo.push(u);
+    const nextLayer = layer.get(u) + 1;
+    for (const v of outgoing.get(u)) {
+      if (nextLayer > layer.get(v)) layer.set(v, nextLayer);
+      indeg.set(v, indeg.get(v) - 1);
+      if (indeg.get(v) === 0) queue.push(v);
+    }
+  }
+  // Fallback for any disconnected/cyclic edge safety
+  for (const id of nodeIds) {
+    if (!topo.includes(id)) topo.push(id);
+  }
+  return { layer, topo, incoming, outgoing };
+}
 
 export class CanvasView {
-  constructor(getTask) {
-    this.getTask = getTask;
+  constructor(getPlan) {
+    this.getPlan = getPlan;
     this.canvasEl = $(".canvas");
     this.stageEl = $("#stage");
     this.linksEl = $("#links");
@@ -30,11 +72,13 @@ export class CanvasView {
     this.scaleEl.textContent = Math.round(this.zoom * 100) + "%";
   }
 
-  _drawLink(d, picked, arrow = false, muted = false) {
+  _drawLink(d, { picked = false, arrow = false, muted = false, depends = false, foldRef = false } = {}) {
     const line = document.createElementNS(this.linksEl.namespaceURI, "path");
     line.setAttribute("d", d);
     if (arrow) line.classList.add("arrow");
     if (muted) line.classList.add("muted");
+    if (depends) line.classList.add("dependsEdge");
+    if (foldRef) line.classList.add("foldRefEdge");
     if (picked) {
       line.classList.add("picked");
       this.linksEl.append(line);
@@ -48,184 +92,251 @@ export class CanvasView {
     card.style.top = top + "px";
   }
 
-  _connectHorizontal(x1, y1, x2, y2, picked, muted) {
+  _connectHorizontal(x1, y1, x2, y2, styleOpts) {
+    const dx = Math.max(24, (x2 - x1) * 0.5);
     const d =
       Math.abs(y1 - y2) < 1
         ? `M${x1} ${y1} H${x2 - 5} m-5 -4 l5 4 -5 4`
-        : `M${x1} ${y1} C${(x1 + x2) / 2} ${y1} ${(x1 + x2) / 2} ${y2} ${x2 - 5} ${y2} m-5 -4 l5 4 -5 4`;
-    this._drawLink(d, picked, true, muted);
+        : `M${x1} ${y1} C${x1 + dx} ${y1} ${x2 - dx} ${y2} ${x2 - 5} ${y2} m-5 -4 l5 4 -5 4`;
+    this._drawLink(d, { ...styleOpts, arrow: true });
   }
 
-  layout(task) {
-    if (!task) return;
+  layout(plan) {
+    if (!plan) return;
     const w = this.canvasEl.clientWidth;
     const h = this.canvasEl.clientHeight - 56;
     const compact = w < 610;
-    const items = [...this.nodesEl.children];
-    const unboundMap = new Map();
-    const boundMap = new Map();
-    for (const item of items) {
-      if (!item.dataset.group) continue;
-      const target = item.dataset.bound === "1" ? boundMap : unboundMap;
-      const key = item.dataset.group;
-      if (!target.has(key)) target.set(key, [[], [], []]);
-      target.get(key)[Number(item.dataset.col)].push(item);
+    const cards = new Map();
+    let doneAnchorEl = null;
+    let noMatchEl = null;
+    for (const item of [...this.nodesEl.children]) {
+      if (item.id === "noMatch") {
+        noMatchEl = item;
+      } else if (item.dataset.anchor === "done") {
+        doneAnchorEl = item;
+      } else if (item.dataset.nodeId) {
+        cards.set(item.dataset.nodeId, item);
+      }
     }
-    const unboundRows = [...unboundMap.entries()];
-    const boundRows = [...boundMap.entries()];
-    const hasBoundStages = boundRows.some(([, cols]) => cols[1].length || cols[2].length);
-    const boundCols = boundRows.reduce(
-      (max, [, cols]) => Math.max(max, cols[2].length ? 3 : cols[1].length ? 2 : 1),
-      1
-    );
-    this.stageEl.classList.toggle("hasFlows", unboundRows.length > 0 || hasBoundStages);
-    this.linksEl.replaceChildren();
-    this.rootEl.hidden = boundRows.length === 0;
-    const selectedEl = $("#nodes [aria-pressed=true]");
-    const selectedGroup = selectedEl?.dataset.group;
-    const stackGap = 12;
 
-    const layoutRow = (id, cols, originX, originY, colWidth, gutter) => {
-      const picked = id === selectedGroup;
-      const isBucket = cols[0][0]?.dataset.bucket === "done";
-      if (isBucket) {
-        const bucketCard = cols[0][0];
-        const bucketWidth = compact ? Math.max(220, colWidth) : Math.min(400, Math.max(320, colWidth * 1.48));
-        bucketCard.style.width = bucketWidth + "px";
-        CanvasView._place(bucketCard, originX, originY);
-        const bh = bucketCard.offsetHeight;
-        return { height: bh, rootMid: originY + bh / 2 };
+    this.linksEl.replaceChildren();
+    const showRoot = !plan.focusMode && (cards.size > 0 || Boolean(doneAnchorEl));
+    this.rootEl.hidden = !showRoot;
+
+    if (noMatchEl && !cards.size && !doneAnchorEl) {
+      CanvasView._place(noMatchEl, 24, 72);
+      this.stageEl.style.width = Math.max(320, noMatchEl.offsetWidth + 48) + "px";
+      this.stageEl.style.height = "180px";
+      if (!this.manual) {
+        this.zoom = 1;
+        this.x = Math.max(16, (w - this.stageEl.offsetWidth) / 2);
+        this.y = 48;
       }
-      for (const col of cols) for (const card of col) card.style.width = colWidth + "px";
-      if (compact) {
-        let yCur = originY;
-        const ordered = [...cols[0], ...cols[1], ...cols[2]];
-        for (const [idx, card] of ordered.entries()) {
-          const indent = Number(card.dataset.col) > 0 ? 18 : 0;
-          CanvasView._place(card, originX + indent, yCur);
-          if (idx > 0) {
-            const mid = originX + indent + colWidth / 2;
-            this._drawLink(
-              `M${mid} ${yCur - gutter + 3} V${yCur - 5} m-4 -5 l4 5 4 -5`,
-              picked,
-              true,
-              card.dataset.rejected === "1"
-            );
+      this.position();
+      return;
+    }
+
+    const nodeIds = [...cards.keys()];
+    const { layer, incoming } = computeTopologicalLayers(nodeIds, plan.visibleEdges, plan.rootIds);
+
+    // Align external cross-group parent nodes in focus mode neatly beside their target's sibling parents.
+    if (plan.focusMode && plan.focusedNode) {
+      const fId = plan.focusedNode.id;
+      const outMap = new Map();
+      for (const e of plan.visibleEdges) {
+        if (!outMap.has(e.from)) outMap.set(e.from, []);
+        outMap.get(e.from).push(e.to);
+      }
+      for (const id of nodeIds) {
+        if (id !== fId && (incoming.get(id) || []).length === 0) {
+          const targets = outMap.get(id) || [];
+          const minTargetLayer = Math.min(...targets.map(t => layer.get(t) ?? 1));
+          if (Number.isFinite(minTargetLayer) && minTargetLayer > 1) {
+            layer.set(id, minTargetLayer - 1);
           }
-          yCur += card.offsetHeight + gutter;
-        }
-        return { height: Math.max(0, yCur - originY - gutter), rootMid: originY + (ordered[0]?.offsetHeight || 0) / 2 };
-      }
-      const colHeights = cols.map(col => (col.length ? col.reduce((s, c) => s + c.offsetHeight + stackGap, -stackGap) : 0));
-      const rowHeight = Math.max(...colHeights, 0);
-      const coords = [[], [], []];
-      for (let c = 0; c < 3; c++) {
-        let yCur = originY + (rowHeight - colHeights[c]) / 2;
-        const xCol = originX + (colWidth + gutter) * c;
-        for (const card of cols[c]) {
-          CanvasView._place(card, xCol, yCur);
-          coords[c].push({ card, left: xCol, right: xCol + colWidth, mid: yCur + card.offsetHeight / 2 });
-          yCur += card.offsetHeight + stackGap;
         }
       }
-      const rootPos = coords[0][0];
-      if (rootPos) {
-        for (const des of coords[1]) {
-          this._connectHorizontal(
-            rootPos.right + 3,
-            rootPos.mid,
-            des.left,
-            des.mid,
-            picked && des.card.dataset.rejected !== "1",
-            des.card.dataset.rejected === "1"
+    }
+
+    const maxLayer = nodeIds.reduce((m, id) => Math.max(m, layer.get(id) ?? 0), 0);
+    const columns = Array.from({ length: maxLayer + 1 }, () => []);
+    for (const id of nodeIds) columns[layer.get(id) ?? 0].push(id);
+
+    const rootRank = new Map(plan.rootIds.map((id, idx) => [id, idx]));
+    columns[0].sort(
+      (a, b) =>
+        (rootRank.get(a) ?? 9999) - (rootRank.get(b) ?? 9999) ||
+        TaskStore.nodeNum(b) - TaskStore.nodeNum(a)
+    );
+
+    const cardWidth = compact ? Math.max(210, Math.min(280, w - 70)) : 238;
+    const rootWidth = compact ? Math.max(220, Math.min(290, w - 40)) : 226;
+    const colGap = compact ? 38 : 64;
+    const rowGap = 16;
+    const topPad = 56;
+    const treeGap = compact ? 26 : 68;
+    const treeLeft = showRoot ? (compact ? 24 : rootWidth + treeGap) : 20;
+
+    // Set card widths first so offsetHeight measurements are exact.
+    for (const [id, elCard] of cards.entries()) {
+      elCard.style.width = elCard.classList.contains("deadCapsule") ? "auto" : cardWidth + "px";
+      elCard.style.maxWidth = cardWidth + "px";
+    }
+    if (showRoot) this.rootEl.style.width = rootWidth + "px";
+
+    // Barycenter ordering & vertical placement column-by-column.
+    const pos = new Map();
+    let maxRight = treeLeft + cardWidth;
+    let maxBottom = topPad + 120;
+
+    for (let colIdx = 0; colIdx <= maxLayer; colIdx++) {
+      const colIds = columns[colIdx];
+      if (colIdx > 0) {
+        colIds.sort((a, b) => {
+          const avgY = id => {
+            const ps = (incoming.get(id) || []).filter(p => pos.has(p));
+            if (!ps.length) return 99999;
+            return ps.reduce((s, p) => s + pos.get(p).mid, 0) / ps.length;
+          };
+          const da = avgY(a);
+          const db = avgY(b);
+          if (Math.abs(da - db) > 1) return da - db;
+          const ra = cards.get(a)?.dataset.rejected === "1" ? 1 : 0;
+          const rb = cards.get(b)?.dataset.rejected === "1" ? 1 : 0;
+          return ra - rb || TaskStore.nodeNum(a) - TaskStore.nodeNum(b);
+        });
+      }
+
+      const xCol = treeLeft + colIdx * (cardWidth + colGap);
+      let cursorY = showRoot && compact ? topPad + this.rootEl.offsetHeight + 26 : topPad;
+
+      for (const id of colIds) {
+        const elCard = cards.get(id);
+        const hCard = elCard.offsetHeight || 72;
+        const wCard = elCard.offsetWidth || cardWidth;
+        let targetY = cursorY;
+        if (colIdx > 0) {
+          const ps = (incoming.get(id) || []).filter(p => pos.has(p));
+          if (ps.length) {
+            const idealMid = ps.reduce((s, p) => s + pos.get(p).mid, 0) / ps.length;
+            targetY = Math.max(cursorY, idealMid - hCard / 2);
+          }
+        }
+        CanvasView._place(elCard, xCol, targetY);
+        pos.set(id, { left: xCol, right: xCol + wCard, top: targetY, mid: targetY + hCard / 2, height: hCard });
+        cursorY = targetY + hCard + rowGap;
+        maxRight = Math.max(maxRight, xCol + wCard);
+        maxBottom = Math.max(maxBottom, targetY + hCard);
+      }
+    }
+
+    // Place compact folded "已完成交付 (+N 组)" anchor node at bottom of Layer 0.
+    let doneAnchorPos = null;
+    if (doneAnchorEl) {
+      const col0Bottom = columns[0].reduce((m, id) => Math.max(m, pos.get(id)?.top + pos.get(id)?.height || 0), 0);
+      const anchorY = col0Bottom ? col0Bottom + 24 : showRoot && compact ? topPad + this.rootEl.offsetHeight + 26 : topPad + 20;
+      CanvasView._place(doneAnchorEl, treeLeft, anchorY);
+      const ah = doneAnchorEl.offsetHeight || 38;
+      const aw = doneAnchorEl.offsetWidth || 240;
+      doneAnchorPos = { left: treeLeft, right: treeLeft + aw, mid: anchorY + ah / 2 };
+      maxRight = Math.max(maxRight, treeLeft + aw);
+      maxBottom = Math.max(maxBottom, anchorY + ah);
+    }
+
+    // Place #root centered vertically against Layer 0 entries (roots + doneAnchor).
+    let rootPos = null;
+    if (showRoot) {
+      const rh = this.rootEl.offsetHeight || 110;
+      const rootY = compact ? topPad : Math.max(topPad, (topPad + maxBottom - rh) / 2);
+      CanvasView._place(this.rootEl, 16, rootY);
+      rootPos = { right: 16 + rootWidth, mid: rootY + rh / 2, bottom: rootY + rh };
+      maxBottom = Math.max(maxBottom, rootY + rh);
+    }
+
+    // Determine highlighted path (ancestors + descendants of selected node).
+    const selectedId = plan.selectedId;
+    const highlightIds = new Set();
+    if (selectedId && pos.has(selectedId)) {
+      highlightIds.add(selectedId);
+      // Upstream ancestors
+      const upQ = [selectedId];
+      while (upQ.length) {
+        const cur = upQ.shift();
+        for (const e of plan.visibleEdges) {
+          if (e.to === cur && !highlightIds.has(e.from)) {
+            highlightIds.add(e.from);
+            upQ.push(e.from);
+          }
+        }
+      }
+      // Downstream descendants
+      const downQ = [selectedId];
+      while (downQ.length) {
+        const cur = downQ.shift();
+        for (const e of plan.visibleEdges) {
+          if (e.from === cur && !highlightIds.has(e.to)) {
+            highlightIds.add(e.to);
+            downQ.push(e.to);
+          }
+        }
+      }
+    }
+
+    // Draw #root -> Layer 0 root links & doneAnchor link.
+    if (rootPos) {
+      for (const id of columns[0]) {
+        const p = pos.get(id);
+        if (!p) continue;
+        const picked = highlightIds.has(id);
+        if (compact) {
+          this._drawLink(`M26 ${rootPos.bottom} V${p.mid - 10} Q26 ${p.mid} 36 ${p.mid} H${p.left}`, { picked });
+        } else {
+          const midX = (rootPos.right + p.left) / 2;
+          this._drawLink(`M${rootPos.right} ${rootPos.mid} C${midX} ${rootPos.mid} ${midX} ${p.mid} ${p.left} ${p.mid}`, {
+            picked,
+          });
+        }
+      }
+      if (doneAnchorPos) {
+        if (compact) {
+          this._drawLink(
+            `M26 ${rootPos.bottom} V${doneAnchorPos.mid - 10} Q26 ${doneAnchorPos.mid} 36 ${doneAnchorPos.mid} H${doneAnchorPos.left}`,
+            { muted: true }
+          );
+        } else {
+          const midX = (rootPos.right + doneAnchorPos.left) / 2;
+          this._drawLink(
+            `M${rootPos.right} ${rootPos.mid} C${midX} ${rootPos.mid} ${midX} ${doneAnchorPos.mid} ${doneAnchorPos.left} ${doneAnchorPos.mid}`,
+            { muted: true }
           );
         }
-        const activeDes = coords[1].find(d => d.card.dataset.rejected !== "1") || coords[1][0];
-        for (const imp of coords[2]) {
-          const from = activeDes || rootPos;
-          this._connectHorizontal(from.right + 3, from.mid, imp.left, imp.mid, picked, imp.card.dataset.rejected === "1");
-        }
       }
-      return { height: rowHeight, rootMid: rootPos ? rootPos.mid : originY + rowHeight / 2 };
-    };
-
-    const baseWidth = compact ? Math.max(218, Math.min(305, w - 34)) : Math.min(w - 42, 850);
-    const gutter = compact ? 22 : 38;
-    let stageWidth = baseWidth;
-    let top = 0;
-
-    if (unboundRows.length) {
-      const flowWidth = compact ? baseWidth - 18 : Math.min(258, (baseWidth - 2 * gutter) / 3);
-      const unboundWidth = compact ? baseWidth : flowWidth * 3 + 2 * gutter;
-      stageWidth = Math.max(stageWidth, unboundWidth);
-      for (const [id, cols] of unboundRows) {
-        const { height } = layoutRow(id, cols, 0, top, flowWidth, gutter);
-        top += height + (compact ? 26 : 30);
-      }
-      top += boundRows.length ? 8 : 0;
     }
 
-    if (boundRows.length) {
-      const gap = compact ? 16 : 20;
-      const rootWidth = compact ? baseWidth : hasBoundStages ? 236 : Math.min(268, baseWidth * 0.4);
-      const cardWidth = compact ? baseWidth - 44 : hasBoundStages ? 232 : Math.min(278, baseWidth * 0.4);
-      const treeGap = compact ? 26 : hasBoundStages ? 76 : Math.max(64, baseWidth - rootWidth - cardWidth);
-      const treeLeft = compact ? 26 : rootWidth + treeGap;
-      const hasBucket = boundRows.some(([, cols]) => cols[0][0]?.dataset.bucket === "done");
-      const bucketWidth = compact ? Math.max(220, cardWidth) : Math.min(400, Math.max(320, cardWidth * 1.48));
-      const rightSpan = Math.max(
-        boundCols * cardWidth + (boundCols - 1) * gutter,
-        hasBucket ? bucketWidth : 0
-      );
-      const boundWidth = compact ? baseWidth : treeLeft + rightSpan;
-      stageWidth = Math.max(stageWidth, boundWidth);
-      this.rootEl.style.width = rootWidth + "px";
-      const rh = this.rootEl.offsetHeight;
-      const rowTops = [];
-      let colHeight = 0;
-      for (const [id, cols] of boundRows) {
-        const isBucket = cols[0][0]?.dataset.bucket === "done";
-        let hRow;
-        if (isBucket) {
-          cols[0][0].style.width = bucketWidth + "px";
-          hRow = cols[0][0].offsetHeight;
-        } else {
-          for (const col of cols) for (const card of col) card.style.width = cardWidth + "px";
-          if (compact) {
-            const ordered = [...cols[0], ...cols[1], ...cols[2]];
-            hRow = ordered.reduce((s, c) => s + c.offsetHeight + gutter, -gutter);
-          } else {
-            const ch = cols.map(col => (col.length ? col.reduce((s, c) => s + c.offsetHeight + stackGap, -stackGap) : 0));
-            hRow = Math.max(...ch, 0);
-          }
-        }
-        rowTops.push({ id, cols, height: hRow });
-        colHeight += hRow + gap;
-      }
-      colHeight -= gap;
-      const sectionHeight = compact ? rh + colHeight + 22 : Math.max(colHeight, rh);
-      CanvasView._place(this.rootEl, 0, compact ? top : top + (sectionHeight - rh) / 2);
-      let itemTop = top + (compact ? rh + 22 : (sectionHeight - colHeight) / 2);
-      for (const row of rowTops) {
-        const { rootMid } = layoutRow(row.id, row.cols, treeLeft, itemTop, cardWidth, gutter);
-        const center = (rootWidth + treeLeft) / 2;
-        const d = compact
-          ? `M10 ${top + rh} V${rootMid - 12} Q10 ${rootMid} 22 ${rootMid} H${treeLeft}`
-          : `M${rootWidth} ${top + sectionHeight / 2} C${center} ${top + sectionHeight / 2} ${center} ${rootMid} ${treeLeft} ${rootMid}`;
-        this._drawLink(d, row.id === selectedGroup);
-        itemTop += row.height + gap;
-      }
-      top += sectionHeight;
-    } else if (unboundRows.length) {
-      top -= compact ? 26 : 30;
+    // Draw all visible DAG edges (flow, cross-requirement depends, fold-reference, rejected).
+    for (const e of plan.visibleEdges) {
+      const fromPos = pos.get(e.from);
+      const toPos = pos.get(e.to);
+      if (!fromPos || !toPos) continue;
+      const toEl = cards.get(e.to);
+      const isRejected = toEl?.dataset.rejected === "1";
+      const picked = Boolean(selectedId && highlightIds.has(e.from) && highlightIds.has(e.to) && !isRejected);
+      this._connectHorizontal(fromPos.right + 4, fromPos.mid, toPos.left, toPos.mid, {
+        picked,
+        muted: isRejected,
+        depends: e.relation === "depends",
+        foldRef: Boolean(e.isFoldRef),
+      });
     }
 
+    const stageWidth = Math.max(360, maxRight + 36);
+    const stageHeight = Math.max(220, maxBottom + 40);
     this.stageEl.style.width = stageWidth + "px";
-    this.stageEl.style.height = Math.max(top, 120) + "px";
+    this.stageEl.style.height = stageHeight + "px";
     if (!this.manual) {
-      this.zoom = Math.max(0.25, Math.min(compact ? 1 : 1.1, (w - 28) / stageWidth, (h - 28) / Math.max(top, 1)));
-      this.x = (w - stageWidth * this.zoom) / 2;
-      this.y = Math.max(14, (h - top * this.zoom) / 2);
+      this.zoom = Math.max(0.28, Math.min(compact ? 1 : 1.05, (w - 24) / stageWidth, (h - 24) / stageHeight));
+      this.x = Math.max(12, (w - stageWidth * this.zoom) / 2);
+      this.y = Math.max(12, (h - stageHeight * this.zoom) / 2);
     }
     this.position();
   }
@@ -245,10 +356,10 @@ export class CanvasView {
     $("#scale").onclick = () => this.scaleTo(1);
     $("#fitView").onclick = () => {
       this.manual = false;
-      this.layout(this.getTask());
+      this.layout(this.getPlan());
     };
     this.canvasEl.onpointerdown = e => {
-      if (e.target.closest("button, .doneBucketList") || e.button !== 0) return;
+      if (e.target.closest("button, [role=button], .node, .canvasControls") || e.button !== 0) return;
       this.canvasEl.setPointerCapture(e.pointerId);
       this.drag = [e.clientX - this.x, e.clientY - this.y];
       this.canvasEl.classList.add("drag");
@@ -275,7 +386,7 @@ export class CanvasView {
     );
     new ResizeObserver(() => {
       this.manual = false;
-      this.layout(this.getTask());
+      this.layout(this.getPlan());
     }).observe(this.canvasEl);
   }
 }

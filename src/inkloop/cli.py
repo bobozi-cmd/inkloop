@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from .db import Database
-from .domain import CommentAction, NodeKind, NodeStatus, TaskSnapshot, ValidationError
+from .domain import CommentAction, EdgeRelation, NodeKind, NodeStatus, TaskSnapshot, ValidationError
 from .models import TaskService
 from .server import InkloopServer
 from .skill_docs import SkillInstaller
@@ -47,7 +47,9 @@ class TaskFormatter:
     def _format_node_block(node) -> list:
         lines = []
         stage = node.kind.label
-        if node.parent_id:
+        if node.parents:
+            stage += " ← " + ", ".join(node.parents)
+        elif node.parent_id:
             stage += f" ← {node.parent_id}"
         elif node.kind == NodeKind.REQUEST and node.bound:
             stage += " · 已纳入任务"
@@ -89,15 +91,99 @@ class TaskFormatter:
         if snap.artifacts:
             lines.extend(self._artifact_lines(snap.artifacts))
 
+        global_adj = {}
+        for edge in snap.edges:
+            global_adj.setdefault(edge.from_id, []).append(edge.to_id)
+
+        def can_reach(adj_map: dict, start_id: str, target_id: str) -> bool:
+            if start_id == target_id:
+                return True
+            seen = {start_id}
+            stack = [start_id]
+            while stack:
+                cur = stack.pop()
+                for nxt in adj_map.get(cur, ()):
+                    if nxt == target_id:
+                        return True
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return False
+
         def format_group_line(group: list) -> str:
             root = group[0]
-            eff = snap.group_effective_node(group)
-            stage_tail = ""
+            eff_status = snap.group_effective_status(group)
+            ready, has_unfinished = snap.group_delivery_flags(group)
             extra_stages = [n for n in group[1:] if n.status != NodeStatus.REJECTED]
+            id_set = {n.id for n in group}
+            active_chain = [root, *extra_stages]
+            active_ids = {n.id for n in active_chain}
+            internal_edges = [e for e in snap.edges if e.from_id in active_ids and e.to_id in active_ids]
+            internal_pairs = {(e.from_id, e.to_id) for e in internal_edges}
+            active_designs = [n for n in extra_stages if n.kind == NodeKind.DESIGN]
+            has_parallel_designs = False
+            if len(active_designs) >= 2:
+                internal_rev = {}
+                for edge in internal_edges:
+                    internal_rev.setdefault(edge.to_id, []).append(edge.from_id)
+
+                def group_ancestors(start_id: str) -> set:
+                    seen = set()
+                    stack = list(internal_rev.get(start_id, ()))
+                    while stack:
+                        cur = stack.pop()
+                        if cur not in seen:
+                            seen.add(cur)
+                            stack.extend(internal_rev.get(cur, ()))
+                    return seen
+
+                anc_by_design = {des.id: group_ancestors(des.id) for des in active_designs}
+                for idx_a, des_a in enumerate(active_designs):
+                    for des_b in active_designs[idx_a + 1 :]:
+                        # Confirmed parallel designs: share a group ancestor AND mutually unreachable in full DAG.
+                        if (anc_by_design[des_a.id] & anc_by_design[des_b.id]) and not can_reach(
+                            global_adj, des_a.id, des_b.id
+                        ) and not can_reach(global_adj, des_b.id, des_a.id):
+                            has_parallel_designs = True
+                            break
+                    if has_parallel_designs:
+                        break
+
+            design_cnt = len(active_designs)
+            impl_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.IMPLEMENTATION)
+            conv_cnt = sum(1 for n in extra_stages if len(n.parents) > 1)
+            ext_cnt = sum(1 for e in snap.edges if (e.from_id in id_set) != (e.to_id in id_set))
+            is_exact_linear = (
+                design_cnt <= 1
+                and impl_cnt <= 1
+                and conv_cnt == 0
+                and ext_cnt == 0
+                and len(internal_edges) == len(active_chain) - 1
+                and all((active_chain[i - 1].id, active_chain[i].id) in internal_pairs for i in range(1, len(active_chain)))
+            )
+            stage_tail = ""
             if extra_stages:
-                parts = [f"{n.id} {n.kind.label}[{n.status.label}]" for n in extra_stages]
-                stage_tail = "  → " + " → ".join(parts)
-            return f"  {root.id} [{eff.status.label}] {root.title}{stage_tail}"
+                if not is_exact_linear:
+                    summary_parts = []
+                    if design_cnt:
+                        summary_parts.append(f"{design_cnt} 个设计" + ("（并行）" if has_parallel_designs else ""))
+                    if impl_cnt:
+                        summary_parts.append(f"{impl_cnt} 个实现")
+                    if conv_cnt:
+                        summary_parts.append(f"{conv_cnt} 个汇聚点")
+                    if ext_cnt:
+                        summary_parts.append(f"{ext_cnt} 条跨需求依赖")
+                    stage_tail = "（" + " · ".join(summary_parts) + "）"
+                else:
+                    parts = [f"{n.id} {n.kind.label}[{n.status.label}]" for n in extra_stages]
+                    stage_tail = "  → " + " → ".join(parts)
+            hints = []
+            if ready:
+                hints.append("可确认交付")
+            if has_unfinished:
+                hints.append("仍有未完成分支")
+            hint_tail = f"  [{' · '.join(hints)}]" if hints else ""
+            return f"  {root.id} [{eff_status.label}] {root.title}{stage_tail}{hint_tail}"
 
         if buckets["bound_active"]:
             lines.append(f"\n当前任务（已纳入 · {len(buckets['bound_active'])} 组）")
@@ -110,7 +196,11 @@ class TaskFormatter:
         if buckets["bound_done"] or buckets["pool_rejected"]:
             history_parts = []
             if buckets["bound_done"]:
-                history_parts.append(f"已完成 {len(buckets['bound_done'])} 组")
+                done_warn = [g[0].id for g in buckets["bound_done"] if snap.group_delivery_flags(g)[1]]
+                done_text = f"已完成 {len(buckets['bound_done'])} 组"
+                if done_warn:
+                    done_text += f"（其中 {len(done_warn)} 组仍有未完成分支：{', '.join(done_warn)}）"
+                history_parts.append(done_text)
             if buckets["pool_rejected"]:
                 history_parts.append(f"已否决 {len(buckets['pool_rejected'])} 组")
             lines.append("\n历史摘要：" + " · ".join(history_parts))
@@ -165,6 +255,7 @@ class InkloopCLI:
             "add": self._cmd_add,
             "requirement": self._cmd_requirement,
             "stage": self._cmd_stage,
+            "edge": self._cmd_edge,
             "bind": self._cmd_bind,
             "unbind": self._cmd_unbind,
             "reject": self._cmd_reject,
@@ -194,13 +285,26 @@ class InkloopCLI:
         req.add_argument("--body", default="")
         req.add_argument("--json", action="store_true")
 
-        stage = sub.add_parser("stage", help="为需求或任务节点逐步添加设计或实现阶段")
+        stage = sub.add_parser("stage", help="为需求或任务节点添加设计或实现阶段（支持并行分支与多父汇聚）")
         stage.add_argument("requirement", metavar="N-01")
         stage.add_argument("kind", choices=NodeKind.stage_choices())
         stage.add_argument("--title")
         stage.add_argument("--body", default="")
         stage.add_argument("--status", choices=NodeStatus.stage_choices(), default=NodeStatus.TODO.value)
+        stage.add_argument("--parent", action="append", metavar="N-01", help="上游父节点编号，可重复传入形成多父汇聚")
         stage.add_argument("--json", action="store_true")
+
+        edges = sub.add_parser("edge", help="增删节点之间的有向依赖边（自动环检测）").add_subparsers(
+            dest="action", required=True
+        )
+        e_add = edges.add_parser("add", help="添加从上游到下游的有向边")
+        e_add.add_argument("source", metavar="N-01")
+        e_add.add_argument("target", metavar="N-02")
+        e_add.add_argument("--relation", choices=EdgeRelation.choices(), default=EdgeRelation.FLOW.value)
+        e_add.add_argument("--json", action="store_true")
+        e_rm = edges.add_parser("remove", help="移除两个节点之间的有向边")
+        e_rm.add_argument("source", metavar="N-01")
+        e_rm.add_argument("target", metavar="N-02")
 
         sub.add_parser("bind", help="将已有设计的需求纳入当前任务").add_argument("node", metavar="N-01")
         sub.add_parser("unbind", help="将需求移出当前任务").add_argument("node", metavar="N-01")
@@ -398,8 +502,23 @@ class InkloopCLI:
         print(json.dumps(result, ensure_ascii=False) if args.json else result["id"])
 
     def _cmd_stage(self, service: TaskService, args) -> None:
-        result = service.requirements.add_stage(args.requirement, args.kind, args.title, args.body, args.status)
+        result = service.requirements.add_stage(
+            args.requirement,
+            args.kind,
+            args.title,
+            args.body,
+            args.status,
+            parents=args.parent,
+        )
         print(json.dumps(result, ensure_ascii=False) if args.json else result["id"])
+
+    def _cmd_edge(self, service: TaskService, args) -> None:
+        if args.action == "add":
+            result = service.requirements.add_edge(args.source, args.target, args.relation)
+            print(json.dumps(result, ensure_ascii=False) if args.json else f"{result['from']} -> {result['to']}")
+        else:
+            result = service.requirements.remove_edge(args.source, args.target)
+            print(f"{result['from']} -x- {result['to']}")
 
     def _cmd_bind(self, service: TaskService, args) -> None:
         print(service.requirements.bind(args.node, True)["id"])

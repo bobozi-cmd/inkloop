@@ -114,6 +114,8 @@ class InkloopServer:
             "/api/artifacts/promote": self._post_artifact_promote,
             "/api/requirements": self._post_requirement_create,
             "/api/requirements/stage": self._post_requirement_stage,
+            "/api/edges/add": self._post_edge_add,
+            "/api/edges/remove": self._post_edge_remove,
             "/api/nodes/update": self._post_node_update,
             "/api/nodes/delete": self._post_node_delete,
             "/api/nodes/bind": self._post_node_bind,
@@ -252,8 +254,22 @@ class InkloopServer:
             data.get("kind"),
             data.get("title"),
             data.get("body", ""),
+            data.get("status", "todo"),
+            parents=data.get("parents"),
         )
         return result, 201
+
+    def _post_edge_add(self, data: dict):
+        result = self.service.requirements.add_edge(
+            data.get("from"),
+            data.get("to"),
+            data.get("relation", "flow"),
+        )
+        return result, 200
+
+    def _post_edge_remove(self, data: dict):
+        result = self.service.requirements.remove_edge(data.get("from"), data.get("to"))
+        return result, 200
 
     def _post_node_update(self, data: dict):
         rev = _require_revision(data, "缺少节点版本")

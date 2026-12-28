@@ -26,4 +26,4 @@ class InkloopTestCase(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 2 if fail else 0, result.stderr)
-        return result.stdout.strip()
+        return (result.stderr if fail else result.stdout).strip()

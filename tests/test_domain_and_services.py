@@ -79,8 +79,10 @@ class ServiceLayerTests(InkloopTestCase):
         snap = service.snapshot()
         n03 = next(n for n in snap.nodes if n.id == "N-03")
         n04 = next(n for n in snap.nodes if n.id == "N-04")
-        self.assertEqual(n03.status, NodeStatus.DONE)
+        self.assertEqual(n03.status, NodeStatus.ACTIVE)
         self.assertEqual(n04.status, NodeStatus.DONE)
+        service.update_node("N-03", {"status": "done"})
+        self.assertEqual(next(n for n in service.snapshot().nodes if n.id == "N-03").status, NodeStatus.DONE)
 
         with self.assertRaises(NotFoundError):
             service.update_node("N-99", {"title": "missing"})

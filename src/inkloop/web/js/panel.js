@@ -20,8 +20,24 @@ export function icon(name) {
   return svg;
 }
 
-export function pill(status) {
-  const p = el("span", "pill " + status, STATUS_LABELS[status]);
+export function rejectedLabel(kind) {
+  if (kind === "design") return "未采纳";
+  if (kind === "implementation") return "已终止";
+  return "已否决";
+}
+
+export function extractConclusionSummary(body, limit = 34) {
+  const text = (body || "").trim();
+  if (!text) return "";
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const reasonLine = [...lines].reverse().find(l => /^(否决原因|终止原因|结论)[：:]/.test(l));
+  const raw = (reasonLine || lines[lines.length - 1] || "").replace(/^(否决原因|终止原因|结论)[：:]\s*/, "");
+  return raw.length > limit ? raw.slice(0, limit - 1).trimEnd() + "…" : raw;
+}
+
+export function pill(status, kind = "") {
+  const label = status === "rejected" ? rejectedLabel(kind) : STATUS_LABELS[status];
+  const p = el("span", "pill " + status, label);
   if (status === "done") p.prepend(icon("check"));
   return p;
 }
@@ -71,27 +87,76 @@ export class NodePanelView {
     if (expand) expand.disabled = this.store.saving || this.store.isEditing;
   }
 
-  createNodeCard(node, matches, bound, onSelect) {
-    const item = el("button", "node " + node.status);
+  createNodeCard(node, matches, bound, onSelect, foldOptions = null) {
+    const fold = foldOptions || {};
+    if (fold.isDeadCapsule) {
+      const cap = el("button", "node deadCapsule rejected");
+      cap.type = "button";
+      cap.setAttribute("aria-pressed", String(node.id === this.store.selectedId));
+      cap.dataset.nodeId = node.id;
+      cap.dataset.group = node.requirement_id || node.id;
+      cap.dataset.rejected = "1";
+      const conclusion = extractConclusionSummary(node.body);
+      cap.title = `${node.id} ${node.title}（${rejectedLabel(node.kind)}${conclusion ? " · " + conclusion : ""}）`;
+      cap.append(el("span", "deadX", "✕"), el("span", "id", node.id), el("span", "deadTitle", node.title));
+      if (conclusion) cap.append(el("span", "deadSummary", conclusion));
+      const pending = node.comments.filter(c => c.pending).length;
+      if (pending) cap.append(el("span", "pendingMini", `${pending} 待回复`));
+      cap.onclick = () => onSelect(node.id);
+      return cap;
+    }
+
+    const item = el("div", "node " + node.status + (fold.isCollapsed ? " isCollapsed" : ""));
+    item.setAttribute("role", "button");
+    item.tabIndex = 0;
     item.setAttribute("aria-pressed", String(node.id === this.store.selectedId));
+    item.dataset.nodeId = node.id;
     item.dataset.group = node.requirement_id || node.id;
     item.dataset.bound = bound ? "1" : "0";
-    item.dataset.col = node.kind === "implementation" ? "2" : node.kind === "design" ? "1" : "0";
     item.dataset.rejected = node.status === "rejected" ? "1" : "0";
     const head = el("span", "row");
-    head.append(el("span", "id", node.id), pill(node.status));
+    head.append(el("span", "id", node.id), pill(node.status, node.kind));
     const meta = el("span", "meta");
     meta.append(icon("bubble"), node.comments.length + " 条评论");
     const pending = node.comments.filter(c => c.pending).length;
     if (pending) meta.append(el("span", "waiting", pending + " 条待回复"));
     if (node.kind !== "node") {
       item.classList.add("flowCard");
-      head.replaceChildren(el("span", "stageLabel " + node.kind, KIND_LABELS[node.kind]), pill(node.status));
+      const leftHead = el("span", "inline cardKindWrap");
+      leftHead.append(el("span", "stageLabel " + node.kind, KIND_LABELS[node.kind]));
+      const rightHead = el("span", "inline cardRightWrap");
+      if (fold.canFocus && fold.onFocus) {
+        const focusBtn = el("button", "cardFocusBtn");
+        focusBtn.type = "button";
+        focusBtn.title = "下钻聚焦此分支子图";
+        focusBtn.setAttribute("aria-label", "下钻聚焦 " + node.id);
+        focusBtn.append(icon("focus"));
+        focusBtn.onclick = e => {
+          e.stopPropagation();
+          fold.onFocus(node.id);
+        };
+        rightHead.append(focusBtn);
+      }
+      rightHead.append(pill(node.status, node.kind));
+      head.replaceChildren(leftHead, rightHead);
       const tally = el("span", "tally");
       tally.append(icon("bubble"), String(node.comments.length));
       if (pending) tally.append(el("span", "waiting", pending + " 待回复"));
       meta.replaceChildren(el("span", "id", node.id), tally);
       item.title = node.title;
+    } else if (fold.canFocus && fold.onFocus) {
+      const rightHead = el("span", "inline cardRightWrap");
+      const focusBtn = el("button", "cardFocusBtn");
+      focusBtn.type = "button";
+      focusBtn.title = "下钻聚焦此分支子图";
+      focusBtn.setAttribute("aria-label", "下钻聚焦 " + node.id);
+      focusBtn.append(icon("focus"));
+      focusBtn.onclick = e => {
+        e.stopPropagation();
+        fold.onFocus(node.id);
+      };
+      rightHead.append(focusBtn, pill(node.status, node.kind));
+      head.replaceChildren(el("span", "id", node.id), rightHead);
     }
     if (!matches) item.classList.add("dim");
     const artifacts = node.artifacts || [];
@@ -102,7 +167,85 @@ export class NodePanelView {
       (meta.querySelector(".tally") || meta).append(count);
     }
     item.append(head, el("strong", "", node.title), meta);
-    item.onclick = () => onSelect(node.id);
+
+    if (Array.isArray(fold.collapsedSources) && fold.collapsedSources.length && fold.onExpandSources) {
+      const srcBtn = el(
+        "button",
+        "foldSourceChip",
+        `← +${fold.collapsedSources.length} 折叠来源（${fold.collapsedSources.join(", ")}）`
+      );
+      srcBtn.type = "button";
+      srcBtn.title = "点击展开被折叠的上游分支";
+      srcBtn.onclick = e => {
+        e.stopPropagation();
+        fold.onExpandSources(fold.collapsedSources);
+      };
+      item.append(srcBtn);
+    }
+
+    if (Array.isArray(fold.hiddenExternalSources) && fold.hiddenExternalSources.length && fold.onExpandExternal) {
+      const extRow = el("div", "hiddenExtRow");
+      const extEntries = fold.hiddenExternalSources.map(extId => ({
+        id: extId,
+        isPool: this.store.getNodeView(extId) === "pool",
+      }));
+      const allPool = extEntries.every(e => e.isPool);
+      const anyPool = extEntries.some(e => e.isPool);
+      const labelText = allPool ? "← 需求池上游" : anyPool ? "← 外部来源" : "← 外部来源已收起";
+      extRow.append(el("span", "hiddenExtLabel", labelText));
+      for (const entry of extEntries) {
+        const extBtn = el("button", "hiddenExtChip", entry.isPool ? `${entry.id} · 需求池 ↗` : entry.id);
+        extBtn.type = "button";
+        extBtn.title = entry.isPool
+          ? `外部上游 ${entry.id} 位于需求池，点击前往需求池查看`
+          : `点击在任务图展开外部上游节点 ${entry.id}`;
+        extBtn.onclick = e => {
+          e.stopPropagation();
+          fold.onExpandExternal(entry.id, node.id);
+        };
+        extRow.append(extBtn);
+      }
+      item.append(extRow);
+    }
+
+    if (fold.hasOutgoing && fold.onToggleFold) {
+      const hasHidden = fold.hiddenCount > 0;
+      const badgeLabel = fold.isCollapsed ? (hasHidden ? `+${fold.hiddenCount}` : "›") : "−";
+      const badge = el(
+        "button",
+        "nodeFoldBadge" + (fold.isCollapsed ? " collapsed" : "") + (fold.hasPendingHidden ? " hasPending" : ""),
+        badgeLabel
+      );
+      badge.type = "button";
+      badge.setAttribute("aria-expanded", String(!fold.isCollapsed));
+      badge.title = fold.isCollapsed
+        ? hasHidden
+          ? `原位展开下游（隐藏 ${fold.hiddenCount} 个节点${fold.hasPendingHidden ? " · 含待回复" : ""}）`
+          : "展开此分支连线（下游汇聚节点仍由其他分支保持可见）"
+        : "原位收起下游分支";
+      badge.onclick = e => {
+        e.stopPropagation();
+        fold.onToggleFold(node.id);
+      };
+      item.append(badge);
+    }
+
+    item.onclick = e => {
+      if (e.target.closest("button")) return;
+      onSelect(node.id);
+    };
+    item.onkeydown = e => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onSelect(node.id);
+      }
+    };
+    if (fold.canFocus && fold.onFocus) {
+      item.ondblclick = e => {
+        if (e.target.closest("button")) return;
+        fold.onFocus(node.id);
+      };
+    }
     return item;
   }
 
@@ -287,8 +430,16 @@ export class NodePanelView {
     $("#kind").textContent = KIND_LABELS[current.kind] || "";
 
     const rootNode = group[0];
-    $("#context").hidden = rootNode === current;
-    $("#context").textContent = rootNode ? "所属 · " + rootNode.id + " " + rootNode.title : "";
+    const parents = Array.isArray(current.parents) && current.parents.length
+      ? current.parents
+      : current.parent_id
+      ? [current.parent_id]
+      : [];
+    const ctxParts = [];
+    if (rootNode && rootNode !== current) ctxParts.push("所属 · " + rootNode.id + " " + rootNode.title);
+    if (parents.length) ctxParts.push("上游 · " + parents.join(", "));
+    $("#context").hidden = ctxParts.length === 0;
+    $("#context").textContent = ctxParts.join(" ｜ ");
 
     const activeDesign = group.find(n => n.kind === "design" && n.status !== "rejected");
     const activeImpl = group.find(n => n.kind === "implementation" && n.status !== "rejected");
@@ -312,12 +463,20 @@ export class NodePanelView {
       }
       if (current.kind === "request") {
         addAction("否决需求", "stageBtn rejectBtn", () => this.actions.openReject(current));
-      } else if (current.kind === "design" && !activeImpl) {
-        addAction("否决当前设计", "stageBtn rejectBtn", () => this.actions.openReject(current));
+      } else if (current.kind === "design") {
+        addAction("标记未采纳", "stageBtn rejectBtn", () => this.actions.openReject(current));
+      } else if (current.kind === "implementation") {
+        addAction("终止此实现分支", "stageBtn rejectBtn", () => this.actions.openReject(current));
       }
     }
+    const { readyToComplete, hasUnfinishedBranches } = this.store.getGroupDeliveryFlags(group);
+    if (current === rootNode && readyToComplete) {
+      actionsEl.append(el("span", "deliveryHint ready", "全部实现已完成，可显式确认交付"));
+    } else if (current === rootNode && hasUnfinishedBranches) {
+      actionsEl.append(el("span", "deliveryHint warn", "仍有未完成分支，请核对"));
+    }
     actionsEl.hidden = actionsEl.children.length === 0;
-    $("#status").replaceChildren(pill(current.status));
+    $("#status").replaceChildren(pill(current.status, current.kind));
 
     const open = current.comments.filter(c => !c.resolved).length;
     $("#count").textContent = open;

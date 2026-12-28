@@ -10,7 +10,8 @@ class MigrationTests(InkloopTestCase):
         db = sqlite3.connect(path)
         self.addCleanup(db.close)
         db.executescript("""
-          DROP INDEX node_stage_active;
+          DROP INDEX IF EXISTS node_stage_active;
+          DROP TABLE IF EXISTS node_edge;
           ALTER TABLE node RENAME TO node_v2;
           CREATE TABLE node (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
                              status TEXT NOT NULL);
@@ -40,7 +41,8 @@ class MigrationTests(InkloopTestCase):
         self.addCleanup(db.close)
         db.executescript("""
           PRAGMA legacy_alter_table=ON;
-          DROP INDEX node_stage_active;
+          DROP INDEX IF EXISTS node_stage_active;
+          DROP TABLE IF EXISTS node_edge;
           ALTER TABLE node RENAME TO node_v2;
           CREATE TABLE node (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
                              status TEXT NOT NULL);
@@ -68,7 +70,7 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(ref, "A-01")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
 
     def test_v3_and_v6_migration_seeds_global_artifact_revisions(self):
         for old_version in (3, 6):
@@ -88,7 +90,7 @@ class MigrationTests(InkloopTestCase):
                   PRAGMA user_version={old_version};
                 """)
                 view = json.loads(self.cli("show", "--json"))
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -146,7 +148,7 @@ class MigrationTests(InkloopTestCase):
           PRAGMA user_version=7;
         """)
         view = json.loads(self.cli("show", "--json"))
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
         art = view["artifacts"][0]
         self.assertEqual(art["revision"], 0)
         self.assertEqual(art["title"], "架构图")
@@ -159,3 +161,35 @@ class MigrationTests(InkloopTestCase):
                 ("docs/a.md", "version", 1),
             ],
         )
+
+    def test_v9_to_v10_migration_backfills_explicit_node_edges_and_drops_single_stage_index(self):
+        self.cli("requirement", "旧需求")  # N-03
+        self.cli("stage", "N-03", "design", "--title", "旧设计")  # N-04
+        self.cli("bind", "N-03")
+        self.cli("stage", "N-03", "implementation", "--title", "旧实现")  # N-05
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          DROP TABLE IF EXISTS node_edge;
+          CREATE UNIQUE INDEX IF NOT EXISTS node_stage_active
+            ON node(requirement_id, kind)
+            WHERE deleted=0 AND status <> 'rejected' AND requirement_id IS NOT NULL;
+          PRAGMA user_version=9;
+        """)
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(
+            db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='node_stage_active'").fetchall(),
+            [],
+        )
+        self.assertEqual(
+            view["edges"],
+            [
+                {"from": "N-03", "to": "N-04", "relation": "flow"},
+                {"from": "N-04", "to": "N-05", "relation": "flow"},
+            ],
+        )
+        by_id = {n["id"]: n for n in view["nodes"]}
+        self.assertEqual(by_id["N-04"]["parents"], ["N-03"])
+        self.assertEqual(by_id["N-05"]["parents"], ["N-04"])
+        self.assertEqual(by_id["N-05"]["parent_id"], "N-04")

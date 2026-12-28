@@ -1,4 +1,5 @@
 """Object-oriented domain services for tasks, requirements, comments, and artifacts."""
+from collections import deque
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -11,8 +12,10 @@ from .domain import (
     Comment,
     CommentAction,
     ConflictError,
+    EdgeRelation,
     EntityRef,
     Node,
+    NodeEdge,
     NodeKind,
     NodeStatus,
     NotFoundError,
@@ -24,14 +27,68 @@ from .domain import (
 from .files import ArtifactFileService
 
 
-def _active_stages(conn, req_id: int) -> dict:
-    return {
-        row["kind"]: row
-        for row in conn.execute(
-            "SELECT * FROM node WHERE requirement_id=? AND deleted=0 AND status <> 'rejected'",
-            (req_id,),
-        )
-    }
+def _active_stage_rows(conn, req_id: int) -> dict:
+    by_kind = {}
+    for row in conn.execute(
+        "SELECT * FROM node WHERE requirement_id=? AND deleted=0 AND status <> 'rejected' ORDER BY id",
+        (req_id,),
+    ):
+        by_kind.setdefault(row["kind"], []).append(row)
+    return by_kind
+
+
+def _has_dag_path(conn, start_id: int, target_id: int) -> bool:
+    if start_id == target_id:
+        return True
+    adj = {}
+    for row in conn.execute(
+        """SELECT e.from_id, e.to_id FROM node_edge e
+           JOIN node f ON f.id=e.from_id
+           JOIN node t ON t.id=e.to_id
+           WHERE f.deleted=0 AND t.deleted=0"""
+    ):
+        adj.setdefault(row["from_id"], []).append(row["to_id"])
+    seen = {start_id}
+    queue = deque([start_id])
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt == target_id:
+                return True
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    return False
+
+
+def _exclusive_req_descendants(conn, initial_ids: list, req_id: int) -> list:
+    req_rows = conn.execute(
+        "SELECT id FROM node WHERE requirement_id=? AND deleted=0 ORDER BY id",
+        (req_id,),
+    ).fetchall()
+    req_ids = {r["id"] for r in req_rows}
+    incoming = {}
+    for row in conn.execute(
+        """SELECT e.from_id, e.to_id FROM node_edge e
+           JOIN node f ON f.id=e.from_id
+           JOIN node t ON t.id=e.to_id
+           WHERE f.deleted=0 AND t.deleted=0"""
+    ):
+        if row["to_id"] in req_ids:
+            incoming.setdefault(row["to_id"], set()).add(row["from_id"])
+
+    deleted = set(initial_ids)
+    changed = True
+    while changed:
+        changed = False
+        for nid in sorted(req_ids):
+            if nid in deleted or nid == req_id:
+                continue
+            parents = incoming.get(nid)
+            if parents and parents.issubset(deleted):
+                deleted.add(nid)
+                changed = True
+    return sorted(deleted)
 
 
 class RequirementWorkflow:
@@ -54,6 +111,40 @@ class RequirementWorkflow:
         ref = EntityRef("N", ident).format()
         return {"id": ref, "kind": NodeKind.REQUEST.value, "requirement_id": ref, "bound": False}
 
+    def add_edge(self, from_ref: str, to_ref: str, relation: str = EdgeRelation.FLOW.value) -> dict:
+        src = EntityRef.parse(from_ref, "N")
+        dst = EntityRef.parse(to_ref, "N")
+        rel = EdgeRelation.parse(relation)
+        if src.number == dst.number:
+            raise ValidationError("不能将节点连接到自身")
+        with self.db.transaction() as conn:
+            src_row = conn.execute("SELECT id FROM node WHERE id=? AND deleted=0", (src.number,)).fetchone()
+            dst_row = conn.execute("SELECT id FROM node WHERE id=? AND deleted=0", (dst.number,)).fetchone()
+            if not src_row or not dst_row:
+                raise NotFoundError("找不到对应的节点")
+            if _has_dag_path(conn, dst.number, src.number):
+                raise ValidationError("不能添加循环依赖边")
+            conn.execute(
+                """INSERT INTO node_edge(from_id, to_id, relation) VALUES(?,?,?)
+                   ON CONFLICT(from_id, to_id) DO UPDATE SET relation=excluded.relation""",
+                (src.number, dst.number, rel.value),
+            )
+            conn.execute("UPDATE node SET revision=revision+1 WHERE id=?", (dst.number,))
+        return {"from": src.format(), "to": dst.format(), "relation": rel.value}
+
+    def remove_edge(self, from_ref: str, to_ref: str) -> dict:
+        src = EntityRef.parse(from_ref, "N")
+        dst = EntityRef.parse(to_ref, "N")
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM node_edge WHERE from_id=? AND to_id=?",
+                (src.number, dst.number),
+            )
+            if not cur.rowcount:
+                raise NotFoundError("边不存在")
+            conn.execute("UPDATE node SET revision=revision+1 WHERE id=? AND deleted=0", (dst.number,))
+        return {"from": src.format(), "to": dst.format()}
+
     def add_stage(
         self,
         ref: str,
@@ -61,6 +152,7 @@ class RequirementWorkflow:
         title: Optional[str] = None,
         body: str = "",
         status: str = NodeStatus.TODO.value,
+        parents: Optional[list] = None,
     ) -> dict:
         node_ref = EntityRef.parse(ref, "N")
         stage_kind = NodeKind.parse_stage(kind)
@@ -69,6 +161,7 @@ class RequirementWorkflow:
             raise ValidationError("说明应为 8000 字以内的文本")
         if status not in NodeStatus.stage_choices():
             raise ValidationError("无效的节点状态")
+        parsed_parents = [EntityRef.parse(p, "N").number for p in (parents or [])]
         with self.db.transaction() as conn:
             target = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (node_ref.number,)).fetchone()
             if not target:
@@ -79,15 +172,49 @@ class RequirementWorkflow:
                 raise NotFoundError("找不到对应的需求节点")
             if root["status"] == NodeStatus.REJECTED.value:
                 raise ValidationError("该需求已否决，请先重新打开")
-            active = _active_stages(conn, req_id)
-            if stage_kind.value in active:
-                raise ValidationError(f"该需求已有进行中的{stage_kind.label}节点")
+            active_by_kind = _active_stage_rows(conn, req_id)
+            active_designs = active_by_kind.get(NodeKind.DESIGN.value, [])
             if stage_kind == NodeKind.IMPLEMENTATION:
-                if NodeKind.DESIGN.value not in active:
+                if not active_designs:
                     raise ValidationError("请先添加设计阶段")
                 if not root["bound"]:
                     raise ValidationError("请先将需求纳入当前任务后再添加实现")
-            parent_id = root["id"] if stage_kind == NodeKind.DESIGN else active[NodeKind.DESIGN.value]["id"]
+
+            if parsed_parents:
+                parent_ids = []
+                for pid in parsed_parents:
+                    if pid not in parent_ids:
+                        parent_ids.append(pid)
+                parent_rows = {}
+                for pid in parent_ids:
+                    prow = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (pid,)).fetchone()
+                    if not prow:
+                        raise NotFoundError(f"找不到父节点 {EntityRef('N', pid).format()}")
+                    if prow["status"] == NodeStatus.REJECTED.value:
+                        raise ValidationError(f"父节点 {EntityRef('N', pid).format()} 已否决，不能作为上游")
+                    parent_rows[pid] = prow
+            else:
+                if stage_kind == NodeKind.DESIGN:
+                    default_pid = (
+                        target["id"]
+                        if target["status"] != NodeStatus.REJECTED.value
+                        and target["kind"] in (NodeKind.NODE.value, NodeKind.REQUEST.value, NodeKind.DESIGN.value)
+                        else root["id"]
+                    )
+                    parent_ids = [default_pid]
+                else:
+                    if (
+                        target["status"] != NodeStatus.REJECTED.value
+                        and target["kind"] in (NodeKind.DESIGN.value, NodeKind.IMPLEMENTATION.value)
+                    ):
+                        parent_ids = [target["id"]]
+                    else:
+                        parent_ids = [active_designs[-1]["id"]]
+                parent_rows = {
+                    pid: conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (pid,)).fetchone()
+                    for pid in parent_ids
+                }
+
             if root["requirement_id"] is None:
                 conn.execute("UPDATE node SET requirement_id=? WHERE id=?", (req_id, req_id))
             row = conn.execute(
@@ -95,18 +222,28 @@ class RequirementWorkflow:
                 (title_clean, body.strip(), status, stage_kind.value, req_id, root["bound"]),
             )
             new_id = row.lastrowid
-            if stage_kind == NodeKind.IMPLEMENTATION and status == NodeStatus.DONE.value and root["status"] not in (
-                NodeStatus.DONE.value,
-                NodeStatus.REJECTED.value,
-            ):
-                conn.execute("UPDATE node SET status='done', revision=revision+1 WHERE id=?", (req_id,))
-            elif root["status"] == NodeStatus.TODO.value:
+            ordered_parents = []
+            for pid in parent_ids:
+                prow = parent_rows[pid]
+                same_req = prow["id"] == req_id or prow["requirement_id"] == req_id
+                rel = EdgeRelation.FLOW.value if same_req else EdgeRelation.DEPENDS.value
+                conn.execute(
+                    "INSERT OR IGNORE INTO node_edge(from_id, to_id, relation) VALUES(?,?,?)",
+                    (pid, new_id, rel),
+                )
+                ordered_parents.append((0 if rel == EdgeRelation.FLOW.value else 1, pid))
+            ordered_parents.sort()
+
+            if root["status"] == NodeStatus.TODO.value:
                 conn.execute("UPDATE node SET status='active', revision=revision+1 WHERE id=?", (req_id,))
+
+        parent_refs = [EntityRef("N", pid).format() for _, pid in ordered_parents]
         return {
             "id": EntityRef("N", new_id).format(),
             "kind": stage_kind.value,
             "requirement_id": EntityRef("N", req_id).format(),
-            "parent_id": EntityRef("N", parent_id).format(),
+            "parent_id": parent_refs[0] if parent_refs else None,
+            "parents": parent_refs,
             "bound": bool(root["bound"]),
         }
 
@@ -122,20 +259,22 @@ class RequirementWorkflow:
             root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
             if not root:
                 raise NotFoundError("节点不存在")
-            active = _active_stages(conn, req_id)
+            active_by_kind = _active_stage_rows(conn, req_id)
+            active_designs = active_by_kind.get(NodeKind.DESIGN.value, [])
+            active_impls = active_by_kind.get(NodeKind.IMPLEMENTATION.value, [])
             if bound:
                 if root["status"] == NodeStatus.REJECTED.value:
                     raise ValidationError("已否决的需求不能纳入当前任务")
                 if root["bound"]:
                     raise ValidationError("该需求已在当前任务中")
-                if NodeKind.DESIGN.value not in active:
+                if not active_designs:
                     raise ValidationError("至少需要经过设计阶段，才能纳入当前任务")
             else:
                 if root["kind"] == NodeKind.NODE.value:
                     raise ValidationError("普通任务节点不支持移出任务")
                 if not root["bound"]:
                     raise ValidationError("该需求尚未纳入当前任务")
-                if NodeKind.IMPLEMENTATION.value in active:
+                if active_impls:
                     raise ValidationError("已有实现节点，请先删除实现后再移出任务")
             conn.execute(
                 "UPDATE node SET bound=?, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
@@ -144,9 +283,9 @@ class RequirementWorkflow:
             if bound:
                 if root["status"] == NodeStatus.TODO.value:
                     conn.execute("UPDATE node SET status='active' WHERE id=?", (req_id,))
-                design = active[NodeKind.DESIGN.value]
-                if design["status"] != NodeStatus.DONE.value:
-                    conn.execute("UPDATE node SET status='done' WHERE id=?", (design["id"],))
+                for design in active_designs:
+                    if design["status"] != NodeStatus.DONE.value:
+                        conn.execute("UPDATE node SET status='done' WHERE id=?", (design["id"],))
         return {"id": EntityRef("N", req_id).format(), "bound": bool(bound)}
 
     def reject(self, ref: str, reason: str = "", revision: Optional[int] = None) -> list:
@@ -160,15 +299,28 @@ class RequirementWorkflow:
                 raise NotFoundError("节点不存在")
             if revision is not None and revision != row["revision"]:
                 raise ConflictError("节点已被其他会话更新，请重新查看后再操作")
-            if row["kind"] not in (NodeKind.REQUEST.value, NodeKind.DESIGN.value):
-                raise ValidationError("仅支持否决需求或设计节点")
+            if row["kind"] not in (NodeKind.REQUEST.value, NodeKind.DESIGN.value, NodeKind.IMPLEMENTATION.value):
+                raise ValidationError("仅支持否决需求、设计或实现分支节点")
             if row["status"] == NodeStatus.REJECTED.value:
                 raise ValidationError("该节点已处于否决状态")
             req_id = row["requirement_id"]
-            active = _active_stages(conn, req_id) if req_id is not None else {}
-            if row["kind"] == NodeKind.DESIGN.value:
-                if NodeKind.IMPLEMENTATION.value in active:
-                    raise ValidationError("该设计已有实现节点，请先删除实现后再否决当前设计")
+            if row["kind"] in (NodeKind.DESIGN.value, NodeKind.IMPLEMENTATION.value):
+                # Block only if this branch has an active child in the same requirement that depends exclusively on it.
+                active_children = conn.execute(
+                    """SELECT t.id FROM node_edge e
+                       JOIN node t ON t.id=e.to_id
+                       WHERE e.from_id=? AND t.deleted=0 AND t.status <> 'rejected' AND t.requirement_id=?""",
+                    (row["id"], req_id),
+                ).fetchall()
+                for child in active_children:
+                    other_parents = conn.execute(
+                        """SELECT 1 FROM node_edge e
+                           JOIN node f ON f.id=e.from_id
+                           WHERE e.to_id=? AND e.from_id<>? AND f.deleted=0 AND f.status <> 'rejected'""",
+                        (child["id"], row["id"]),
+                    ).fetchone()
+                    if not other_parents:
+                        raise ValidationError("该分支仍有依赖它的下游活跃节点，请先处理下游节点")
                 new_body = row["body"]
                 if reason:
                     note = f"否决原因：{reason}"
@@ -177,12 +329,20 @@ class RequirementWorkflow:
                     "UPDATE node SET status='rejected', body=?, revision=revision+1 WHERE id=?",
                     (new_body, row["id"]),
                 )
-                root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
-                if root and root["kind"] == NodeKind.REQUEST.value and root["bound"]:
-                    conn.execute(
-                        "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
-                        (req_id, req_id),
-                    )
+                if row["kind"] == NodeKind.DESIGN.value and req_id is not None:
+                    active_after = _active_stage_rows(conn, req_id)
+                    root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
+                    if (
+                        root
+                        and root["kind"] == NodeKind.REQUEST.value
+                        and root["bound"]
+                        and not active_after.get(NodeKind.DESIGN.value)
+                        and not active_after.get(NodeKind.IMPLEMENTATION.value)
+                    ):
+                        conn.execute(
+                            "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
+                            (req_id, req_id),
+                        )
                 return [EntityRef("N", row["id"]).format()]
             chain_rows = conn.execute(
                 "SELECT * FROM node WHERE (id=? OR requirement_id=?) AND deleted=0 AND status <> 'rejected' ORDER BY id",
@@ -699,14 +859,12 @@ class TaskService:
             if row["status"] == NodeStatus.REJECTED.value and new_status and new_status != NodeStatus.REJECTED.value:
                 req_id = row["requirement_id"]
                 if req_id is not None and row["id"] != req_id:
-                    root = conn.execute("SELECT status FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
+                    root = conn.execute("SELECT status, bound FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
                     if not root or root["status"] == NodeStatus.REJECTED.value:
                         raise ValidationError("所属需求已否决，请先重新打开需求节点")
-                    active = _active_stages(conn, req_id)
-                    if row["kind"] in active:
-                        raise ValidationError(f"该需求已存在进行中的{NodeKind(row['kind']).label}节点")
+                    active_by_kind = _active_stage_rows(conn, req_id)
                     if row["kind"] == NodeKind.IMPLEMENTATION.value and (
-                        NodeKind.DESIGN.value not in active or not row["bound"]
+                        not active_by_kind.get(NodeKind.DESIGN.value) or not root["bound"]
                     ):
                         raise ValidationError("请先确保存在有效设计且已纳入当前任务")
             cols = ", ".join(f"{col}=?" for col in updates)
@@ -714,17 +872,15 @@ class TaskService:
                 f"UPDATE node SET {cols}, revision=revision+1 WHERE id=?",
                 (*updates.values(), node_ref.number),
             )
-            if row["kind"] == NodeKind.IMPLEMENTATION.value and row["requirement_id"] is not None:
-                if new_status == NodeStatus.DONE.value:
-                    conn.execute(
-                        "UPDATE node SET status='done', revision=revision+1 WHERE id=? AND deleted=0 AND status NOT IN ('done','rejected')",
-                        (row["requirement_id"],),
-                    )
-                elif new_status == NodeStatus.ACTIVE.value:
-                    conn.execute(
-                        "UPDATE node SET status='active', revision=revision+1 WHERE id=? AND deleted=0 AND status='todo'",
-                        (row["requirement_id"],),
-                    )
+            if (
+                row["kind"] == NodeKind.IMPLEMENTATION.value
+                and row["requirement_id"] is not None
+                and new_status == NodeStatus.ACTIVE.value
+            ):
+                conn.execute(
+                    "UPDATE node SET status='active', revision=revision+1 WHERE id=? AND deleted=0 AND status='todo'",
+                    (row["requirement_id"],),
+                )
 
     def delete_node(self, ref: str, revision: Optional[int] = None, expected_deleted: Optional[list] = None) -> list:
         node_ref = EntityRef.parse(ref, "N")
@@ -751,12 +907,27 @@ class TaskService:
                         (req_id, row["id"]),
                     ):
                         ids.append(child["id"])
-                elif row["kind"] == NodeKind.DESIGN.value and row["status"] != NodeStatus.REJECTED.value:
-                    for child in conn.execute(
-                        "SELECT id FROM node WHERE requirement_id=? AND kind='implementation' AND deleted=0 ORDER BY id",
-                        (req_id,),
-                    ):
-                        ids.append(child["id"])
+                    placeholders = ",".join("?" for _ in ids)
+                    ext_refs = conn.execute(
+                        f"""SELECT e.from_id, e.to_id FROM node_edge e
+                            JOIN node f ON f.id=e.from_id
+                            JOIN node t ON t.id=e.to_id
+                            WHERE f.deleted=0 AND t.deleted=0
+                              AND e.to_id IN ({placeholders})
+                              AND e.from_id NOT IN ({placeholders})
+                            ORDER BY e.to_id, e.from_id""",
+                        (*ids, *ids),
+                    ).fetchall()
+                    if ext_refs:
+                        pairs = ", ".join(
+                            f"{EntityRef('N', r['from_id']).format()} -> {EntityRef('N', r['to_id']).format()}"
+                            for r in ext_refs[:4]
+                        )
+                        raise ValidationError(
+                            f"存在被外部节点引用的共享汇聚节点（{pairs}），请先移除跨需求边后再删除该需求"
+                        )
+                else:
+                    ids = _exclusive_req_descendants(conn, [row["id"]], req_id)
             actual_refs = [EntityRef("N", item).format() for item in ids]
             if expected_set is not None and set(actual_refs) != expected_set:
                 raise ConflictError("待删除节点范围已变化，请刷新后重新确认")
@@ -764,11 +935,13 @@ class TaskService:
                 conn.execute("UPDATE node SET deleted=1, revision=revision+1 WHERE id=?", (item,))
             if req_id is not None and row["id"] != req_id and row["kind"] == NodeKind.DESIGN.value:
                 root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
+                active_after = _active_stage_rows(conn, req_id)
                 if (
                     root
                     and root["kind"] == NodeKind.REQUEST.value
                     and root["bound"]
-                    and NodeKind.DESIGN.value not in _active_stages(conn, req_id)
+                    and not active_after.get(NodeKind.DESIGN.value)
+                    and not active_after.get(NodeKind.IMPLEMENTATION.value)
                 ):
                     conn.execute(
                         "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
@@ -792,14 +965,10 @@ class TaskService:
                 if not root:
                     raise ValidationError("请先恢复所属的需求或任务节点")
                 new_bound = root["bound"]
-                active = _active_stages(conn, req_id)
-                if row["status"] != NodeStatus.REJECTED.value:
-                    if row["kind"] == NodeKind.IMPLEMENTATION.value and (
-                        NodeKind.DESIGN.value not in active or not root["bound"]
-                    ):
+                active_by_kind = _active_stage_rows(conn, req_id)
+                if row["status"] != NodeStatus.REJECTED.value and row["kind"] == NodeKind.IMPLEMENTATION.value:
+                    if not active_by_kind.get(NodeKind.DESIGN.value) or not root["bound"]:
                         raise ValidationError("请先恢复上游设计并确保需求已纳入当前任务")
-                    if row["kind"] in active:
-                        raise ValidationError(f"该需求已存在进行中的{NodeKind(row['kind']).label}节点")
             if new_bound is not None:
                 conn.execute(
                     "UPDATE node SET deleted=0, bound=?, revision=revision+1 WHERE id=?",
@@ -807,6 +976,19 @@ class TaskService:
                 )
             else:
                 conn.execute("UPDATE node SET deleted=0, revision=revision+1 WHERE id=?", (node_ref.number,))
+            # Guard DAG acyclicity after reactivating edges touching this restored node.
+            live_children = conn.execute(
+                """SELECT e.to_id FROM node_edge e
+                   JOIN node t ON t.id=e.to_id
+                   WHERE e.from_id=? AND t.deleted=0""",
+                (node_ref.number,),
+            ).fetchall()
+            for child in live_children:
+                if _has_dag_path(conn, child["to_id"], node_ref.number):
+                    child_ref = EntityRef("N", child["to_id"]).format()
+                    raise ValidationError(
+                        f"恢复 {node_ref.format()} 会与 {child_ref} 形成循环依赖，请先移除冲突边后再恢复"
+                    )
         return node_ref.format()
 
     def snapshot(self) -> TaskSnapshot:
@@ -876,19 +1058,21 @@ class TaskService:
                 else:
                     nodes[row["node_id"]].artifacts.append(artifact)
 
-            for req_id, group in chains.items():
-                root_ref = EntityRef("N", req_id).format()
-                active_design = next(
-                    (n for n in group if n.kind == NodeKind.DESIGN and not n.is_rejected),
-                    None,
-                )
-                fallback_design = next((n for n in reversed(group) if n.kind == NodeKind.DESIGN), None)
-                for node in group:
-                    if node.kind == NodeKind.DESIGN:
-                        node.parent_id = root_ref
-                    elif node.kind == NodeKind.IMPLEMENTATION:
-                        parent = active_design or fallback_design
-                        node.parent_id = parent.id if parent else root_ref
+            for row in conn.execute(
+                """SELECT e.from_id, e.to_id, e.relation FROM node_edge e
+                   JOIN node f ON f.id=e.from_id
+                   JOIN node t ON t.id=e.to_id
+                   WHERE f.deleted=0 AND t.deleted=0
+                   ORDER BY CASE e.relation WHEN 'flow' THEN 0 ELSE 1 END, e.from_id, e.to_id"""
+            ):
+                src_ref = EntityRef("N", row["from_id"]).format()
+                dst_ref = EntityRef("N", row["to_id"]).format()
+                rel = EdgeRelation(row["relation"])
+                snap.edges.append(NodeEdge(from_id=src_ref, to_id=dst_ref, relation=rel))
+                dst_node = nodes[row["to_id"]]
+                dst_node.parents.append(src_ref)
+                if dst_node.parent_id is None:
+                    dst_node.parent_id = src_ref
 
             for row in conn.execute(
                 """SELECT c.* FROM comment c JOIN node n ON n.id=c.node_id

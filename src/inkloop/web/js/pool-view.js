@@ -99,69 +99,38 @@ export class PoolView {
     this.pendingMenu.replaceChildren(head, list);
   }
 
-  createDoneBucketCard(allDoneGroups, collapsedDoneGroups) {
-    const box = el("section", "doneBucket");
-    box.dataset.group = "__done_bucket__";
-    box.dataset.bound = "1";
-    box.dataset.col = "0";
-    box.dataset.bucket = "done";
-
-    const totalNodes = allDoneGroups.reduce((s, g) => s + g.length, 0);
-    const pendingCount = collapsedDoneGroups.reduce(
+  createDoneAnchorPill(foldedDoneGroups) {
+    const totalNodes = foldedDoneGroups.reduce((s, g) => s + g.length, 0);
+    const pendingCount = foldedDoneGroups.reduce(
       (s, g) => s + g.reduce((ns, n) => ns + n.comments.filter(c => c.pending).length, 0),
       0
     );
-
-    const head = el("div", "doneBucketHead row");
-    const titleWrap = el("div", "inline doneBucketTitle");
-    titleWrap.append(
-      el("strong", "", `已完成交付 · ${allDoneGroups.length} 组`),
-      el("span", "doneBucketCount", `${totalNodes} 节点`)
+    const warnIds = foldedDoneGroups
+      .filter(g => this.store.getGroupDeliveryFlags(g).hasUnfinishedBranches)
+      .map(g => g[0].id);
+    const btn = el("button", "doneAnchorPill");
+    btn.type = "button";
+    btn.dataset.anchor = "done";
+    btn.title = warnIds.length
+      ? `已完成需求中仍有未完成分支：${warnIds.join(", ")}（点击展开查看）`
+      : "点击以原位折叠卡片形式展开已完成交付";
+    btn.append(
+      el("span", "doneAnchorChev", "▸"),
+      el("strong", "", "已完成交付"),
+      el("span", "doneBucketCount", `+${foldedDoneGroups.length} 组 · ${totalNodes} 节点`)
     );
+    if (warnIds.length) {
+      btn.append(el("span", "doneWarnMini", `${warnIds.length} 组含未完成分支`));
+    }
     if (pendingCount) {
-      titleWrap.append(el("span", "pendingMini", `${pendingCount} 待回复`));
+      btn.append(el("span", "pendingMini", `${pendingCount} 待回复`));
     }
-    const expandAllBtn = el("button", "doneBucketExpandAll", "展开全部");
-    expandAllBtn.type = "button";
-    expandAllBtn.onclick = e => {
+    btn.append(el("span", "doneBucketAction", "原位展开"));
+    btn.onclick = e => {
       e.stopPropagation();
-      this.actions.toggleExpandAllDone(true);
+      this.actions.toggleHideDone(false);
     };
-    head.append(titleWrap, expandAllBtn);
-
-    const list = el("div", "doneBucketList");
-    list.addEventListener("wheel", e => e.stopPropagation(), { passive: true });
-    list.addEventListener("pointerdown", e => e.stopPropagation());
-
-    for (const group of allDoneGroups) {
-      const root = group[0];
-      const expanded = this.store.expandedDoneGroups.has(root.id);
-      const grpPending = group.reduce((s, n) => s + n.comments.filter(c => c.pending).length, 0);
-      const grpOpen = group.reduce((s, n) => s + n.comments.filter(c => !c.resolved).length, 0);
-
-      const row = el("button", "doneBucketRow" + (expanded ? " expanded" : ""));
-      row.type = "button";
-      row.setAttribute("aria-expanded", String(expanded));
-      const main = el("span", "doneBucketRowMain");
-      main.append(el("span", "id", root.id), el("strong", "", root.title));
-      const meta = el("span", "doneBucketRowMeta");
-      if (group.length > 1) meta.append(el("span", "doneBucketSub", `${group.length} 阶段`));
-      if (grpPending) {
-        meta.append(el("span", "pendingMini", `${grpPending} 待回复`));
-      } else if (grpOpen) {
-        meta.append(el("span", "doneBucketSub", `${grpOpen} 讨论`));
-      }
-      meta.append(el("span", "doneBucketAction", expanded ? "已展开 · 收起" : "展开 ›"));
-      row.append(main, meta);
-      row.onclick = e => {
-        e.stopPropagation();
-        this.actions.toggleDoneGroup(root.id, group);
-      };
-      list.append(row);
-    }
-
-    box.append(head, list);
-    return box;
+    return btn;
   }
 
   renderPool(groups) {
@@ -249,14 +218,57 @@ export class PoolView {
       ? []
       : group.filter(n => n !== group[0] && n.status === "rejected");
 
-    const flow = el("div", "poolFlow");
-    primaryStages.forEach((node, idx) => {
-      if (idx > 0) flow.append(el("span", "poolArrow", "→"));
-      const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
-      card.classList.add("poolCard");
-      flow.append(card);
-    });
-    wrap.append(flow);
+    const rootNode = primaryStages[0];
+    const designs = primaryStages.slice(1).filter(n => n.kind === "design");
+    const impls = primaryStages.slice(1).filter(n => n.kind === "implementation");
+    const others = primaryStages.slice(1).filter(n => n.kind !== "design" && n.kind !== "implementation");
+    const linearStages = [rootNode, ...designs, ...impls].filter(Boolean);
+    const isSimpleLinear =
+      designs.length <= 1 &&
+      impls.length <= 1 &&
+      others.length === 0 &&
+      TaskStore.isExactLinearChain(linearStages, this.store.getEdges());
+
+    if (isSimpleLinear) {
+      const flow = el("div", "poolFlow");
+      linearStages.forEach((node, idx) => {
+        if (idx > 0) flow.append(el("span", "poolArrow", "→"));
+        const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
+        card.classList.add("poolCard");
+        flow.append(card);
+      });
+      wrap.append(flow);
+    } else {
+      // Neutral grouped sections without misleading arrows when a pool group has multiple designs/branches.
+      const board = el("div", "poolStageGroups");
+      if (rootNode) {
+        const rootCard = this.panel.createNodeCard(rootNode, true, false, id => this.actions.selectNode(id));
+        rootCard.classList.add("poolCard");
+        board.append(rootCard);
+      }
+      const sections = [
+        ["设计", designs],
+        ["实现", impls],
+        ["其他", others],
+      ].filter(([, list]) => list.length > 0);
+      for (const [label, list] of sections) {
+        const sec = el("div", "poolStageGroup");
+        sec.append(el("div", "poolStageGroupHead", `${label}（${list.length}）`));
+        const row = el("div", "poolStageGroupRow");
+        for (const node of list) {
+          const card = this.panel.createNodeCard(node, true, false, id => this.actions.selectNode(id));
+          card.classList.add("poolCard");
+          const ps = Array.isArray(node.parents) && node.parents.length ? node.parents : node.parent_id ? [node.parent_id] : [];
+          if (ps.length) {
+            card.append(el("div", "poolParentHint", `上游：${ps.join(", ")}`));
+          }
+          row.append(card);
+        }
+        sec.append(row);
+        board.append(sec);
+      }
+      wrap.append(board);
+    }
 
     if (oldDesigns.length) {
       const details = el("details", "poolOldDesigns");

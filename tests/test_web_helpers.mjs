@@ -1109,3 +1109,22 @@ test("TaskStore binds composer drafts to dbId and exposes stale drafts when DB c
   assert.equal(store.getFormDraft("global:promote:A-02")?.target, "A-01");
   assert.equal(store.getFormDraft("global:promote:A-02")?.targetBaseRevision, 0);
 });
+
+test("TaskStore tracks registry_error from /api/projects without blocking project readiness", () => {
+  const store = new TaskStore({ projectId: "proj-a" });
+  store.setTask({ title: "Task A", goal: "", nodes: [], artifacts: [], project: { id: "proj-a", db_id: "db-a" } });
+  store.setProjects({
+    default_project_id: "proj-a",
+    projects: [{ id: "proj-a", display_name: "A", available: true }],
+    registry_error: "项目登记册格式损坏，请检查或修复：~/.inkloop/projects.json",
+  });
+  assert.equal(store.registryError, "项目登记册格式损坏，请检查或修复：~/.inkloop/projects.json");
+  assert.equal(store.isProjectReady("proj-a"), true);
+
+  store.setProjects({
+    default_project_id: "proj-a",
+    projects: [{ id: "proj-a", display_name: "A", available: true }],
+    registry_error: "",
+  });
+  assert.equal(store.registryError, "");
+});

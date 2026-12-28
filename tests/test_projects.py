@@ -843,6 +843,284 @@ class MultiProjectTests(unittest.TestCase):
         self.assertEqual(len(loaded), 1)
         self.assertEqual(loaded[0].id, "exact-1")
 
+    def test_corrupted_registry_during_runtime_preserves_last_good_list_and_recovers(self):
+        proj_a = self.init_project("corrupt-rt-a", "运行期项目 A", "A 节点")
+        proj_b = self.init_project("corrupt-rt-b", "运行期项目 B", "B 节点")
+        proj_c = self.init_project("corrupt-rt-c", "恢复后项目 C", "C 节点")
+        registry = ProjectRegistry(self.registry_path)
+        entry_a, _ = registry.add(proj_a)
+        entry_b, _ = registry.add(proj_b)
+
+        httpd = server(proj_a / ".inkloop" / "task.db", 0, registry=registry)
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        st0, raw0 = req("/api/projects")
+        self.assertEqual(st0, 200)
+        list0 = json.loads(raw0)
+        token = list0["token"]
+        self.assertEqual(list0.get("registry_error"), "")
+        self.assertEqual({p["id"] for p in list0["projects"]}, {entry_a.id, entry_b.id})
+
+        # Corrupt projects.json while server is running.
+        saved_good_json = self.registry_path.read_text(encoding="utf-8")
+        self.registry_path.write_text("{bad", encoding="utf-8")
+
+        # /api/projects still returns 200 with last known projects AND non-empty registry_error.
+        st_bad_list, raw_bad_list = req("/api/projects")
+        self.assertEqual(st_bad_list, 200)
+        bad_list = json.loads(raw_bad_list)
+        self.assertTrue(bad_list.get("registry_error"))
+        self.assertIn("损坏", bad_list["registry_error"])
+        self.assertEqual({p["id"] for p in bad_list["projects"]}, {entry_a.id, entry_b.id})
+
+        # Default /api/task, explicit /api/task?project=, and POST writes keep working without 400!
+        self.assertEqual(req("/api/task")[0], 200)
+        self.assertEqual(req(f"/api/task?project={entry_a.id}")[0], 200)
+        self.assertEqual(req(f"/api/task?project={entry_b.id}")[0], 200)
+        st_post_a, _ = req(
+            "/api/comments",
+            json.dumps({"node": "N-01", "body": "登记册损坏期间写入 A"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_a.id},
+        )
+        st_post_b, _ = req(
+            "/api/comments",
+            json.dumps({"node": "N-01", "body": "登记册损坏期间写入 B"}),
+            **{"X-Inkloop": token, "X-Inkloop-Project": entry_b.id},
+        )
+        self.assertEqual(st_post_a, 201)
+        self.assertEqual(st_post_b, 201)
+
+        # Repair projects.json and add project C -> registry_error clears and C hot-reloads.
+        self.registry_path.write_text(saved_good_json, encoding="utf-8")
+        entry_c, _ = registry.add(proj_c)
+        st_rec, raw_rec = req("/api/projects")
+        self.assertEqual(st_rec, 200)
+        rec_list = json.loads(raw_rec)
+        self.assertEqual(rec_list.get("registry_error"), "")
+        self.assertIn(entry_c.id, {p["id"] for p in rec_list["projects"]})
+
+    def test_corrupted_registry_at_startup_still_serves_startup_project_and_recovers(self):
+        import socket
+        import time
+
+        proj_a = self.init_project("corrupt-start-a", "损坏启动项目 A", "启动节点 A")
+        proj_b = self.init_project("corrupt-start-b", "修复后项目 B", "节点 B")
+        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        self.registry_path.write_text("{bad", encoding="utf-8")
+
+        # `project list` CLI must still report error on corrupted registry.
+        err = self.run_cli("project", "list", fail=True)
+        self.assertIn("损坏", err)
+
+        # Starting `inkloop serve` inside initialized proj_a must NOT exit 2!
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        env = os.environ.copy()
+        env["INKLOOP_REGISTRY"] = str(self.registry_path)
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "inkloop"), "serve", "--port", str(port)],
+            cwd=str(proj_a),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            def req(path, body=None, **headers):
+                conn = http_client("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET" if body is None else "POST", path, body, headers)
+                    resp = conn.getresponse()
+                    return resp.status, resp.read()
+                finally:
+                    conn.close()
+
+            listing = None
+            for _ in range(50):
+                if proc.poll() is not None:
+                    out, err_out = proc.communicate()
+                    self.fail(f"serve exited early ({proc.returncode}): {out}\n{err_out}")
+                try:
+                    st, raw = req("/api/projects")
+                    if st == 200:
+                        listing = json.loads(raw)
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            self.assertIsNotNone(listing)
+            self.assertTrue(listing.get("registry_error"))
+            self.assertEqual(len(listing["projects"]), 1)
+            self.assertEqual(listing["projects"][0]["task_title"], "损坏启动项目 A")
+            token = listing["token"]
+
+            st_task, raw_task = req("/api/task")
+            self.assertEqual(st_task, 200)
+            self.assertEqual(json.loads(raw_task)["title"], "损坏启动项目 A")
+
+            st_write, _ = req(
+                "/api/comments",
+                json.dumps({"node": "N-01", "body": "损坏启动仍可写入"}),
+                **{"X-Inkloop": token},
+            )
+            self.assertEqual(st_write, 201)
+
+            # Repair registry -> hot reload picks up proj_b and clears registry_error.
+            self.registry_path.unlink()
+            registry = ProjectRegistry(self.registry_path)
+            entry_a, _ = registry.add(proj_a)
+            entry_b, _ = registry.add(proj_b)
+            st_fixed, raw_fixed = req("/api/projects")
+            self.assertEqual(st_fixed, 200)
+            fixed_list = json.loads(raw_fixed)
+            self.assertEqual(fixed_list.get("registry_error"), "")
+            self.assertEqual({p["id"] for p in fixed_list["projects"]}, {entry_a.id, entry_b.id})
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_locked_project_does_not_block_other_projects_and_probes_run_in_parallel(self):
+        import sqlite3
+        import time
+
+        proj_a = self.init_project("nonblock-a", "项目 A", "A 节点")
+        proj_b = self.init_project("nonblock-b", "项目 B", "B 节点")
+        proj_c = self.init_project("nonblock-c", "项目 C", "C 节点")
+        registry = ProjectRegistry(self.registry_path)
+        entry_a, _ = registry.add(proj_a)
+        entry_b, _ = registry.add(proj_b)
+        entry_c, _ = registry.add(proj_c)
+
+        probe_timeout = 0.45
+        mgr = ProjectManager(registry=registry, probe_timeout=probe_timeout, db_timeout=0.1)
+        httpd = InkloopServer(None, 0, manager=mgr).build_http_server()
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def req(path, body=None, **headers):
+            conn = http_client("127.0.0.1", httpd.server_port, timeout=3)
+            try:
+                conn.request("GET" if body is None else "POST", path, body, headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        # Warm up Project A context.
+        st_init, raw_init = req(f"/api/task?project={entry_a.id}")
+        self.assertEqual(st_init, 200)
+        token = json.loads(raw_init)["token"]
+
+        # Mutate all three projects so title cache mtime/size changes.
+        self.run_cli("--project", str(proj_a), "add", "A 新节点")
+        self.run_cli("--project", str(proj_b), "add", "B 新节点")
+        self.run_cli("--project", str(proj_c), "add", "C 新节点")
+
+        # Verify warm resolve(A) does NOT open an extra SQLite probe connection even after mtime change.
+        probe_calls = []
+        orig_probe_sqlite = mgr._probe_sqlite
+
+        def tracked_probe_sqlite(db_file, sig):
+            probe_calls.append(Path(db_file).resolve())
+            return orig_probe_sqlite(db_file, sig)
+
+        mgr._probe_sqlite = tracked_probe_sqlite
+        st_warm, _ = req(f"/api/task?project={entry_a.id}")
+        self.assertEqual(st_warm, 200)
+        self.assertNotIn((proj_a / ".inkloop" / "task.db").resolve(), probe_calls)
+
+        # Lock BOTH B and C with EXCLUSIVE SQLite transactions, then run /api/projects concurrently with /api/task?project=A.
+        lock_b = sqlite3.connect(proj_b / ".inkloop" / "task.db", isolation_level=None, timeout=1)
+        lock_c = sqlite3.connect(proj_c / ".inkloop" / "task.db", isolation_level=None, timeout=1)
+        self.addCleanup(lock_b.close)
+        self.addCleanup(lock_c.close)
+        lock_b.execute("BEGIN EXCLUSIVE")
+        lock_c.execute("BEGIN EXCLUSIVE")
+        try:
+            list_result = {}
+
+            def fetch_projects():
+                t0 = time.monotonic()
+                list_result["status"], list_result["body"] = req("/api/projects")
+                list_result["elapsed"] = time.monotonic() - t0
+
+            list_thread = Thread(target=fetch_projects, daemon=True)
+            list_thread.start()
+            # Give /api/projects a moment to enter SQLite probing on B and C.
+            time.sleep(0.08)
+
+            # Requesting Project A while /api/projects is probing locked B & C must finish quickly (not blocked by B/C).
+            t_a0 = time.monotonic()
+            st_a, raw_a = req(f"/api/task?project={entry_a.id}")
+            elapsed_a = time.monotonic() - t_a0
+            self.assertEqual(st_a, 200)
+            self.assertEqual(json.loads(raw_a)["title"], "项目 A")
+            self.assertLess(elapsed_a, probe_timeout * 0.6, f"Project A was blocked by locked B/C: {elapsed_a:.3f}s")
+
+            # Writing to Project A while B/C are locked also completes quickly.
+            t_w0 = time.monotonic()
+            st_w, _ = req(
+                "/api/comments",
+                json.dumps({"node": "N-01", "body": "B/C 锁定时快速写入 A"}),
+                **{"X-Inkloop": token, "X-Inkloop-Project": entry_a.id},
+            )
+            elapsed_w = time.monotonic() - t_w0
+            self.assertEqual(st_w, 201)
+            self.assertLess(elapsed_w, probe_timeout * 0.6, f"Write to A was blocked by locked B/C: {elapsed_w:.3f}s")
+
+            list_thread.join(timeout=3)
+            self.assertEqual(list_result["status"], 200)
+            # Two locked projects probed in parallel must finish well under 2 * probe_timeout.
+            self.assertLess(
+                list_result["elapsed"],
+                probe_timeout * 1.75,
+                f"Probing B and C appears serialized: {list_result['elapsed']:.3f}s",
+            )
+            by_id = {p["id"]: p for p in json.loads(list_result["body"])["projects"]}
+            self.assertTrue(by_id[entry_a.id]["available"])
+            self.assertTrue(by_id[entry_b.id]["busy"])
+            self.assertTrue(by_id[entry_c.id]["busy"])
+        finally:
+            lock_b.execute("ROLLBACK")
+            lock_c.execute("ROLLBACK")
+            lock_b.close()
+            lock_c.close()
+
+        # When already-warm Project A itself gets locked, direct query returns 503 project_busy cleanly.
+        lock_a = sqlite3.connect(proj_a / ".inkloop" / "task.db", isolation_level=None, timeout=1)
+        self.addCleanup(lock_a.close)
+        lock_a.execute("BEGIN EXCLUSIVE")
+        try:
+            st_busy, raw_busy = req(f"/api/task?project={entry_a.id}")
+            self.assertEqual(st_busy, 503)
+            self.assertEqual(json.loads(raw_busy).get("code"), "project_busy")
+        finally:
+            lock_a.execute("ROLLBACK")
+            lock_a.close()
+
 
 if __name__ == "__main__":
     unittest.main()

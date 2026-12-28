@@ -616,6 +616,7 @@ class InkloopCLI:
                 alias_str = f"（别名：{entry.alias}）" if entry.alias else ""
                 print(f"{labels.get(status, status)}{entry.id}  {entry.path}{alias_str}")
         elif args.action == "list":
+            registry.load()
             manager = ProjectManager(registry=registry)
             listing = manager.list_projects()
             if args.json:

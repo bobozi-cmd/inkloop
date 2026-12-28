@@ -58,6 +58,7 @@ export class TaskStore {
     this.projects = [];
     this.defaultProjectId = "";
     this.projectError = "";
+    this.registryError = "";
     this.task = null;
     this.selectedId = selectedId;
     this.previousRaw = null;
@@ -291,6 +292,7 @@ export class TaskStore {
   setProjects(listing) {
     this.projects = Array.isArray(listing?.projects) ? listing.projects : [];
     this.defaultProjectId = listing?.default_project_id || "";
+    this.registryError = typeof listing?.registry_error === "string" ? listing.registry_error : "";
     this.notify("projects");
   }
 

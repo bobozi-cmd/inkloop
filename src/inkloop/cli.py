@@ -6,6 +6,7 @@ import sqlite3
 
 from .db import Database
 from .domain import CommentAction, EdgeRelation, NodeKind, NodeStatus, TaskSnapshot, ValidationError
+from .installer import StandaloneInstaller
 from .models import TaskService
 from .projects import ProjectManager, ProjectRegistry
 from .server import InkloopServer
@@ -268,7 +269,10 @@ class InkloopCLI:
             self._commands[action.value] = self._cmd_action
 
     def build_parser(self) -> argparse.ArgumentParser:
+        from . import __version__
+
         p = argparse.ArgumentParser(prog="inkloop", description="Inkloop · 回笺")
+        p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
         p.add_argument("--project", type=Path, default=None, help="项目目录，默认当前目录")
         sub = p.add_subparsers(dest="command", required=True)
 
@@ -443,6 +447,21 @@ class InkloopCLI:
             help="自定义用户级 skills 根目录（需与安装时传入的 --dir 一致，默认 ~/.agents/skills）",
         )
         s_uninst.add_argument("--json", action="store_true")
+
+        self_cmd = sub.add_parser("self", help="查看独立安装状态或卸载本机 Inkloop CLI").add_subparsers(
+            dest="action", required=True
+        )
+        self_status = self_cmd.add_parser("status", help="查看当前 Inkloop CLI、运行目录与 Skill 安装状态")
+        self_status.add_argument("--home", dest="install_home", type=Path, default=None, help="自定义应用安装目录")
+        self_status.add_argument("--bin-dir", type=Path, default=None, help="自定义 CLI 目录")
+        self_status.add_argument("--json", action="store_true")
+
+        self_uninst = self_cmd.add_parser("uninstall", help="卸载独立安装的 Inkloop CLI、运行文件、PATH 配置与托管 Skill")
+        self_uninst.add_argument("--home", dest="install_home", type=Path, default=None, help="自定义应用安装目录")
+        self_uninst.add_argument("--bin-dir", type=Path, default=None, help="自定义 CLI 目录")
+        self_uninst.add_argument("--skill-dir", dest="skill_dirs", action="append", type=Path, help="指定要卸载的 skills 根目录")
+        self_uninst.add_argument("--keep-skill", action="store_true", help="卸载 CLI 时保留用户级 Skill")
+        self_uninst.add_argument("--json", action="store_true")
         return p
 
     def _cmd_show(self, service: TaskService, args) -> None:
@@ -596,6 +615,36 @@ class InkloopCLI:
         else:
             print(result.format_line())
 
+    def _cmd_self(self, args) -> None:
+        installer = StandaloneInstaller()
+        if args.action == "status":
+            info = installer.status(install_home=args.install_home, bin_dir=args.bin_dir)
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                mode_labels = {
+                    "standalone": "独立安装",
+                    "package": "Python 包安装",
+                    "source": "源码目录运行",
+                }
+                print(f"Inkloop {info['version']}（{mode_labels.get(info['mode'], info['mode'])}）")
+                print(f"- CLI：{info['bin_path']}")
+                print(f"- 运行目录：{info['app_dir']}")
+                for skill in info["skills"]:
+                    state = "已安装（托管）" if skill["managed"] else ("已存在（非托管）" if skill["exists"] else "未安装")
+                    print(f"- Skill：{skill['path']}（{state}）")
+        else:
+            result = installer.uninstall(
+                install_home=args.install_home,
+                bin_dir=args.bin_dir,
+                skill_dirs=args.skill_dirs,
+                keep_skill=args.keep_skill,
+            )
+            if args.json:
+                print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(result.format_summary())
+
     def _cmd_project(self, args, project_arg: Path) -> None:
         registry = ProjectRegistry(path=args.registry)
         if args.action == "add":
@@ -668,6 +717,9 @@ class InkloopCLI:
                 return
             if args.command == "skill":
                 self._cmd_skill(args)
+                return
+            if args.command == "self":
+                self._cmd_self(args)
                 return
             if args.command == "project":
                 self._cmd_project(args, project_dir)

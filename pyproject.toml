@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkloop"
+version = "0.1.0"
+description = "Local task graph and threaded feedback workspace for human-AI collaboration"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+inkloop = "inkloop.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["inkloop*"]
+
+[tool.setuptools.package-data]
+inkloop = ["web/*", "web/js/*", "web/vendor/*"]

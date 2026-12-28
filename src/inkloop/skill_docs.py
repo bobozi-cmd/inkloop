@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sys
 from typing import Optional
 
 from .domain import ForbiddenError, ValidationError
@@ -12,13 +13,31 @@ SKILL_NAME = "inkloop"
 SKILL_MARKER = "<!-- inkloop:skill:managed -->"
 DEFAULT_SKILLS_REL = Path(".agents") / "skills"
 INKLOOP_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RUNTIME_CLI_PATH: Optional[str] = None
+
+
+def set_runtime_cli_path(path: Optional[str]) -> None:
+    """Record the managed standalone launcher path for this process."""
+    global _RUNTIME_CLI_PATH
+    _RUNTIME_CLI_PATH = path.strip() if isinstance(path, str) and path.strip() else None
 
 
 def default_cli_command() -> str:
-    """Return the local Inkloop launcher path when available, else PATH lookup."""
+    """Return the best CLI executable path: managed install, packaged entrypoint, repo launcher, or PATH."""
+    if _RUNTIME_CLI_PATH and Path(_RUNTIME_CLI_PATH).is_file():
+        return os.path.abspath(_RUNTIME_CLI_PATH)
+
     launcher = INKLOOP_REPO_ROOT / "inkloop"
     if launcher.is_file():
         return str(launcher)
+
+    argv0 = sys.argv[0] if sys.argv else ""
+    has_sep = os.sep in argv0 or (os.altsep is not None and os.altsep in argv0)
+    if argv0 and has_sep and Path(argv0).name in ("inkloop", "inkloop.exe"):
+        candidate = os.path.abspath(argv0)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+
     return shutil.which("inkloop") or "inkloop"
 
 

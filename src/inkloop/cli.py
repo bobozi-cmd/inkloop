@@ -91,6 +91,25 @@ class TaskFormatter:
         if snap.artifacts:
             lines.extend(self._artifact_lines(snap.artifacts))
 
+        global_adj = {}
+        for edge in snap.edges:
+            global_adj.setdefault(edge.from_id, []).append(edge.to_id)
+
+        def can_reach(adj_map: dict, start_id: str, target_id: str) -> bool:
+            if start_id == target_id:
+                return True
+            seen = {start_id}
+            stack = [start_id]
+            while stack:
+                cur = stack.pop()
+                for nxt in adj_map.get(cur, ()):
+                    if nxt == target_id:
+                        return True
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return False
+
         def format_group_line(group: list) -> str:
             root = group[0]
             eff_status = snap.group_effective_status(group)
@@ -101,32 +120,34 @@ class TaskFormatter:
             active_ids = {n.id for n in active_chain}
             internal_edges = [e for e in snap.edges if e.from_id in active_ids and e.to_id in active_ids]
             internal_pairs = {(e.from_id, e.to_id) for e in internal_edges}
-            adj = {}
-            for edge in internal_edges:
-                adj.setdefault(edge.from_id, set()).add(edge.to_id)
-
-            def reachable_from(start_id: str) -> set:
-                seen = set()
-                stack = list(adj.get(start_id, ()))
-                while stack:
-                    cur = stack.pop()
-                    if cur not in seen:
-                        seen.add(cur)
-                        stack.extend(adj.get(cur, ()))
-                return seen
-
             active_designs = [n for n in extra_stages if n.kind == NodeKind.DESIGN]
-            reach_map = {nid: reachable_from(nid) for nid in active_ids}
             has_parallel_designs = False
-            for idx_a, des_a in enumerate(active_designs):
-                for des_b in active_designs[idx_a + 1 :]:
-                    # Confirmed parallel designs: mutually unreachable AND share a common ancestor in the group.
-                    if des_b.id not in reach_map[des_a.id] and des_a.id not in reach_map[des_b.id]:
-                        if any(des_a.id in reach_map[anc] and des_b.id in reach_map[anc] for anc in active_ids):
+            if len(active_designs) >= 2:
+                internal_rev = {}
+                for edge in internal_edges:
+                    internal_rev.setdefault(edge.to_id, []).append(edge.from_id)
+
+                def group_ancestors(start_id: str) -> set:
+                    seen = set()
+                    stack = list(internal_rev.get(start_id, ()))
+                    while stack:
+                        cur = stack.pop()
+                        if cur not in seen:
+                            seen.add(cur)
+                            stack.extend(internal_rev.get(cur, ()))
+                    return seen
+
+                anc_by_design = {des.id: group_ancestors(des.id) for des in active_designs}
+                for idx_a, des_a in enumerate(active_designs):
+                    for des_b in active_designs[idx_a + 1 :]:
+                        # Confirmed parallel designs: share a group ancestor AND mutually unreachable in full DAG.
+                        if (anc_by_design[des_a.id] & anc_by_design[des_b.id]) and not can_reach(
+                            global_adj, des_a.id, des_b.id
+                        ) and not can_reach(global_adj, des_b.id, des_a.id):
                             has_parallel_designs = True
                             break
-                if has_parallel_designs:
-                    break
+                    if has_parallel_designs:
+                        break
 
             design_cnt = len(active_designs)
             impl_cnt = sum(1 for n in extra_stages if n.kind == NodeKind.IMPLEMENTATION)

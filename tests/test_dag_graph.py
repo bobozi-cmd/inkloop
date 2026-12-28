@@ -266,6 +266,67 @@ class DagGraphTests(InkloopTestCase):
         self.assertIn("（1 个设计）", detached_line)
         self.assertNotIn("→ N-15", detached_line)
 
+        # 5. Cross-requirement transitive dependency A -> X -> B suppresses fake parallel label;
+        # removing X -> B restores true parallel fork label.
+        self.assertEqual(self.cli("requirement", "跨需求传递依赖 R"), "N-16")
+        self.assertEqual(self.cli("stage", "N-16", "design", "--parent", "N-16", "--title", "设计 A"), "N-17")
+        self.assertEqual(self.cli("stage", "N-16", "design", "--parent", "N-16", "--title", "设计 B"), "N-18")
+        self.cli("bind", "N-16")
+        self.assertEqual(self.cli("requirement", "中间需求 S"), "N-19")
+        self.assertEqual(self.cli("stage", "N-19", "design", "--parent", "N-19", "--title", "中转设计 X"), "N-20")
+        self.cli("bind", "N-19")
+        self.cli("edge", "add", "N-17", "N-20", "--relation", "depends")
+        self.cli("edge", "add", "N-20", "N-18", "--relation", "depends")
+        cross_show = self.cli("show")
+        cross_line = next(line for line in cross_show.splitlines() if "N-16" in line)
+        self.assertIn("2 个设计", cross_line)
+        self.assertNotIn("2 个设计（并行）", cross_line)
+
+        self.cli("edge", "remove", "N-20", "N-18")
+        unlinked_show = self.cli("show")
+        unlinked_line = next(line for line in unlinked_show.splitlines() if "N-16" in line)
+        self.assertIn("2 个设计（并行）", unlinked_line)
+
+    def test_format_brief_text_skips_reachability_on_large_single_design_chain(self):
+        import tracemalloc
+        from inkloop.cli import TaskFormatter
+        from inkloop.domain import EdgeRelation, Node, NodeEdge, NodeKind, NodeStatus, TaskSnapshot
+
+        nodes = [
+            Node(id="N-01", title="大需求", body="", status=NodeStatus.ACTIVE, kind=NodeKind.REQUEST, requirement_id="N-01", bound=True),
+            Node(id="N-02", title="唯一设计", body="", status=NodeStatus.DONE, kind=NodeKind.DESIGN, requirement_id="N-01", bound=True, parent_id="N-01", parents=["N-01"]),
+        ]
+        edges = [NodeEdge(from_id="N-01", to_id="N-02", relation=EdgeRelation.FLOW)]
+        prev = "N-02"
+        for i in range(3, 1501):
+            nid = f"N-{i:04d}"
+            nodes.append(
+                Node(
+                    id=nid,
+                    title=f"串行实现 {i}",
+                    body="",
+                    status=NodeStatus.ACTIVE,
+                    kind=NodeKind.IMPLEMENTATION,
+                    requirement_id="N-01",
+                    bound=True,
+                    parent_id=prev,
+                    parents=[prev],
+                )
+            )
+            edges.append(NodeEdge(from_id=prev, to_id=nid, relation=EdgeRelation.FLOW))
+            prev = nid
+        snap = TaskSnapshot(title="性能测试", goal="", nodes=nodes, edges=edges)
+        fmt = TaskFormatter()
+        tracemalloc.start()
+        try:
+            text = fmt.format_brief_text(snap)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIn("1 个设计 · 1498 个实现", text)
+        # Should stay well below 5 MiB (previously ~66 MiB from O(N^2) descendant sets).
+        self.assertLess(peak, 5 * 1024 * 1024)
+
 
 if __name__ == "__main__":
     import unittest

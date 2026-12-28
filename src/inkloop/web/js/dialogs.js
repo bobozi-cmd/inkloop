@@ -1231,7 +1231,7 @@ export class DialogManager {
     this._deleting = { type: "comment", item, projectId: this.store.loadedProjectId, dbId: this.store.loadedDbId || "" };
     $("#deleteTitle").textContent = "删除这条评论？";
     $("#deleteText").textContent =
-      item.id + " 和它的所有回复都会从任务中移除。需要恢复时可运行 ./inkloop restore " + item.id + "。";
+      item.id + " 和它的所有回复都会从任务中移除。需要恢复时可运行 inkloop restore " + item.id + "。";
     this.confirmDelete.showModal();
   }
 
@@ -1245,12 +1245,12 @@ export class DialogManager {
       ? node.id +
         " 以及下游节点 " +
         downstream.map(n => n.id).join("、") +
-        " 和它们的评论都会从任务中移除。需要恢复时请先运行 ./inkloop restore " +
+        " 和它们的评论都会从任务中移除。需要恢复时请先运行 inkloop restore " +
         node.id +
         "，再按需分别恢复 " +
         downstream.map(n => n.id).join("、") +
         "。"
-      : node.id + "（" + node.title + "）及其评论都会从任务中移除。需要恢复时可运行 ./inkloop restore " + node.id + "。";
+      : node.id + "（" + node.title + "）及其评论都会从任务中移除。需要恢复时可运行 inkloop restore " + node.id + "。";
     this.confirmDelete.showModal();
   }
 

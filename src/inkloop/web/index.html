@@ -301,20 +301,20 @@
 </dialog>
 <dialog id="help"><div class="row"><h2>CLI 指南</h2><button id="close" aria-label="关闭">×</button></div>
 <p id="helpLead">在项目目录运行。评论保存在本机，AI 需主动读取任务。</p>
-<label>登记 / 查看 / 移除可切换项目（单入口 serve 自动生效）</label><code>./inkloop project add /path/to/project &amp;&amp; ./inkloop project list</code>
-<label>新建独立需求节点</label><code>./inkloop requirement "需求标题" --body "需求说明"</code>
-<label>为需求或任务节点添加并行设计/实现（支持多父汇聚）</label><code>./inkloop stage N-05 design --parent N-05 --title "方案 B"</code>
-<label>增删跨需求/多父有向边（自动环检测）</label><code>./inkloop edge add N-01 N-05 --relation depends</code>
-<label>将已有设计的需求纳入/移出当前任务</label><code>./inkloop bind N-05</code>
-<label>否决需求或当前设计（可重开）</label><code>./inkloop reject N-05 --reason "原因"</code>
-<label>登记全局信息（常用分类：设计/规范/资料，支持自定义）</label><code>./inkloop global add docs/architecture/inkloop-er-diagram.svg --title "ER 图" --category 设计</code>
-<label>标记全局信息待更新 / 同步新版本</label><code>./inkloop global sync A-15 --location docs/architecture/n25-er.svg --node N-25</code>
-<label>节点产物关联与沉淀为全局</label><code>./inkloop artifact add N-01 docs/design.md</code>
-<label>一次性安装用户级 Inkloop Skill（默认 ~/.agents/skills，不改项目指令文件）</label><code>./inkloop skill install</code>
-<label>助手接手：查看精简工作视图与全部待回复原文</label><code>./inkloop show --brief --json</code>
-<label>查看单条需求链的完整正文、讨论与产物</label><code>./inkloop show N-01 --json</code>
-<label>查看完整历史快照（兼容已有脚本）</label><code>./inkloop show --json</code>
-<label>回复一条评论（替换为实际编号）</label><code>./inkloop reply C-01 "已按意见修改"</code>
+<label>登记 / 查看 / 移除可切换项目（单入口 serve 自动生效）</label><code>inkloop project add /path/to/project &amp;&amp; inkloop project list</code>
+<label>新建独立需求节点</label><code>inkloop requirement "需求标题" --body "需求说明"</code>
+<label>为需求或任务节点添加并行设计/实现（支持多父汇聚）</label><code>inkloop stage N-05 design --parent N-05 --title "方案 B"</code>
+<label>增删跨需求/多父有向边（自动环检测）</label><code>inkloop edge add N-01 N-05 --relation depends</code>
+<label>将已有设计的需求纳入/移出当前任务</label><code>inkloop bind N-05</code>
+<label>否决需求或当前设计（可重开）</label><code>inkloop reject N-05 --reason "原因"</code>
+<label>登记全局信息（常用分类：设计/规范/资料，支持自定义）</label><code>inkloop global add docs/architecture/inkloop-er-diagram.svg --title "ER 图" --category 设计</code>
+<label>标记全局信息待更新 / 同步新版本</label><code>inkloop global sync A-15 --location docs/architecture/n25-er.svg --node N-25</code>
+<label>节点产物关联与沉淀为全局</label><code>inkloop artifact add N-01 docs/design.md</code>
+<label>重新安装或更新用户级 Inkloop Skill（默认 ~/.agents/skills，不改项目指令文件）</label><code>inkloop skill install</code>
+<label>助手接手：查看精简工作视图与全部待回复原文</label><code>inkloop show --brief --json</code>
+<label>查看单条需求链的完整正文、讨论与产物</label><code>inkloop show N-01 --json</code>
+<label>查看完整历史快照（兼容已有脚本）</label><code>inkloop show --json</code>
+<label>回复一条评论（替换为实际编号）</label><code>inkloop reply C-01 "已按意见修改"</code>
 <label>更新节点状态</label><code id="example"></code>
 </dialog>
 </body></html>

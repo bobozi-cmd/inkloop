@@ -686,6 +686,6 @@ export class NodePanelView {
     $("#empty p").textContent = this.store.resolvedTab
       ? "标记为已解决的讨论会保留在这里。"
       : "AI 下次读取任务时，会看到你在这里的留言。";
-    $("#example").textContent = "./inkloop update " + current.id + " --status done";
+    $("#example").textContent = "inkloop update " + current.id + " --status done";
   }
 }

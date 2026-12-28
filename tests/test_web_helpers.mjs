@@ -974,26 +974,53 @@ test("parseLocationState distinguishes omitted project param from empty, whitesp
   }
 });
 
-test("TaskStore isolates formDrafts and commentEditDrafts per project across switches", () => {
+test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision per project across switches", () => {
   const store = new TaskStore({ projectId: "proj-b", selectedId: "N-01" });
-  store.saveFormDraft("node:create", { title: "未提交标题", body: "未提交正文" }, "proj-b");
-  store.saveCommentEditDraft("C-01", "未保存评论修改", "proj-b", "N-01");
+  store.saveFormDraft(
+    "node:edit:N-01",
+    {
+      title: "旧标题",
+      body: "我的正文草稿",
+      status: "todo",
+      baseRevision: 0,
+      baseTitle: "旧标题",
+      baseBody: "旧正文",
+      baseStatus: "todo",
+      dirtyTitle: false,
+      dirtyBody: true,
+      dirtyStatus: false,
+    },
+    "proj-b"
+  );
+  store.saveCommentEditDraft("C-01", "未保存评论修改", "proj-b", "N-01", 0);
 
   store.switchProject("proj-a");
-  assert.equal(store.getFormDraft("node:create"), null);
+  assert.equal(store.getFormDraft("node:edit:N-01"), null);
   assert.equal(store.getPendingCommentEdit("proj-a", "N-01"), null);
 
   store.switchProject("proj-b");
-  assert.deepEqual(store.getFormDraft("node:create"), { title: "未提交标题", body: "未提交正文" });
+  assert.deepEqual(store.getFormDraft("node:edit:N-01"), {
+    title: "旧标题",
+    body: "我的正文草稿",
+    status: "todo",
+    baseRevision: 0,
+    baseTitle: "旧标题",
+    baseBody: "旧正文",
+    baseStatus: "todo",
+    dirtyTitle: false,
+    dirtyBody: true,
+    dirtyStatus: false,
+  });
   assert.deepEqual(store.getPendingCommentEdit("proj-b", "N-01"), {
     commentId: "C-01",
     body: "未保存评论修改",
     nodeId: "N-01",
     projectId: "proj-b",
+    baseRevision: 0,
   });
 
-  store.clearFormDraft("node:create", "proj-b");
+  store.clearFormDraft("node:edit:N-01", "proj-b");
   store.clearCommentEditDraft("C-01", "proj-b");
-  assert.equal(store.getFormDraft("node:create", "proj-b"), null);
+  assert.equal(store.getFormDraft("node:edit:N-01", "proj-b"), null);
   assert.equal(store.getPendingCommentEdit("proj-b", "N-01"), null);
 });

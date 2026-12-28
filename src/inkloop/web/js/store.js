@@ -327,9 +327,17 @@ export class TaskStore {
     if (key) this.formDrafts.delete(key);
   }
 
-  saveCommentEditDraft(commentId, body, projectId = this.projectId, nodeId = this.selectedId) {
+  saveCommentEditDraft(commentId, body, projectId = this.projectId, nodeId = this.selectedId, baseRevision = null) {
     const key = this._draftKey(commentId, projectId);
-    if (key) this.commentEditDrafts.set(key, { commentId, body, nodeId: nodeId || "", projectId: projectId || "" });
+    if (key) {
+      this.commentEditDrafts.set(key, {
+        commentId,
+        body,
+        nodeId: nodeId || "",
+        projectId: projectId || "",
+        baseRevision: typeof baseRevision === "number" ? baseRevision : null,
+      });
+    }
   }
 
   getCommentEditDraft(commentId, projectId = this.projectId) {

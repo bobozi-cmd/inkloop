@@ -82,7 +82,33 @@ export class DialogManager {
     const title = $("#nodeTitle").value;
     const body = this.nodeBody.value;
     const status = $("#nodeStatus").value;
-    if (title || body) {
+    if (mode.type === "edit") {
+      const baseTitle = mode.baseTitle ?? mode.node?.title ?? "";
+      const baseBody = mode.baseBody ?? mode.node?.body ?? "";
+      const baseStatus = mode.baseStatus ?? (mode.node?.status === "rejected" ? "todo" : mode.node?.status ?? "todo");
+      const baseRevision = typeof mode.baseRevision === "number" ? mode.baseRevision : mode.node?.revision ?? null;
+      const dirtyTitle = Boolean(mode.dirtyTitle || title !== baseTitle);
+      const dirtyBody = Boolean(mode.dirtyBody || body !== baseBody);
+      const dirtyStatus = Boolean(mode.dirtyStatus || status !== baseStatus);
+      if (dirtyTitle || dirtyBody || dirtyStatus) {
+        this.store.saveFormDraft(
+          key,
+          {
+            title,
+            body,
+            status,
+            baseRevision,
+            baseTitle,
+            baseBody,
+            baseStatus,
+            dirtyTitle,
+            dirtyBody,
+            dirtyStatus,
+          },
+          mode.projectId || this.store.projectId
+        );
+      }
+    } else if (title || body) {
       this.store.saveFormDraft(key, { title, body, status }, mode.projectId || this.store.projectId);
     }
   }
@@ -187,22 +213,62 @@ export class DialogManager {
 
   openNode(mode) {
     if (!this.store.isProjectReady() || this.store.saving || !this.actions.leaveEditor()) return;
-    this._nodeMode = { ...mode, projectId: this.store.loadedProjectId };
+    const ownerProjectId = this.store.loadedProjectId;
+    const baseMode = { ...mode, projectId: ownerProjectId };
+    const draft = this.store.getFormDraft(this._nodeDraftKey(baseMode), ownerProjectId);
+    if (mode.type === "edit") {
+      const node = mode.node;
+      const baseRevision = typeof draft?.baseRevision === "number" ? draft.baseRevision : node.revision;
+      const hasConflict = Boolean(draft && baseRevision !== node.revision);
+      const baseTitle = draft?.baseTitle ?? node.title;
+      const baseBody = draft?.baseBody ?? node.body;
+      const baseStatus = draft?.baseStatus ?? (node.status === "rejected" ? "todo" : node.status);
+      this._nodeMode = {
+        ...baseMode,
+        baseRevision,
+        baseTitle,
+        baseBody,
+        baseStatus,
+        dirtyTitle: Boolean(draft?.dirtyTitle),
+        dirtyBody: Boolean(draft?.dirtyBody),
+        dirtyStatus: Boolean(draft?.dirtyStatus),
+        hasConflict,
+      };
+    } else {
+      this._nodeMode = baseMode;
+    }
     this._setNodeExpanded(false);
     this._setNodePreviewMode(false);
     const preview = $("#flowPreview");
     preview.replaceChildren();
-    const draft = this.store.getFormDraft(this._nodeDraftKey(this._nodeMode), this._nodeMode.projectId);
     if (mode.type === "edit") {
       const node = mode.node;
+      const latestStatus = node.status === "rejected" ? "todo" : node.status;
       $("#nodeHeading").textContent = "编辑" + (KIND_LABELS[node.kind] || "节点");
-      preview.hidden = true;
-      $("#nodeTitle").value = draft ? draft.title : node.title;
-      this.nodeBody.value = draft ? draft.body : node.body;
+      if (this._nodeMode.hasConflict) {
+        preview.hidden = false;
+        const statusLabels = { todo: "待开始", active: "进行中", blocked: "受阻", done: "已完成", rejected: "已否决" };
+        const diffSummary = [
+          `最新版本 v${node.revision}`,
+          `标题「${node.title}」`,
+          `状态「${statusLabels[node.status] || node.status}」`,
+        ].join(" · ");
+        preview.append(
+          el(
+            "div",
+            "warning",
+            `节点已被其他操作更新（v${this._nodeMode.baseRevision} → v${node.revision}）：${diffSummary}。未改动字段已对齐最新版，已保留你的草稿；直接保存将被拒绝以防覆盖他人更新。`
+          )
+        );
+      } else {
+        preview.hidden = true;
+      }
+      $("#nodeTitle").value = draft ? (draft.dirtyTitle ? draft.title : node.title) : node.title;
+      this.nodeBody.value = draft ? (draft.dirtyBody ? draft.body : node.body) : node.body;
       this.nodeBody.maxLength = Math.max(8000, this.nodeBody.value.length);
       this.nodeBody.placeholder = STAGE_HINTS[node.kind] || "描述使用场景、目标或验收条件（支持 Markdown）…";
       $("#nodeState").hidden = node.status === "rejected";
-      $("#nodeStatus").value = node.status === "rejected" ? "todo" : (draft?.status || node.status);
+      $("#nodeStatus").value = draft ? (draft.dirtyStatus ? draft.status : latestStatus) : latestStatus;
       $("#submitNode").textContent = "保存修改";
     } else {
       $("#nodeHeading").textContent = "新建需求";
@@ -215,7 +281,7 @@ export class DialogManager {
       $("#nodeState").hidden = true;
       $("#submitNode").textContent = "创建需求";
     }
-    $("#submitNode").disabled = false;
+    $("#submitNode").disabled = this.store.saving || !this.store.isProjectReady(ownerProjectId);
     $("#formError").textContent = "";
     this.nodeDialog.showModal();
   }
@@ -225,6 +291,7 @@ export class DialogManager {
     this._artifactTarget = target;
     this._artifactProjectId = this.store.loadedProjectId;
     this.artifactInput.value = $("#artifactError").textContent = "";
+    for (const ctrl of this.artifactDialog.querySelectorAll("button,input")) ctrl.disabled = false;
     this.artifactDialog.showModal();
     this.renderArtifacts();
   }
@@ -445,6 +512,7 @@ export class DialogManager {
     }
 
     this._renderCategoryPresets();
+    $("#submitGlobal").disabled = this.store.saving || !this.store.isProjectReady(ownerProjectId);
     this.globalDialog.showModal();
     if (isSync) {
       $("#globalNote").focus();
@@ -521,6 +589,7 @@ export class DialogManager {
     $("#staleText").textContent = `「${item.title || item.location}」将显示待更新提醒，便于后续迭代同步文档或重画图表。`;
     $("#staleReason").value = item.stale_reason || "";
     $("#staleError").textContent = "";
+    $("#confirmStale").disabled = this.store.saving || !this.store.isProjectReady(ownerProjectId);
     this.staleDialog.showModal();
     $("#staleReason").focus();
   }
@@ -632,6 +701,7 @@ export class DialogManager {
     }
     $("#rejectReason").value = "";
     $("#rejectError").textContent = "";
+    $("#confirmReject").disabled = this.store.saving || !this.store.isProjectReady(this._rejectingProjectId);
     this.rejectDialog.showModal();
   }
 
@@ -873,8 +943,12 @@ export class DialogManager {
         e.preventDefault();
         return;
       }
-      if (this._nodeMode && !this.store.isProjectReady(this._nodeMode.projectId)) {
-        this._stashNodeDraft(this._nodeMode);
+      if (this._nodeMode) {
+        if (this.store.isProjectReady(this._nodeMode.projectId)) {
+          this.store.clearFormDraft(this._nodeDraftKey(this._nodeMode), this._nodeMode.projectId);
+        } else {
+          this._stashNodeDraft(this._nodeMode);
+        }
       }
     };
     shortcuts(this.nodeBody, $("#nodeForm"));
@@ -896,7 +970,9 @@ export class DialogManager {
       if (this._nodeMode.type === "edit") {
         url = "/api/nodes/update";
         const status = this._nodeMode.node.status === "rejected" ? "rejected" : $("#nodeStatus").value;
-        Object.assign(values, { id: this._nodeMode.node.id, revision: this._nodeMode.node.revision, status });
+        const submitRevision =
+          typeof this._nodeMode.baseRevision === "number" ? this._nodeMode.baseRevision : this._nodeMode.node.revision;
+        Object.assign(values, { id: this._nodeMode.node.id, revision: submitRevision, status });
       }
       const form = e.currentTarget;
       const mode = this._nodeMode;

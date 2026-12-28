@@ -590,12 +590,12 @@ export class TextEditorDialog {
 
   _bindEvents() {
     this.areaEl.oninput = () => {
-      this.submitBtn.disabled = !this.areaEl.value.trim();
+      this._syncSubmitButton();
     };
     this.areaEl.onkeydown = e => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
-        if (this._session?.onSubmit && this.areaEl.value.trim()) this.submitBtn.click();
+        if (this._session?.onSubmit && !this.submitBtn.disabled) this.submitBtn.click();
         else this.applyBtn.click();
       }
     };
@@ -603,23 +603,80 @@ export class TextEditorDialog {
     this.previewTab.onclick = () => this.setPreviewMode(true);
     this.applyBtn.onclick = () => {
       const val = this.areaEl.value;
-      const fn = this._session?.onApply;
+      const session = this._session;
       this.dialog.close();
-      if (fn) fn(val);
+      if (!session) return;
+      if (!this._isTargetActive(session)) {
+        if (session.onSuspend) session.onSuspend(val);
+        return;
+      }
+      if (session.onApply) session.onApply(val);
     };
     this.submitBtn.onclick = () => {
       const val = this.areaEl.value;
-      if (!val.trim() || !this.store.isProjectReady()) return;
-      const fn = this._session?.onSubmit;
+      const session = this._session;
+      if (!val.trim() || !session) return;
+      if (!this._isTargetActive(session) || !this.store.isProjectReady(session.projectId)) {
+        if (session.onSuspend) session.onSuspend(val);
+        if (!this._isTargetActive(session)) this.dialog.close();
+        return;
+      }
       this.dialog.close();
-      if (fn) fn(val);
+      if (session.onSubmit) session.onSubmit(val);
     };
-    this.cancelBtn.onclick = () => this.dialog.close();
+    this.cancelBtn.onclick = () => {
+      const session = this._session;
+      if (session && (!this._isTargetActive(session) || !this.store.isProjectReady(session.projectId))) {
+        if (session.onSuspend) session.onSuspend(this.areaEl.value);
+      }
+      this.dialog.close();
+    };
+    this.dialog.oncancel = () => {
+      const session = this._session;
+      if (session && (!this._isTargetActive(session) || !this.store.isProjectReady(session.projectId))) {
+        if (session.onSuspend) session.onSuspend(this.areaEl.value);
+      }
+    };
     this.fullscreenBtn.onclick = () =>
       setDialogFullscreen(this.dialog, this.fullscreenBtn, !this.dialog.classList.contains("fullscreen"));
     this.dialog.onclose = () => {
       this._session = null;
     };
+  }
+
+  _isTargetActive(session = this._session) {
+    if (!session) return false;
+    if (session.projectId && this.store.projectId !== session.projectId) return false;
+    if (session.nodeId && this.store.selectedId !== session.nodeId) return false;
+    return true;
+  }
+
+  _syncSubmitButton() {
+    const session = this._session;
+    const ready =
+      Boolean(session?.onSubmit) &&
+      Boolean(this.areaEl.value.trim()) &&
+      !this.store.saving &&
+      this._isTargetActive(session) &&
+      this.store.isProjectReady(session.projectId);
+    this.submitBtn.disabled = !ready;
+  }
+
+  suspendForProjectUnavailable() {
+    if (!this.dialog.open || !this._session) return;
+    if (this._session.onSuspend) this._session.onSuspend(this.areaEl.value);
+    this.submitBtn.disabled = true;
+  }
+
+  syncProjectAvailability() {
+    if (!this.dialog.open || !this._session) return;
+    this._syncSubmitButton();
+  }
+
+  closeForProjectSwitch() {
+    if (!this.dialog.open) return;
+    if (this._session?.onSuspend) this._session.onSuspend(this.areaEl.value);
+    this.dialog.close();
   }
 
   setPreviewMode(preview) {
@@ -641,8 +698,28 @@ export class TextEditorDialog {
     }
   }
 
-  open({ title, value = "", placeholder = "", maxLength = 8000, submitLabel = "", onApply, onSubmit }) {
-    this._session = { onApply, onSubmit };
+  open({
+    title,
+    value = "",
+    placeholder = "",
+    maxLength = 8000,
+    submitLabel = "",
+    projectId = "",
+    nodeId = "",
+    commentId = "",
+    onApply,
+    onSubmit,
+    onSuspend = null,
+  }) {
+    const ownerProjectId = projectId || this.store.loadedProjectId || this.store.projectId;
+    this._session = {
+      projectId: ownerProjectId,
+      nodeId: nodeId || "",
+      commentId: commentId || "",
+      onApply,
+      onSubmit,
+      onSuspend,
+    };
     setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
     this.headingEl.textContent = title || "放大编辑";
     this.areaEl.value = value;
@@ -650,7 +727,7 @@ export class TextEditorDialog {
     this.areaEl.maxLength = maxLength;
     this.submitBtn.hidden = !onSubmit;
     if (submitLabel) this.submitBtn.textContent = submitLabel;
-    this.submitBtn.disabled = !value.trim();
+    this._syncSubmitButton();
     this.setPreviewMode(false);
     this.dialog.showModal();
     this.areaEl.focus();

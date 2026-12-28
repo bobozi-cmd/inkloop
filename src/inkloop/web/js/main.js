@@ -115,7 +115,7 @@ export class InkloopApp {
       textEditor: this.textEditor,
       actions: {
         load: () => this.load(),
-        changeComment: (item, action, body) => this.changeComment(item, action, body),
+        changeComment: (item, action, body, projectId) => this.changeComment(item, action, body, projectId),
         toggleBind: (node, bind) => this.toggleBind(node, bind),
         reopenNode: node => this.reopenNode(node),
         openReject: node => this.dialogs.openReject(node),
@@ -430,6 +430,7 @@ export class InkloopApp {
     }
     this.store.loading = null;
     this.panel.suspendActiveEditor();
+    this.textEditor.closeForProjectSwitch();
     this.viewer.close();
     this.dialogs.closeAllForProjectSwitch({ preserveDrafts: true });
     this.store.switchProject("", { currentDraft: this.composerField.value, view: this.store.activeView });
@@ -453,11 +454,13 @@ export class InkloopApp {
       return false;
     }
     if (allowSwitchFromUnavailable) {
+      this.textEditor.closeForProjectSwitch();
       this.panel.suspendActiveEditor();
     }
     this._invalidProjectLink = false;
     this.setProjectMenuOpen(false);
     this.poolView.setMenuOpen(false);
+    this.textEditor.closeForProjectSwitch();
     this.viewer.close();
     this.dialogs.closeAllForProjectSwitch({ preserveDrafts: allowSwitchFromUnavailable });
 
@@ -545,6 +548,7 @@ export class InkloopApp {
           if (this.store.selectedId && this.composerField.value) {
             this.store.saveDraft(this.store.selectedId, this.composerField.value, this.store.projectId);
           }
+          this.textEditor.suspendForProjectUnavailable();
           this.panel.suspendActiveEditor();
           this.store.projectError = err.message || "该项目不存在或已不可用";
           this.store.task = null;
@@ -588,6 +592,7 @@ export class InkloopApp {
       const renderErrorMsg = "界面渲染失败，下一次刷新将自动重试。";
       this.store.setTask(next);
       this.dialogs.syncProjectAvailability();
+      this.textEditor.syncProjectAvailability();
       try {
         this.render();
         this.store.commitSnapshot(raw);
@@ -1001,22 +1006,42 @@ export class InkloopApp {
     this.composerField.oninput = () => this.panel.syncComposer();
     shortcuts(this.composerField, $("#composer"));
     $("#expandComposer").onclick = () => {
-      if (this.store.saving || this.store.isEditing || !this.store.selectedId) return;
+      if (!this.store.isProjectReady() || this.store.saving || this.store.isEditing || !this.store.selectedId) return;
+      const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
+      const ownerNodeId = this.store.selectedId;
       this.textEditor.open({
-        title: "发表评论 · " + this.store.selectedId,
+        title: "发表评论 · " + ownerNodeId,
         value: this.composerField.value,
         placeholder: "写下你的评论（支持 Markdown 语法）…",
         maxLength: 8000,
         submitLabel: "发送评论",
+        projectId: ownerProjectId,
+        nodeId: ownerNodeId,
+        onSuspend: val => {
+          if (this.store.projectId === ownerProjectId && this.store.selectedId === ownerNodeId) {
+            this.composerField.value = val;
+          }
+          this.store.saveDraft(ownerNodeId, val, ownerProjectId);
+        },
         onApply: val => {
+          if (this.store.projectId !== ownerProjectId || this.store.selectedId !== ownerNodeId) {
+            this.store.saveDraft(ownerNodeId, val, ownerProjectId);
+            return;
+          }
           this.composerField.value = val;
           this.panel.syncComposer();
           this.composerField.focus();
         },
         onSubmit: val => {
+          if (!this.store.isProjectReady(ownerProjectId) || this.store.selectedId !== ownerNodeId) {
+            this.store.saveDraft(ownerNodeId, val, ownerProjectId);
+            return;
+          }
           this.composerField.value = val;
           this.panel.syncComposer();
-          if (!this.store.saving && !this.store.isEditing && val.trim()) this.changeComment(null, "", val);
+          if (!this.store.saving && !this.store.isEditing && val.trim()) {
+            this.changeComment(null, "", val, ownerProjectId);
+          }
         },
       });
     };

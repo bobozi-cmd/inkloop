@@ -69,9 +69,13 @@ export class NodePanelView {
 
   leaveEditor() {
     if (!this._activeEditor) return true;
-    if (this._activeEditor.area.value !== this._activeEditor.item.body && !confirm("放弃未保存的评论修改？")) {
+    const changed =
+      this._activeEditor.area.value !== this._activeEditor.item.body ||
+      Boolean(this._activeEditor.hasConflict);
+    if (changed && !confirm("放弃未保存的评论修改？")) {
       return false;
     }
+    this.store.clearCommentEditDraft(this._activeEditor.item.id, this._activeEditor.projectId);
     this._activeEditor.close();
     return true;
   }
@@ -82,8 +86,8 @@ export class NodePanelView {
 
   suspendActiveEditor() {
     if (!this._activeEditor) return false;
-    const { item, area } = this._activeEditor;
-    this.store.saveCommentEditDraft(item.id, area.value, this.store.projectId, this.store.selectedId);
+    const { item, area, projectId, nodeId, baseRevision } = this._activeEditor;
+    this.store.saveCommentEditDraft(item.id, area.value, projectId, nodeId, baseRevision);
     this._activeEditor.close();
     return true;
   }
@@ -270,7 +274,13 @@ export class NodePanelView {
     return button;
   }
 
-  _startInlineEdit(item, textEl, opsEl, initialBody = null) {
+  _startInlineEdit(item, textEl, opsEl, { initialBody = null, baseRevision = null } = {}) {
+    const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
+    const ownerNodeId = this.store.selectedId;
+    const effectiveRevision = typeof baseRevision === "number" ? baseRevision : item.revision;
+    const hasConflict = effectiveRevision !== item.revision;
+    const submitItem = { ...item, revision: effectiveRevision };
+
     const form = el("form", "editor");
     const area = el("textarea");
     const buttons = el("div", "buttons");
@@ -288,17 +298,53 @@ export class NodePanelView {
         placeholder: "支持 Markdown 语法…",
         maxLength: 8000,
         submitLabel: "保存修改",
-        onApply(val) {
-          area.value = val;
-          save.disabled = !area.value.trim();
-          area.focus();
+        projectId: ownerProjectId,
+        nodeId: ownerNodeId,
+        commentId: item.id,
+        onSuspend: val => {
+          if (this._activeEditor?.item.id === item.id) {
+            this._activeEditor.area.value = val;
+          } else {
+            area.value = val;
+          }
+          this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision);
+        },
+        onApply: val => {
+          if (
+            this.store.projectId !== ownerProjectId ||
+            !this._activeEditor ||
+            this._activeEditor.item.id !== item.id
+          ) {
+            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision);
+            return;
+          }
+          const activeArea = this._activeEditor.area;
+          activeArea.value = val;
+          activeArea.dispatchEvent(new Event("input"));
+          activeArea.focus();
         },
         onSubmit: async val => {
-          area.value = val;
-          if (!this.store.saving && area.value.trim()) {
-            save.disabled = cancel.disabled = area.readOnly = true;
-            await this.actions.changeComment(item, "edit", area.value);
-            save.disabled = cancel.disabled = area.readOnly = false;
+          if (
+            !this.store.isProjectReady(ownerProjectId) ||
+            !this._activeEditor ||
+            this._activeEditor.item.id !== item.id
+          ) {
+            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision);
+            return;
+          }
+          const activeArea = this._activeEditor.area;
+          activeArea.value = val;
+          activeArea.dispatchEvent(new Event("input"));
+          if (!this.store.saving && val.trim()) {
+            const activeSave = activeArea.closest("form")?.querySelector("button.primary");
+            const activeCancel = activeArea.closest("form")?.querySelector("button:not(.primary):not(.ghost)");
+            if (activeSave) activeSave.disabled = true;
+            if (activeCancel) activeCancel.disabled = true;
+            activeArea.readOnly = true;
+            await this.actions.changeComment(submitItem, "edit", val, ownerProjectId);
+            if (activeSave) activeSave.disabled = !activeArea.value.trim() || !this.store.isProjectReady(ownerProjectId);
+            if (activeCancel) activeCancel.disabled = false;
+            activeArea.readOnly = false;
           }
         },
       });
@@ -306,15 +352,28 @@ export class NodePanelView {
     const cancel = el("button", "", "取消");
     const save = el("button", "primary", "保存");
     cancel.type = "button";
-    save.disabled = !area.value.trim() || !this.store.isProjectReady();
+    save.disabled = !area.value.trim() || !this.store.isProjectReady(ownerProjectId);
     buttons.append(expand, cancel, save);
+    if (hasConflict) {
+      const notice = el(
+        "div",
+        "warning",
+        `评论已更新（版本 ${effectiveRevision} → ${item.revision}），上方为当前最新正文；下方保留你的草稿，直接保存将被拒绝以防覆盖他人更新。`
+      );
+      notice.setAttribute("role", "alert");
+      form.append(notice);
+    }
     form.append(area, buttons);
-    textEl.hidden = opsEl.hidden = true;
+    textEl.hidden = !hasConflict;
+    opsEl.hidden = true;
     textEl.after(form);
-    const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
     this._activeEditor = {
       area,
       item,
+      projectId: ownerProjectId,
+      nodeId: ownerNodeId,
+      baseRevision: effectiveRevision,
+      hasConflict,
       close: () => {
         form.remove();
         textEl.hidden = opsEl.hidden = false;
@@ -334,14 +393,14 @@ export class NodePanelView {
       e.preventDefault();
       if (this.store.saving || !area.value.trim()) return;
       save.disabled = cancel.disabled = area.readOnly = true;
-      await this.actions.changeComment(item, "edit", area.value, ownerProjectId);
+      await this.actions.changeComment(submitItem, "edit", area.value, ownerProjectId);
       save.disabled = cancel.disabled = area.readOnly = false;
     };
     shortcuts(area, form);
     area.focus();
     area.setSelectionRange(area.value.length, area.value.length);
     area.oninput = () => {
-      save.disabled = !area.value.trim() || !this.store.isProjectReady();
+      save.disabled = !area.value.trim() || !this.store.isProjectReady(ownerProjectId);
     };
   }
 
@@ -507,7 +566,10 @@ export class NodePanelView {
           const textEl = threadEl?.querySelector(":scope > .commentBody");
           const opsEl = threadEl?.querySelector(":scope > .by > .ops");
           if (textEl && opsEl) {
-            this._startInlineEdit(targetComment, textEl, opsEl, pendingEdit.body);
+            this._startInlineEdit(targetComment, textEl, opsEl, {
+              initialBody: pendingEdit.body,
+              baseRevision: pendingEdit.baseRevision,
+            });
           }
         }
       }

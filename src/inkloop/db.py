@@ -1,13 +1,21 @@
 """SQLite database management, schema creation, and automatic migrations."""
 from contextlib import closing, contextmanager
+import contextvars
 from pathlib import Path
+import secrets
 import sqlite3
+from typing import Optional
 
-from .domain import ValidationError, clean_text
+from .domain import ConflictError, ValidationError, clean_text
+
+_EXPECTED_INSTANCE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "inkloop_expected_instance_id", default=None
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS task (
-  id INTEGER PRIMARY KEY CHECK(id=1), title TEXT NOT NULL, goal TEXT NOT NULL
+  id INTEGER PRIMARY KEY CHECK(id=1), title TEXT NOT NULL, goal TEXT NOT NULL,
+  instance_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS node (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -57,7 +65,7 @@ CREATE TABLE IF NOT EXISTS node_edge (
 class Database:
     """Encapsulates SQLite connections, migrations, and transaction boundaries."""
 
-    SCHEMA_VERSION = 10
+    SCHEMA_VERSION = 11
 
     def __init__(self, path):
         self.path = Path(path)
@@ -233,6 +241,14 @@ class Database:
                                     "INSERT OR IGNORE INTO node_edge(from_id, to_id, relation) VALUES(?, ?, 'flow')",
                                     (parent_id, r["id"]),
                                 )
+                if version < 11:
+                    task_cols = {r[1] for r in conn.execute("PRAGMA table_info(task)")}
+                    if "instance_id" not in task_cols:
+                        conn.execute("ALTER TABLE task ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")
+                    conn.execute(
+                        "UPDATE task SET instance_id=? WHERE id=1 AND (instance_id IS NULL OR instance_id='')",
+                        (secrets.token_hex(16),),
+                    )
                 conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
         finally:
             conn.execute("PRAGMA legacy_alter_table=OFF")
@@ -244,8 +260,23 @@ class Database:
         with closing(self.connect()) as conn, conn:
             conn.executescript(SCHEMA)
             self.migrate(conn)
-            if not conn.execute("INSERT OR IGNORE INTO task VALUES (1,?,?)", (title, goal.strip())).rowcount:
+            instance_id = secrets.token_hex(16)
+            if not conn.execute(
+                "INSERT OR IGNORE INTO task(id, title, goal, instance_id) VALUES (1,?,?,?)",
+                (title, goal.strip(), instance_id),
+            ).rowcount:
                 raise ValidationError("当前目录已有任务，请运行 inkloop show")
+
+    @contextmanager
+    def expect_instance(self, expected_instance_id: Optional[str]):
+        if not expected_instance_id:
+            yield
+            return
+        token = _EXPECTED_INSTANCE_ID.set(expected_instance_id)
+        try:
+            yield
+        finally:
+            _EXPECTED_INSTANCE_ID.reset(token)
 
     @contextmanager
     def transaction(self, immediate: bool = True):
@@ -253,6 +284,15 @@ class Database:
         try:
             with conn:
                 conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                expected = _EXPECTED_INSTANCE_ID.get()
+                if expected:
+                    row = conn.execute("SELECT instance_id FROM task WHERE id=1").fetchone()
+                    actual = str(row["instance_id"] or "") if row else ""
+                    if actual != expected:
+                        raise ConflictError(
+                            "目标项目的任务库已被替换，已拒绝写入以防覆盖新库，请先复制草稿再刷新页面",
+                            code="project_db_changed",
+                        )
                 yield conn
         finally:
             conn.close()

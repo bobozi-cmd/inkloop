@@ -7,14 +7,15 @@ from urllib.parse import urlsplit
 
 
 class InkloopError(ValueError):
-    """Base domain error carrying an HTTP status code."""
+    """Base domain error carrying an HTTP status code and optional machine code."""
 
     status_code = 400
 
-    def __init__(self, message: str, status_code: Optional[int] = None):
+    def __init__(self, message: str, status_code: Optional[int] = None, code: Optional[str] = None):
         super().__init__(message)
         if status_code is not None:
             self.status_code = status_code
+        self.code = code
 
 
 class ValidationError(InkloopError):
@@ -41,6 +42,12 @@ class PayloadTooLargeError(InkloopError):
 
 class UnsupportedMediaError(InkloopError):
     status_code = 415
+
+
+class ServiceUnavailableError(InkloopError):
+    """Raised when a local resource (such as a locked SQLite database) is temporarily busy."""
+
+    status_code = 503
 
 
 class NodeStatus(str, Enum):
@@ -485,6 +492,7 @@ class TaskSnapshot:
     nodes: list = field(default_factory=list)
     edges: list = field(default_factory=list)
     pending: list = field(default_factory=list)
+    db_id: str = ""
 
     @property
     def stale_artifacts(self) -> list:

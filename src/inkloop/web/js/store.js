@@ -1,8 +1,63 @@
 export const STAGE_ORDER = ["node", "request", "design", "implementation"];
 export const ACTIVE_STATUS_ORDER = { blocked: 0, active: 1, todo: 2, done: 3, rejected: 4 };
 
+export function parseLocationState(search = "", hashRaw = "") {
+  const params = new URLSearchParams(search || "");
+  const projectValues = params.getAll("project");
+  const hasProjectParam = projectValues.length > 0;
+  const hash = String(hashRaw || "").replace(/^#/, "");
+  const view = hash === "global" ? "global" : hash === "pool" ? "pool" : "graph";
+  const selectedId = hash && hash !== "global" && hash !== "pool" ? hash : "";
+
+  if (!hasProjectParam) {
+    return {
+      projectId: "",
+      hasProjectParam: false,
+      invalidProjectLink: false,
+      invalidReason: "",
+      view,
+      selectedId,
+    };
+  }
+  if (projectValues.length > 1) {
+    return {
+      projectId: "",
+      hasProjectParam: true,
+      invalidProjectLink: true,
+      invalidReason: "链接中包含重复的 project 参数，请从顶栏选择有效项目。",
+      view,
+      selectedId,
+    };
+  }
+  const trimmed = projectValues[0].trim();
+  if (!trimmed) {
+    return {
+      projectId: "",
+      hasProjectParam: true,
+      invalidProjectLink: true,
+      invalidReason: "链接中的 project 参数为空，请从顶栏选择有效项目。",
+      view,
+      selectedId,
+    };
+  }
+  return {
+    projectId: trimmed,
+    hasProjectParam: true,
+    invalidProjectLink: false,
+    invalidReason: "",
+    view,
+    selectedId,
+  };
+}
+
 export class TaskStore {
-  constructor({ selectedId = "", collapsed = false } = {}) {
+  constructor({ selectedId = "", collapsed = false, projectId = "" } = {}) {
+    this.projectId = projectId || "";
+    this.loadedProjectId = "";
+    this.loadedDbId = "";
+    this.projects = [];
+    this.defaultProjectId = "";
+    this.projectError = "";
     this.task = null;
     this.selectedId = selectedId;
     this.previousRaw = null;
@@ -21,6 +76,8 @@ export class TaskStore {
     this.saving = false;
     this.isEditing = false;
     this.drafts = new Map();
+    this.formDrafts = new Map();
+    this.commentEditDrafts = new Map();
     this._listeners = new Set();
   }
 
@@ -125,7 +182,18 @@ export class TaskStore {
 
   setTask(nextTask) {
     this.task = nextTask;
+    this.loadedProjectId = nextTask?.project?.id || this.projectId || "";
+    this.loadedDbId = nextTask?.project?.db_id || "";
     this.notify("task");
+  }
+
+  isProjectReady(expectedProjectId = null) {
+    if (!this.task || this.projectError) return false;
+    if (this.projectId && this.loadedProjectId !== this.projectId) return false;
+    if (expectedProjectId != null && expectedProjectId !== "" && expectedProjectId !== this.loadedProjectId) {
+      return false;
+    }
+    return true;
   }
 
   commitSnapshot(rawText) {
@@ -220,21 +288,170 @@ export class TaskStore {
     return (this.task?.artifacts || []).filter(item => item.freshness === "stale").length;
   }
 
-  saveDraft(nodeId, value) {
-    if (nodeId) this.drafts.set(nodeId, value);
+  setProjects(listing) {
+    this.projects = Array.isArray(listing?.projects) ? listing.projects : [];
+    this.defaultProjectId = listing?.default_project_id || "";
+    this.notify("projects");
   }
 
-  getDraft(nodeId) {
-    return (nodeId && this.drafts.get(nodeId)) || "";
+  _draftKey(nodeId, projectId = this.projectId, dbId = "") {
+    if (!nodeId) return "";
+    const parts = [];
+    if (projectId) parts.push(projectId);
+    if (dbId) parts.push(dbId);
+    parts.push(nodeId);
+    return parts.join(":");
   }
 
-  clearDraft(nodeId) {
-    if (nodeId) this.drafts.delete(nodeId);
+  saveDraft(nodeId, value, projectId = this.projectId, dbId = this.loadedDbId) {
+    const key = this._draftKey(nodeId, projectId, dbId);
+    if (!key) return;
+    if (!value) {
+      this.drafts.delete(key);
+      return;
+    }
+    this.drafts.set(key, {
+      text: String(value),
+      nodeId: nodeId || "",
+      projectId: projectId || "",
+      dbId: dbId || "",
+    });
   }
 
-  selectNode(id, currentDraft = null) {
+  getDraft(nodeId, projectId = this.projectId, dbId = this.loadedDbId) {
+    if (!nodeId) return "";
+    const key = this._draftKey(nodeId, projectId, dbId);
+    const hit = key ? this.drafts.get(key) : null;
+    if (hit) return typeof hit === "string" ? hit : hit.text || "";
+    // Legacy/unit-test drafts saved without dbId still match when no dbId is bound on either side.
+    if (!dbId) {
+      const fallbackKey = this._draftKey(nodeId, projectId, "");
+      const fallback = fallbackKey ? this.drafts.get(fallbackKey) : null;
+      if (fallback && (typeof fallback === "string" || !fallback.dbId)) {
+        return typeof fallback === "string" ? fallback : fallback.text || "";
+      }
+    }
+    return "";
+  }
+
+  getStaleDrafts(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    if (!nodeId || !currentDbId) return [];
+    const targetProject = projectId || "";
+    const list = [];
+    for (const [key, entry] of this.drafts.entries()) {
+      if (!entry || typeof entry === "string") continue;
+      if (entry.projectId !== targetProject || entry.nodeId !== nodeId) continue;
+      if (entry.dbId && entry.dbId !== currentDbId && entry.text) {
+        list.push({ key, ...entry });
+      }
+    }
+    return list.reverse();
+  }
+
+  getStaleDraft(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    return this.getStaleDrafts(nodeId, projectId, currentDbId)[0] || null;
+  }
+
+  clearDraftByKey(key) {
+    if (key) this.drafts.delete(key);
+  }
+
+  clearStaleDrafts(nodeId, projectId = this.projectId, currentDbId = this.loadedDbId) {
+    for (const item of this.getStaleDrafts(nodeId, projectId, currentDbId)) {
+      this.drafts.delete(item.key);
+    }
+  }
+
+  clearDraft(nodeId, projectId = this.projectId, dbId = this.loadedDbId) {
+    const key = this._draftKey(nodeId, projectId, dbId);
+    if (key) this.drafts.delete(key);
+  }
+
+  saveFormDraft(formKey, value, projectId = this.projectId) {
+    const key = this._draftKey(formKey, projectId);
+    if (key) this.formDrafts.set(key, { ...value });
+  }
+
+  getFormDraft(formKey, projectId = this.projectId) {
+    const key = this._draftKey(formKey, projectId);
+    return (key && this.formDrafts.get(key)) || null;
+  }
+
+  clearFormDraft(formKey, projectId = this.projectId) {
+    const key = this._draftKey(formKey, projectId);
+    if (key) this.formDrafts.delete(key);
+  }
+
+  saveCommentEditDraft(
+    commentId,
+    body,
+    projectId = this.projectId,
+    nodeId = this.selectedId,
+    baseRevision = null,
+    baseDbId = ""
+  ) {
+    const key = this._draftKey(commentId, projectId);
+    if (key) {
+      this.commentEditDrafts.set(key, {
+        commentId,
+        body,
+        nodeId: nodeId || "",
+        projectId: projectId || "",
+        baseRevision: typeof baseRevision === "number" ? baseRevision : null,
+        baseDbId: baseDbId || "",
+      });
+    }
+  }
+
+  getCommentEditDraft(commentId, projectId = this.projectId) {
+    const key = this._draftKey(commentId, projectId);
+    return (key && this.commentEditDrafts.get(key)) || null;
+  }
+
+  clearCommentEditDraft(commentId, projectId = this.projectId) {
+    const key = this._draftKey(commentId, projectId);
+    if (key) this.commentEditDrafts.delete(key);
+  }
+
+  getPendingCommentEdit(projectId = this.projectId, nodeId = null) {
+    const targetProject = projectId || "";
+    for (const draft of this.commentEditDrafts.values()) {
+      if (draft.projectId !== targetProject) continue;
+      if (nodeId && draft.nodeId && draft.nodeId !== nodeId) continue;
+      return draft;
+    }
+    return null;
+  }
+
+  switchProject(nextProjectId, { currentDraft = null, currentDraftDbId = this.loadedDbId, view = "graph", selectedId = "" } = {}) {
+    if (this.selectedId && currentDraft != null) {
+      this.saveDraft(this.selectedId, currentDraft, this.projectId, currentDraftDbId);
+    }
+    this.projectId = nextProjectId || "";
+    this.loadedProjectId = "";
+    this.loadedDbId = "";
+    this.projectError = "";
+    this.task = null;
+    this.previousRaw = null;
+    this.selectedId = selectedId || "";
+    this.resolvedTab = false;
+    this.filter = "all";
+    this.activeView = view === "global" || view === "pool" ? view : "graph";
+    this.hideDone = true;
+    this.hideRejectedBranches = true;
+    this.collapsedNodes = new Set();
+    this.focusedRootId = "";
+    this.poolRejectedOpen = false;
+    this.globalCategory = "all";
+    this.globalStaleOnly = false;
+    this.notify("project");
+  }
+
+  selectNode(id, currentDraft = null, currentDraftDbId = this.loadedDbId) {
     if (this.selectedId === id) return false;
-    if (this.selectedId && currentDraft != null) this.saveDraft(this.selectedId, currentDraft);
+    if (this.selectedId && currentDraft != null) {
+      this.saveDraft(this.selectedId, currentDraft, this.projectId, currentDraftDbId);
+    }
     this.selectedId = id || "";
     this.resolvedTab = false;
     this.notify("selection");

@@ -12,7 +12,7 @@ import {
 } from "../src/inkloop/web/js/global-view.js";
 import { MarkdownRenderer } from "../src/inkloop/web/js/markdown.js";
 import { extractConclusionSummary, rejectedLabel } from "../src/inkloop/web/js/panel.js";
-import { TaskStore } from "../src/inkloop/web/js/store.js";
+import { TaskStore, parseLocationState } from "../src/inkloop/web/js/store.js";
 import { formatBytes, guessArtifactIcon, parseDelimited } from "../src/inkloop/web/js/viewer.js";
 
 test("MarkdownRenderer.normalizePath resolves project-relative and basePath-relative paths safely", () => {
@@ -856,4 +856,256 @@ test("rejectedLabel and extractConclusionSummary distinguish dead-end stages cle
     "接口改动过大"
   );
   assert.equal(extractConclusionSummary(""), "");
+});
+
+test("ApiClient scopes task, artifact, and POST requests with projectId", async () => {
+  const calls = [];
+  const client = new ApiClient(async (url, opts) => {
+    calls.push({ url, opts });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ title: "ok" }),
+      json: async () => ({ id: "C-01" }),
+    };
+  });
+  client.setToken("tok-1");
+  client.setProjectId("api-3b7e1d");
+  client.setDbId("db-aaaa1111");
+
+  assert.equal(
+    ApiClient.artifactUrl("A-01", "raw", { projectId: "api-3b7e1d", revId: 7, download: true }),
+    "/api/artifacts/A-01/raw?project=api-3b7e1d&rev=7&download=1"
+  );
+  assert.equal(client.artifactUrl("A-01", "meta"), "/api/artifacts/A-01/meta?project=api-3b7e1d");
+
+  await client.fetchTask();
+  await client.post("/api/comments", { node: "N-01", body: "hi" });
+  await client.post("/api/comments/edit", { id: "C-01", revision: 0, body: "x" }, "err", { dbId: "db-override" });
+  await client.fetchArtifactMeta("A-01", 2);
+
+  assert.equal(calls[0].url, "/api/task?project=api-3b7e1d");
+  assert.equal(calls[1].url, "/api/comments");
+  assert.equal(calls[1].opts.headers["X-Inkloop"], "tok-1");
+  assert.equal(calls[1].opts.headers["X-Inkloop-Project"], "api-3b7e1d");
+  assert.equal(calls[1].opts.headers["X-Inkloop-Db"], "db-aaaa1111");
+  assert.equal(calls[2].opts.headers["X-Inkloop-Db"], "db-override");
+  assert.equal(calls[3].url, "/api/artifacts/A-01/meta?project=api-3b7e1d&rev=2");
+});
+
+test("TaskStore isolates drafts per project and resets transient view state on switchProject", () => {
+  const store = new TaskStore({ projectId: "proj-a", selectedId: "N-01" });
+  store.setTask({ title: "A", goal: "", project: { id: "proj-a" }, artifacts: [], nodes: [] });
+  assert.equal(store.isProjectReady("proj-a"), true);
+  assert.equal(store.isProjectReady("proj-b"), false);
+
+  store.activeView = "pool";
+  store.filter = "pending";
+  store.hideDone = false;
+  store.collapsedNodes.add("N-02");
+  store.focusedRootId = "N-02";
+  store.saveDraft("N-01", "项目 A 的草稿");
+
+  // Switching to proj-b saves active composer draft under proj-a:N-01, resets transient state,
+  // and marks project NOT ready until proj-b's snapshot arrives.
+  store.switchProject("proj-b", { currentDraft: "项目 A 更新后的草稿" });
+  assert.equal(store.projectId, "proj-b");
+  assert.equal(store.loadedProjectId, "");
+  assert.equal(store.isProjectReady(), false);
+  assert.equal(store.isProjectReady("proj-a"), false);
+  assert.equal(store.isProjectReady("proj-b"), false);
+  assert.equal(store.activeView, "graph");
+  assert.equal(store.filter, "all");
+  assert.equal(store.hideDone, true);
+  assert.equal(store.collapsedNodes.size, 0);
+  assert.equal(store.focusedRootId, "");
+  assert.equal(store.getDraft("N-01"), "");
+
+  // Once proj-b finishes loading, writes for proj-b are allowed while stale proj-a targets remain blocked.
+  store.setTask({ title: "B", goal: "", project: { id: "proj-b" }, artifacts: [], nodes: [] });
+  assert.equal(store.isProjectReady("proj-b"), true);
+  assert.equal(store.isProjectReady("proj-a"), false);
+
+  // If current project enters an error state, writes are blocked again.
+  store.projectError = "项目不可用";
+  assert.equal(store.isProjectReady("proj-b"), false);
+  store.projectError = "";
+
+  store.selectedId = "N-01";
+  store.saveDraft("N-01", "项目 B 的草稿");
+
+  // Switching back to proj-a restores proj-a's draft without colliding with proj-b:N-01
+  store.switchProject("proj-a", { currentDraft: "项目 B 最终草稿" });
+  assert.equal(store.getDraft("N-01"), "项目 A 更新后的草稿");
+  assert.equal(store.getDraft("N-01", "proj-b"), "项目 B 最终草稿");
+});
+
+test("MarkdownRenderer attaches project query param to embedded artifact image URLs", () => {
+  const md = new MarkdownRenderer();
+  const task = {
+    project: { id: "beta-123456" },
+    artifacts: [{ id: "A-01", location: "docs/arch.svg" }],
+    nodes: [],
+  };
+  const map = MarkdownRenderer.collectImageArtifacts(task);
+  const html = md._createParser(map, "", task.project.id).parse("![架构图](docs/arch.svg)");
+  assert.match(html, /src="\/api\/artifacts\/A-01\/raw\?project=beta-123456"/);
+});
+
+test("parseLocationState distinguishes omitted project param from empty, whitespace, or duplicate params", () => {
+  assert.deepEqual(parseLocationState("", "#N-02"), {
+    projectId: "",
+    hasProjectParam: false,
+    invalidProjectLink: false,
+    invalidReason: "",
+    view: "graph",
+    selectedId: "N-02",
+  });
+  assert.deepEqual(parseLocationState("?project=inkloop-123", "#pool"), {
+    projectId: "inkloop-123",
+    hasProjectParam: true,
+    invalidProjectLink: false,
+    invalidReason: "",
+    view: "pool",
+    selectedId: "",
+  });
+  for (const badSearch of ["?project=", "?project=%20%20", "?project=a&project=b"]) {
+    const parsed = parseLocationState(badSearch, "");
+    assert.equal(parsed.hasProjectParam, true);
+    assert.equal(parsed.invalidProjectLink, true);
+    assert.equal(parsed.projectId, "");
+    assert.ok(parsed.invalidReason.length > 0);
+  }
+});
+
+test("TaskStore isolates formDrafts and commentEditDrafts with baseRevision and baseDbId per project across switches", () => {
+  const store = new TaskStore({ projectId: "proj-b", selectedId: "N-01" });
+  store.setTask({ title: "B", goal: "", project: { id: "proj-b", db_id: "db-b-1" }, artifacts: [], nodes: [] });
+  assert.equal(store.loadedDbId, "db-b-1");
+
+  store.saveFormDraft(
+    "node:edit:N-01",
+    {
+      title: "旧标题",
+      body: "我的正文草稿",
+      status: "todo",
+      baseRevision: 0,
+      baseDbId: "db-b-1",
+      baseTitle: "旧标题",
+      baseBody: "旧正文",
+      baseStatus: "todo",
+      dirtyTitle: false,
+      dirtyBody: true,
+      dirtyStatus: false,
+    },
+    "proj-b"
+  );
+  store.saveFormDraft(
+    "global:add",
+    { location: "docs/spec.md", title: "规范", summary: "说明文本", baseDbId: "db-b-1" },
+    "proj-b"
+  );
+  store.saveCommentEditDraft("C-01", "未保存评论修改", "proj-b", "N-01", 0, "db-b-1");
+
+  store.switchProject("proj-a");
+  assert.equal(store.loadedDbId, "");
+  assert.equal(store.getFormDraft("node:edit:N-01"), null);
+  assert.equal(store.getFormDraft("global:add"), null);
+  assert.equal(store.getPendingCommentEdit("proj-a", "N-01"), null);
+
+  store.switchProject("proj-b");
+  assert.deepEqual(store.getFormDraft("node:edit:N-01"), {
+    title: "旧标题",
+    body: "我的正文草稿",
+    status: "todo",
+    baseRevision: 0,
+    baseDbId: "db-b-1",
+    baseTitle: "旧标题",
+    baseBody: "旧正文",
+    baseStatus: "todo",
+    dirtyTitle: false,
+    dirtyBody: true,
+    dirtyStatus: false,
+  });
+  assert.deepEqual(store.getFormDraft("global:add"), {
+    location: "docs/spec.md",
+    title: "规范",
+    summary: "说明文本",
+    baseDbId: "db-b-1",
+  });
+  assert.deepEqual(store.getPendingCommentEdit("proj-b", "N-01"), {
+    commentId: "C-01",
+    body: "未保存评论修改",
+    nodeId: "N-01",
+    projectId: "proj-b",
+    baseRevision: 0,
+    baseDbId: "db-b-1",
+  });
+
+  store.clearFormDraft("node:edit:N-01", "proj-b");
+  store.clearFormDraft("global:add", "proj-b");
+  store.clearCommentEditDraft("C-01", "proj-b");
+  assert.equal(store.getFormDraft("node:edit:N-01", "proj-b"), null);
+  assert.equal(store.getFormDraft("global:add", "proj-b"), null);
+  assert.equal(store.getPendingCommentEdit("proj-b", "N-01"), null);
+});
+
+test("TaskStore binds composer drafts to dbId and exposes stale drafts when DB changes at same path", () => {
+  const store = new TaskStore({ projectId: "proj-a", selectedId: "N-01" });
+  store.setTask({ title: "Old DB", goal: "", project: { id: "proj-a", db_id: "db-old" }, artifacts: [], nodes: [] });
+  store.saveDraft("N-01", "旧库新评论草稿");
+  assert.equal(store.getDraft("N-01", "proj-a", "db-old"), "旧库新评论草稿");
+
+  // Switch to proj-b, replace proj-a's DB with db-new, then switch back to proj-a.
+  store.switchProject("proj-b", { currentDraft: "旧库新评论草稿", currentDraftDbId: "db-old" });
+  store.setTask({ title: "B", goal: "", project: { id: "proj-b", db_id: "db-b" }, artifacts: [], nodes: [] });
+  store.switchProject("proj-a");
+  // Before snapshot loads (dbId empty), DB-scoped draft must NOT leak into composer.
+  assert.equal(store.getDraft("N-01", "proj-a", ""), "");
+
+  // After new DB snapshot loads, composer draft is empty while stale draft remains copyable.
+  store.setTask({ title: "New DB", goal: "", project: { id: "proj-a", db_id: "db-new" }, artifacts: [], nodes: [] });
+  assert.equal(store.getDraft("N-01", "proj-a", "db-new"), "");
+  const stale = store.getStaleDraft("N-01", "proj-a", "db-new");
+  assert.equal(stale?.text, "旧库新评论草稿");
+  assert.equal(stale?.dbId, "db-old");
+
+  // Typing or clearing a draft in db-new must NOT destroy the uncopied stale draft from db-old.
+  store.saveDraft("N-01", "新库草稿", "proj-a", "db-new");
+  assert.equal(store.getDraft("N-01", "proj-a", "db-new"), "新库草稿");
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new")?.text, "旧库新评论草稿");
+  store.saveDraft("N-01", "", "proj-a", "db-new");
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-new")?.text, "旧库新评论草稿");
+
+  // Two consecutive DB swaps accumulate 2 stale drafts; clearDraftByKey removes ONLY the displayed one.
+  store.saveDraft("N-01", "第二份库草稿", "proj-a", "db-new");
+  const twoStale = store.getStaleDrafts("N-01", "proj-a", "db-third");
+  assert.equal(twoStale.length, 2);
+  assert.equal(twoStale[0].text, "第二份库草稿");
+  assert.equal(twoStale[1].text, "旧库新评论草稿");
+  store.clearDraftByKey(twoStale[0].key);
+  const remaining = store.getStaleDrafts("N-01", "proj-a", "db-third");
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].text, "旧库新评论草稿");
+  store.clearDraftByKey(remaining[0].key);
+  assert.equal(store.getStaleDraft("N-01", "proj-a", "db-third"), null);
+
+  // Promote form draft preserves target and targetBaseRevision across switches.
+  store.saveFormDraft(
+    "global:promote:A-02",
+    {
+      target: "A-01",
+      targetBaseRevision: 0,
+      title: "FileA",
+      baseTitle: "FileA",
+      dirtyTitle: false,
+      baseDbId: "db-new",
+    },
+    "proj-a"
+  );
+  store.switchProject("proj-b");
+  assert.equal(store.getFormDraft("global:promote:A-02"), null);
+  store.switchProject("proj-a");
+  assert.equal(store.getFormDraft("global:promote:A-02")?.target, "A-01");
+  assert.equal(store.getFormDraft("global:promote:A-02")?.targetBaseRevision, 0);
 });

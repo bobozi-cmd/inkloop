@@ -993,8 +993,12 @@ class TaskService:
 
     def snapshot(self) -> TaskSnapshot:
         with self.db.read_only() as conn:
-            task_row = conn.execute("SELECT title, goal FROM task").fetchone()
-            snap = TaskSnapshot(title=task_row["title"], goal=task_row["goal"])
+            task_row = conn.execute("SELECT title, goal, instance_id FROM task").fetchone()
+            snap = TaskSnapshot(
+                title=task_row["title"],
+                goal=task_row["goal"],
+                db_id=str(task_row["instance_id"] or ""),
+            )
             nodes: dict[int, Node] = {}
             comments: dict[int, Comment] = {}
             chains: dict[int, list[Node]] = {}

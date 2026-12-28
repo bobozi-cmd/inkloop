@@ -61,7 +61,7 @@ export class NodePanelView {
     this.composerField = $("#composer textarea");
     this._activeEditor = null;
     this.store.subscribe((_store, reason) => {
-      if (reason === "saving" || reason === "editing" || reason === "selection") {
+      if (reason === "saving" || reason === "editing" || reason === "selection" || reason === "project" || reason === "task") {
         this.syncComposer();
       }
     });
@@ -69,9 +69,13 @@ export class NodePanelView {
 
   leaveEditor() {
     if (!this._activeEditor) return true;
-    if (this._activeEditor.area.value !== this._activeEditor.item.body && !confirm("放弃未保存的评论修改？")) {
+    const changed =
+      this._activeEditor.area.value !== this._activeEditor.item.body ||
+      Boolean(this._activeEditor.hasConflict);
+    if (changed && !confirm("放弃未保存的评论修改？")) {
       return false;
     }
+    this.store.clearCommentEditDraft(this._activeEditor.item.id, this._activeEditor.projectId);
     this._activeEditor.close();
     return true;
   }
@@ -80,11 +84,104 @@ export class NodePanelView {
     if (this._activeEditor) this._activeEditor.close();
   }
 
+  suspendActiveEditor() {
+    if (!this._activeEditor) return false;
+    const { item, area, projectId, nodeId, baseRevision, baseDbId } = this._activeEditor;
+    this.store.saveCommentEditDraft(item.id, area.value, projectId, nodeId, baseRevision, baseDbId);
+    this._activeEditor.close();
+    return true;
+  }
+
+  syncActiveEditorWithSnapshot(snapshot = this.store.task) {
+    if (!this._activeEditor || !snapshot) return;
+    const editor = this._activeEditor;
+    const snapDbId = snapshot.project?.db_id || "";
+    const dbReplaced = Boolean(editor.baseDbId && snapDbId && editor.baseDbId !== snapDbId);
+    if (dbReplaced) {
+      editor.hasConflict = true;
+      editor.setNotice(
+        "该项目目录的任务库已被替换，以下草稿来自旧任务库；直接保存将被拒绝以防覆盖新库，请先复制草稿再取消编辑。"
+      );
+      return;
+    }
+    const targetNode = (snapshot.nodes || []).find(n => n.id === editor.nodeId);
+    const targetComment = targetNode?.comments?.find(c => c.id === editor.item.id);
+    if (!targetComment) {
+      editor.hasConflict = true;
+      editor.setNotice("该评论已被删除或移动，以下保留你的草稿；直接保存将被拒绝，请先复制草稿再取消编辑。");
+      return;
+    }
+    if (targetComment.revision !== editor.baseRevision) {
+      editor.hasConflict = true;
+      editor.showLatestBody(targetComment.body);
+      editor.setNotice(
+        `评论已更新（版本 ${editor.baseRevision} → ${targetComment.revision}），上方为当前最新正文；下方保留你的草稿，直接保存将被拒绝以防覆盖他人更新。`
+      );
+    }
+  }
+
   syncComposer() {
+    const ready = this.store.isProjectReady();
     const submit = $("#composer button[type=submit]");
-    if (submit) submit.disabled = !this.composerField.value.trim() || this.store.saving || this.store.isEditing;
+    if (submit) submit.disabled = !ready || !this.composerField.value.trim() || this.store.saving || this.store.isEditing;
     const expand = $("#expandComposer");
-    if (expand) expand.disabled = this.store.saving || this.store.isEditing;
+    if (expand) expand.disabled = !ready || this.store.saving || this.store.isEditing;
+    this.syncStaleDraft();
+  }
+
+  syncStaleDraft() {
+    const box = $("#staleDraftBox");
+    if (!box) return;
+    const projectId = this.store.loadedProjectId || this.store.projectId;
+    const currentDbId = this.store.loadedDbId;
+    const nodeId = this.store.selectedId;
+    const staleList =
+      this.store.isProjectReady() && nodeId && currentDbId
+        ? this.store.getStaleDrafts(nodeId, projectId, currentDbId)
+        : [];
+    const stale = staleList[0] || null;
+    if (!stale) {
+      box.hidden = true;
+      box.replaceChildren();
+      delete box.dataset.staleKey;
+      return;
+    }
+    const sig = `${stale.key}:${staleList.length}:${stale.text}`;
+    if (!box.hidden && box.dataset.staleKey === sig) return;
+    box.dataset.staleKey = sig;
+    box.hidden = false;
+    const head = el("div", "staleDraftHead");
+    const msg = el(
+      "span",
+      "",
+      staleList.length > 1
+        ? `原任务库已被替换，以下为最近 1 份旧草稿（共 ${staleList.length} 份，已隔离保留不会发送到当前新库）：`
+        : "原任务库已被替换，以下旧草稿已隔离保留（不会发送到当前新库）："
+    );
+    const actions = el("div", "staleDraftActions");
+    const copyBtn = el("button", "", "复制");
+    copyBtn.type = "button";
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard?.writeText(stale.text);
+        copyBtn.textContent = "已复制";
+      } catch {
+        area.select();
+      }
+    };
+    const clearBtn = el("button", "", "清除旧草稿");
+    clearBtn.type = "button";
+    clearBtn.onclick = () => {
+      this.store.clearDraftByKey(stale.key);
+      this.syncStaleDraft();
+    };
+    actions.append(copyBtn, clearBtn);
+    head.append(msg, actions);
+    const area = el("textarea", "staleDraftText");
+    area.readOnly = true;
+    area.value = stale.text;
+    area.setAttribute("aria-label", "旧任务库评论草稿");
+    box.replaceChildren(head, area);
   }
 
   createNodeCard(node, matches, bound, onSelect, foldOptions = null) {
@@ -261,14 +358,23 @@ export class NodePanelView {
     return button;
   }
 
-  _startInlineEdit(item, textEl, opsEl) {
+  _startInlineEdit(item, textEl, opsEl, { initialBody = null, baseRevision = null, baseDbId = "" } = {}) {
+    const ownerProjectId = this.store.loadedProjectId || this.store.projectId;
+    const currentDbId = this.store.loadedDbId || "";
+    const ownerDbId = baseDbId || currentDbId;
+    const ownerNodeId = this.store.selectedId;
+    const effectiveRevision = typeof baseRevision === "number" ? baseRevision : item.revision;
+    const dbReplaced = Boolean(ownerDbId && currentDbId && ownerDbId !== currentDbId);
+    const hasConflict = dbReplaced || effectiveRevision !== item.revision;
+    const submitItem = { ...item, revision: effectiveRevision };
+
     const form = el("form", "editor");
     const area = el("textarea");
     const buttons = el("div", "buttons");
     area.setAttribute("aria-label", "编辑评论 " + item.id);
     area.maxLength = 8000;
     area.required = true;
-    area.value = item.body;
+    area.value = initialBody != null ? initialBody : item.body;
     const expand = el("button", "subtleIconBtn", "放大编辑");
     expand.type = "button";
     expand.prepend(icon("expand"));
@@ -279,17 +385,54 @@ export class NodePanelView {
         placeholder: "支持 Markdown 语法…",
         maxLength: 8000,
         submitLabel: "保存修改",
-        onApply(val) {
-          area.value = val;
-          save.disabled = !area.value.trim();
-          area.focus();
+        projectId: ownerProjectId,
+        dbId: ownerDbId,
+        nodeId: ownerNodeId,
+        commentId: item.id,
+        onSuspend: val => {
+          if (this._activeEditor?.item.id === item.id) {
+            this._activeEditor.area.value = val;
+          } else {
+            area.value = val;
+          }
+          this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision, ownerDbId);
+        },
+        onApply: val => {
+          if (
+            this.store.projectId !== ownerProjectId ||
+            !this._activeEditor ||
+            this._activeEditor.item.id !== item.id
+          ) {
+            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision, ownerDbId);
+            return;
+          }
+          const activeArea = this._activeEditor.area;
+          activeArea.value = val;
+          activeArea.dispatchEvent(new Event("input"));
+          activeArea.focus();
         },
         onSubmit: async val => {
-          area.value = val;
-          if (!this.store.saving && area.value.trim()) {
-            save.disabled = cancel.disabled = area.readOnly = true;
-            await this.actions.changeComment(item, "edit", area.value);
-            save.disabled = cancel.disabled = area.readOnly = false;
+          if (
+            !this.store.isProjectReady(ownerProjectId) ||
+            !this._activeEditor ||
+            this._activeEditor.item.id !== item.id
+          ) {
+            this.store.saveCommentEditDraft(item.id, val, ownerProjectId, ownerNodeId, effectiveRevision, ownerDbId);
+            return;
+          }
+          const activeArea = this._activeEditor.area;
+          activeArea.value = val;
+          activeArea.dispatchEvent(new Event("input"));
+          if (!this.store.saving && val.trim()) {
+            const activeSave = activeArea.closest("form")?.querySelector("button.primary");
+            const activeCancel = activeArea.closest("form")?.querySelector("button:not(.primary):not(.ghost)");
+            if (activeSave) activeSave.disabled = true;
+            if (activeCancel) activeCancel.disabled = true;
+            activeArea.readOnly = true;
+            await this.actions.changeComment(submitItem, "edit", val, ownerProjectId, ownerDbId);
+            if (activeSave) activeSave.disabled = !activeArea.value.trim() || !this.store.isProjectReady(ownerProjectId);
+            if (activeCancel) activeCancel.disabled = false;
+            activeArea.readOnly = false;
           }
         },
       });
@@ -297,13 +440,46 @@ export class NodePanelView {
     const cancel = el("button", "", "取消");
     const save = el("button", "primary", "保存");
     cancel.type = "button";
+    save.disabled = !area.value.trim() || !this.store.isProjectReady(ownerProjectId);
     buttons.append(expand, cancel, save);
+    let noticeEl = null;
+    const setNotice = msg => {
+      if (!noticeEl) {
+        noticeEl = el("div", "warning", msg);
+        noticeEl.setAttribute("role", "alert");
+        form.prepend(noticeEl);
+      } else {
+        noticeEl.textContent = msg;
+      }
+    };
+    const showLatestBody = latestBody => {
+      this.markdown.renderInto(textEl, latestBody, {
+        task: this.store.task,
+        onOpenArtifact: art => this.viewer.openArtifact(art),
+      });
+      textEl.hidden = false;
+    };
     form.append(area, buttons);
-    textEl.hidden = opsEl.hidden = true;
+    if (dbReplaced) {
+      setNotice("该项目目录的任务库已被替换，以下草稿来自旧任务库；直接保存将被拒绝以防覆盖新库，请先复制草稿再取消编辑。");
+    } else if (effectiveRevision !== item.revision) {
+      setNotice(
+        `评论已更新（版本 ${effectiveRevision} → ${item.revision}），上方为当前最新正文；下方保留你的草稿，直接保存将被拒绝以防覆盖他人更新。`
+      );
+    }
+    textEl.hidden = !hasConflict;
+    opsEl.hidden = true;
     textEl.after(form);
     this._activeEditor = {
       area,
       item,
+      projectId: ownerProjectId,
+      nodeId: ownerNodeId,
+      baseRevision: effectiveRevision,
+      baseDbId: ownerDbId,
+      hasConflict,
+      setNotice,
+      showLatestBody,
       close: () => {
         form.remove();
         textEl.hidden = opsEl.hidden = false;
@@ -314,6 +490,7 @@ export class NodePanelView {
     this.store.setEditing(true);
     cancel.onclick = () => {
       if (!this.store.saving) {
+        this.store.clearCommentEditDraft(item.id, ownerProjectId);
         this._activeEditor?.close();
         this.actions.load();
       }
@@ -322,19 +499,20 @@ export class NodePanelView {
       e.preventDefault();
       if (this.store.saving || !area.value.trim()) return;
       save.disabled = cancel.disabled = area.readOnly = true;
-      await this.actions.changeComment(item, "edit", area.value);
+      await this.actions.changeComment(submitItem, "edit", area.value, ownerProjectId, ownerDbId);
       save.disabled = cancel.disabled = area.readOnly = false;
     };
     shortcuts(area, form);
     area.focus();
     area.setSelectionRange(area.value.length, area.value.length);
     area.oninput = () => {
-      save.disabled = !area.value.trim();
+      save.disabled = !area.value.trim() || !this.store.isProjectReady(ownerProjectId);
     };
   }
 
   _renderMessage(item, isAI = false, parentId = "") {
     const div = el("div", isAI ? "reply" : "thread");
+    if (!isAI && item.id) div.dataset.commentId = item.id;
     const by = el("div", "by");
     const avatar = el("span", "avatar");
     avatar.append(icon(isAI ? "ai" : "person"));
@@ -485,6 +663,24 @@ export class NodePanelView {
     $("#resolvedTab").setAttribute("aria-pressed", String(this.store.resolvedTab));
     const comments = current.comments.filter(c => c.resolved === this.store.resolvedTab);
     $("#threads").replaceChildren(...comments.map(c => this._renderMessage(c)));
+    if (!this._activeEditor) {
+      const pendingEdit = this.store.getPendingCommentEdit(this.store.loadedProjectId || this.store.projectId, current.id);
+      if (pendingEdit) {
+        const targetComment = comments.find(c => c.id === pendingEdit.commentId);
+        if (targetComment) {
+          const threadEl = [...$("#threads").children].find(node => node.dataset.commentId === targetComment.id);
+          const textEl = threadEl?.querySelector(":scope > .commentBody");
+          const opsEl = threadEl?.querySelector(":scope > .by > .ops");
+          if (textEl && opsEl) {
+            this._startInlineEdit(targetComment, textEl, opsEl, {
+              initialBody: pendingEdit.body,
+              baseRevision: pendingEdit.baseRevision,
+              baseDbId: pendingEdit.baseDbId || "",
+            });
+          }
+        }
+      }
+    }
     $("#empty").hidden = comments.length > 0;
     $("#empty strong").textContent = this.store.resolvedTab ? "还没有已解决的讨论" : "暂无进行中的讨论";
     $("#empty p").textContent = this.store.resolvedTab

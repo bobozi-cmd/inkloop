@@ -110,16 +110,30 @@ export class FileViewerDialog {
     this.fullscreenBtn = $("#viewerFullscreen");
     this.closeBtn = $("#viewerClose");
     this._token = 0;
+    this._abort = null;
 
     this.fullscreenBtn.onclick = () =>
       setDialogFullscreen(this.dialog, this.fullscreenBtn, !this.dialog.classList.contains("fullscreen"));
-    this.closeBtn.onclick = () => this.dialog.close();
+    this.closeBtn.onclick = () => this.close();
     this.dialog.onclose = () => {
       this._token++;
+      if (this._abort) {
+        this._abort.abort();
+        this._abort = null;
+      }
       this.bannerEl.hidden = true;
       this.bannerEl.replaceChildren();
       this.bodyEl.replaceChildren();
     };
+  }
+
+  close() {
+    this._token++;
+    if (this._abort) {
+      this._abort.abort();
+      this._abort = null;
+    }
+    if (this.dialog.open) this.dialog.close();
   }
 
   static _flash(btn, label) {
@@ -138,9 +152,9 @@ export class FileViewerDialog {
     return btn;
   }
 
-  static _downloadLink(id, label = "下载", revId = null) {
+  static _downloadLink(id, label = "下载", revId = null, projectId = null) {
     const a = el("a", "viewerBtn", label);
-    a.href = ApiClient.artifactUrl(id, "raw", { revId, download: true });
+    a.href = ApiClient.artifactUrl(id, "raw", { revId, download: true, projectId });
     a.download = "";
     a.prepend(icon("download"));
     return a;
@@ -189,8 +203,8 @@ export class FileViewerDialog {
     return wrap;
   }
 
-  _renderImage(meta, revId = null) {
-    const rawUrl = ApiClient.artifactUrl(meta.id, "raw", { revId });
+  _renderImage(meta, revId = null, projectId = null) {
+    const rawUrl = ApiClient.artifactUrl(meta.id, "raw", { revId, projectId });
     const stageWrap = el("div", "imgStage checker");
     const img = el("img", "viewerImg");
     img.src = rawUrl;
@@ -314,6 +328,10 @@ export class FileViewerDialog {
       return;
     }
     const token = ++this._token;
+    if (this._abort) this._abort.abort();
+    const controller = new AbortController();
+    this._abort = controller;
+    const projectId = this.store.projectId || this.store.task?.project?.id || null;
     setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
     const baseName = artifact.title || location.split("/").pop() || location;
     const verSuffix = rev?.version ? `v${rev.version}` : "历史版本";
@@ -338,9 +356,9 @@ export class FileViewerDialog {
 
     let meta;
     try {
-      meta = await this.api.fetchArtifactMeta(artifact.id, revId);
+      meta = await this.api.fetchArtifactMeta(artifact.id, revId, { projectId, signal: controller.signal });
     } catch (err) {
-      if (token !== this._token) return;
+      if (token !== this._token || err?.name === "AbortError") return;
       this.badgeEl.textContent = err.status === 404 ? "文件缺失" : "无法读取";
       const missingTitle = rev && err.status === 404 ? "历史版本原文件已缺失" : err.message || "无法读取文件";
       const missingDetail =
@@ -370,24 +388,24 @@ export class FileViewerDialog {
 
     this.badgeEl.textContent = (rev ? `${verSuffix} · ` : "") + (KIND_LABELS[meta.kind] || "文件");
     this.footEl.textContent = [meta.id, meta.location, formatBytes(meta.size), meta.mime].filter(Boolean).join(" · ");
-    this.actionsEl.append(FileViewerDialog._downloadLink(meta.id, "下载", revId));
+    this.actionsEl.append(FileViewerDialog._downloadLink(meta.id, "下载", revId, projectId));
 
     if (!meta.previewable) {
       this.bodyEl.replaceChildren(
         this._renderFallback(meta.reason || "暂不支持在线预览该类型文件", meta.location + " · " + formatBytes(meta.size), [
-          FileViewerDialog._downloadLink(meta.id, "下载文件", revId),
+          FileViewerDialog._downloadLink(meta.id, "下载文件", revId, projectId),
         ])
       );
       return;
     }
 
     if (meta.kind === "image") {
-      this.bodyEl.replaceChildren(this._renderImage(meta, revId));
+      this.bodyEl.replaceChildren(this._renderImage(meta, revId, projectId));
       return;
     }
 
     if (meta.kind === "pdf") {
-      const rawUrl = ApiClient.artifactUrl(meta.id, "raw", { revId });
+      const rawUrl = ApiClient.artifactUrl(meta.id, "raw", { revId, projectId });
       const openTab = el("a", "viewerBtn", "新标签打开");
       openTab.href = rawUrl;
       openTab.target = "_blank";
@@ -403,12 +421,12 @@ export class FileViewerDialog {
 
     let text;
     try {
-      text = await this.api.fetchArtifactText(meta.id, revId);
+      text = await this.api.fetchArtifactText(meta.id, revId, { projectId, signal: controller.signal });
     } catch (err) {
-      if (token !== this._token) return;
+      if (token !== this._token || err?.name === "AbortError") return;
       this.bodyEl.replaceChildren(
         this._renderFallback(err.message || "读取失败", meta.location, [
-          FileViewerDialog._downloadLink(meta.id, "下载文件", revId),
+          FileViewerDialog._downloadLink(meta.id, "下载文件", revId, projectId),
         ])
       );
       return;
@@ -572,12 +590,12 @@ export class TextEditorDialog {
 
   _bindEvents() {
     this.areaEl.oninput = () => {
-      this.submitBtn.disabled = !this.areaEl.value.trim();
+      this._syncSubmitButton();
     };
     this.areaEl.onkeydown = e => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
-        if (this._session?.onSubmit && this.areaEl.value.trim()) this.submitBtn.click();
+        if (this._session?.onSubmit && !this.submitBtn.disabled) this.submitBtn.click();
         else this.applyBtn.click();
       }
     };
@@ -585,23 +603,80 @@ export class TextEditorDialog {
     this.previewTab.onclick = () => this.setPreviewMode(true);
     this.applyBtn.onclick = () => {
       const val = this.areaEl.value;
-      const fn = this._session?.onApply;
+      const session = this._session;
       this.dialog.close();
-      if (fn) fn(val);
+      if (!session) return;
+      if (!this._isTargetActive(session)) {
+        if (session.onSuspend) session.onSuspend(val);
+        return;
+      }
+      if (session.onApply) session.onApply(val);
     };
     this.submitBtn.onclick = () => {
       const val = this.areaEl.value;
-      if (!val.trim()) return;
-      const fn = this._session?.onSubmit;
+      const session = this._session;
+      if (!val.trim() || !session) return;
+      if (!this._isTargetActive(session) || !this.store.isProjectReady(session.projectId)) {
+        if (session.onSuspend) session.onSuspend(val);
+        if (!this._isTargetActive(session)) this.dialog.close();
+        return;
+      }
       this.dialog.close();
-      if (fn) fn(val);
+      if (session.onSubmit) session.onSubmit(val);
     };
-    this.cancelBtn.onclick = () => this.dialog.close();
+    this.cancelBtn.onclick = () => {
+      const session = this._session;
+      if (session && (!this._isTargetActive(session) || !this.store.isProjectReady(session.projectId))) {
+        if (session.onSuspend) session.onSuspend(this.areaEl.value);
+      }
+      this.dialog.close();
+    };
+    this.dialog.oncancel = () => {
+      const session = this._session;
+      if (session && (!this._isTargetActive(session) || !this.store.isProjectReady(session.projectId))) {
+        if (session.onSuspend) session.onSuspend(this.areaEl.value);
+      }
+    };
     this.fullscreenBtn.onclick = () =>
       setDialogFullscreen(this.dialog, this.fullscreenBtn, !this.dialog.classList.contains("fullscreen"));
     this.dialog.onclose = () => {
       this._session = null;
     };
+  }
+
+  _isTargetActive(session = this._session) {
+    if (!session) return false;
+    if (session.projectId && this.store.projectId !== session.projectId) return false;
+    if (session.nodeId && this.store.selectedId !== session.nodeId) return false;
+    return true;
+  }
+
+  _syncSubmitButton() {
+    const session = this._session;
+    const ready =
+      Boolean(session?.onSubmit) &&
+      Boolean(this.areaEl.value.trim()) &&
+      !this.store.saving &&
+      this._isTargetActive(session) &&
+      this.store.isProjectReady(session.projectId);
+    this.submitBtn.disabled = !ready;
+  }
+
+  suspendForProjectUnavailable() {
+    if (!this.dialog.open || !this._session) return;
+    if (this._session.onSuspend) this._session.onSuspend(this.areaEl.value);
+    this.submitBtn.disabled = true;
+  }
+
+  syncProjectAvailability() {
+    if (!this.dialog.open || !this._session) return;
+    this._syncSubmitButton();
+  }
+
+  closeForProjectSwitch() {
+    if (!this.dialog.open) return;
+    if (this._session?.onSuspend) this._session.onSuspend(this.areaEl.value);
+    this.dialog.close();
   }
 
   setPreviewMode(preview) {
@@ -623,8 +698,31 @@ export class TextEditorDialog {
     }
   }
 
-  open({ title, value = "", placeholder = "", maxLength = 8000, submitLabel = "", onApply, onSubmit }) {
-    this._session = { onApply, onSubmit };
+  open({
+    title,
+    value = "",
+    placeholder = "",
+    maxLength = 8000,
+    submitLabel = "",
+    projectId = "",
+    dbId = "",
+    nodeId = "",
+    commentId = "",
+    onApply,
+    onSubmit,
+    onSuspend = null,
+  }) {
+    const ownerProjectId = projectId || this.store.loadedProjectId || this.store.projectId;
+    const ownerDbId = dbId || this.store.loadedDbId || "";
+    this._session = {
+      projectId: ownerProjectId,
+      dbId: ownerDbId,
+      nodeId: nodeId || "",
+      commentId: commentId || "",
+      onApply,
+      onSubmit,
+      onSuspend,
+    };
     setDialogFullscreen(this.dialog, this.fullscreenBtn, false);
     this.headingEl.textContent = title || "放大编辑";
     this.areaEl.value = value;
@@ -632,7 +730,7 @@ export class TextEditorDialog {
     this.areaEl.maxLength = maxLength;
     this.submitBtn.hidden = !onSubmit;
     if (submitLabel) this.submitBtn.textContent = submitLabel;
-    this.submitBtn.disabled = !value.trim();
+    this._syncSubmitButton();
     this.setPreviewMode(false);
     this.dialog.showModal();
     this.areaEl.focus();

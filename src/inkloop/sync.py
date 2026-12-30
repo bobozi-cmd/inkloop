@@ -1,5 +1,4 @@
 """Git-friendly deterministic text persistence layer and SQLite index synchronizer."""
-from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,6 +11,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -46,7 +46,19 @@ SYNC_LOCK_NAME = ".sync.lock"
 STORE_SUBDIRS = ("nodes", "edges", "comments", "replies", "artifacts", "artifact_revisions")
 UID_RE = re.compile(r"^[a-z][a-z0-9_-]{2,80}$")
 
-INKLOOP_GITIGNORE_CONTENT = """# Inkloop local SQLite index and transient files (auto-rebuilt from text store)
+# Strict filename stems owned by Inkloop per entity directory.
+_SUBDIR_SPECS = {
+    "nodes": (".md", re.compile(r"^n_[0-9]{13}_[0-9a-f]{8}$")),
+    "edges": (".json", re.compile(r"^n_[0-9]{13}_[0-9a-f]{8}__n_[0-9]{13}_[0-9a-f]{8}$")),
+    "comments": (".md", re.compile(r"^c_[0-9]{13}_[0-9a-f]{8}$")),
+    "replies": (".md", re.compile(r"^r_[0-9]{13}_[0-9a-f]{8}$")),
+    "artifacts": (".json", re.compile(r"^a_[0-9]{13}_[0-9a-f]{8}$")),
+    "artifact_revisions": (".json", re.compile(r"^ar_[0-9]{13}_[0-9a-f]{8}$")),
+}
+
+GITIGNORE_BLOCK_START = "# >>> inkloop sync >>>"
+GITIGNORE_BLOCK_END = "# <<< inkloop sync <<<"
+_LEGACY_GITIGNORE_CONTENT = """# Inkloop local SQLite index and transient files (auto-rebuilt from text store)
 task.db
 task.db-journal
 task.db-wal
@@ -54,6 +66,17 @@ task.db-shm
 sync.local.json
 .sync.lock
 *.tmp
+"""
+INKLOOP_GITIGNORE_BLOCK = f"""{GITIGNORE_BLOCK_START}
+# Inkloop local SQLite index and transient files (auto-rebuilt from text store)
+task.db
+task.db-journal
+task.db-wal
+task.db-shm
+sync.local.json
+.sync.lock
+*.tmp
+{GITIGNORE_BLOCK_END}
 """
 
 _UID_LOCK = threading.Lock()
@@ -220,6 +243,19 @@ def _assign_stable_ids(items: list) -> dict:
     return assigned
 
 
+def _any_id_reassigned(prev_id_to_uid: dict, new_uid_to_id: dict) -> bool:
+    """Return True if any existing integer ID changed its UID mapping or moved to a new ID."""
+    new_id_to_uid = {nid: uid for uid, nid in new_uid_to_id.items()}
+    for old_id, old_uid in prev_id_to_uid.items():
+        if not old_uid:
+            continue
+        if old_id in new_id_to_uid and new_id_to_uid[old_id] != old_uid:
+            return True
+        if old_uid in new_uid_to_id and new_uid_to_id[old_uid] != old_id:
+            return True
+    return False
+
+
 def _validate_safe_rel_store_dir(raw: str, project_root: Path) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ValidationError("sync.json 中的 store_dir 不能为空")
@@ -250,7 +286,7 @@ def _check_not_symlink(path: Path, label: str) -> None:
         raise ForbiddenError(f"{label} 是软链接，已拒绝访问：{path}")
 
 
-def _atomic_write_bytes(target: Path, content: bytes) -> None:
+def _stage_temp_bytes(target: Path, content: bytes) -> Path:
     _check_not_symlink(target.parent, "目标目录")
     _check_not_symlink(target, "目标文件")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -261,6 +297,18 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        return tmp_path
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_bytes(target: Path, content: bytes) -> None:
+    tmp_path = _stage_temp_bytes(target, content)
+    try:
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -268,6 +316,103 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _find_git_worktree_root(path: Path) -> Optional[Path]:
+    """Return enclosing Git worktree root if path sits inside one, without spawning git."""
+    cur = path if path.is_dir() else path.parent
+    try:
+        cur = cur.resolve()
+    except OSError:
+        return None
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _is_valid_inkloop_store_dir(store_dir: Path) -> bool:
+    """Return True if store_dir contains a parseable Inkloop format.json (or conflicted format.json)."""
+    fmt = store_dir / "format.json"
+    if not fmt.is_file() or fmt.is_symlink():
+        return False
+    try:
+        text = fmt.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if find_conflict_marker_ranges(text):
+        return True
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("format_version"), int)
+        and isinstance(data.get("task_uid"), str)
+        and bool(data["task_uid"].strip())
+    )
+
+
+def _file_looks_like_inkloop_entity(rel: str, abs_path: Path) -> bool:
+    """Verify file ownership before deleting a managed file from store_dir."""
+    if rel == "format.json":
+        return _is_valid_inkloop_store_dir(abs_path.parent)
+    if rel == "task.md":
+        try:
+            meta, _ = decode_md_document(abs_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        return isinstance(meta.get("task_uid"), str) and isinstance(meta.get("title"), str)
+    parts = rel.split("/", 1)
+    if len(parts) != 2 or parts[0] not in _SUBDIR_SPECS:
+        return False
+    sub_name, fname = parts
+    expected_ext, stem_re = _SUBDIR_SPECS[sub_name]
+    p = Path(fname)
+    if p.suffix != expected_ext or not stem_re.match(p.stem):
+        return False
+    try:
+        text = abs_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if expected_ext == ".md":
+        try:
+            meta, _ = decode_md_document(text)
+        except ValueError:
+            return False
+        return meta.get("uid") == p.stem
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if sub_name == "edges":
+        return f"{data.get('from_uid')}__{data.get('to_uid')}" == p.stem
+    return data.get("uid") == p.stem
+
+
+def _merge_gitignore_block(existing: str) -> str:
+    """Insert or update the Inkloop managed block in .inkloop/.gitignore while preserving custom rules."""
+    normalized = existing.replace("\r\n", "\n")
+    if normalized == _LEGACY_GITIGNORE_CONTENT or normalized.strip() == _LEGACY_GITIGNORE_CONTENT.strip():
+        return INKLOOP_GITIGNORE_BLOCK
+    start_idx = normalized.find(GITIGNORE_BLOCK_START)
+    end_idx = normalized.find(GITIGNORE_BLOCK_END)
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        after_end = end_idx + len(GITIGNORE_BLOCK_END)
+        if after_end < len(normalized) and normalized[after_end] == "\n":
+            after_end += 1
+        prefix = normalized[:start_idx]
+        suffix = normalized[after_end:]
+        return prefix + INKLOOP_GITIGNORE_BLOCK + suffix
+    if not normalized.strip():
+        return INKLOOP_GITIGNORE_BLOCK
+    sep = "\n" if normalized.endswith("\n") else "\n\n"
+    if normalized.endswith("\n\n"):
+        sep = ""
+    return normalized + sep + INKLOOP_GITIGNORE_BLOCK
 
 
 @dataclass(frozen=True)
@@ -300,6 +445,92 @@ class SyncManager:
         except ValueError:
             return str(path)
 
+    @staticmethod
+    def _replace_file(src: Path, dst: Path) -> None:
+        """Indirection over os.replace to allow deterministic fault-injection testing."""
+        os.replace(src, dst)
+
+    def _git_unmerged_conflicts_for_paths(self, targets: list) -> list:
+        """Query Git index for unmerged entries (e.g. modify/delete, add/add) under managed paths."""
+        if not targets or shutil.which("git") is None:
+            return []
+        by_root = {}
+        for target in targets:
+            root = _find_git_worktree_root(target)
+            if root is None:
+                continue
+            try:
+                rel = target.resolve().relative_to(root).as_posix()
+            except ValueError:
+                continue
+            by_root.setdefault(root, []).append(rel or ".")
+
+        conflicts = []
+        seen_paths = set()
+        for root, rels in by_root.items():
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), "ls-files", "-u", "-z", "--", *rels],
+                    capture_output=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            for entry in proc.stdout.split(b"\0"):
+                if not entry or b"\t" not in entry:
+                    continue
+                _, raw_rel = entry.split(b"\t", 1)
+                git_rel = raw_rel.decode("utf-8", errors="replace")
+                abs_path = (root / git_rel).resolve()
+                disp = self._display_rel(abs_path)
+                if disp in seen_paths:
+                    continue
+                seen_paths.add(disp)
+                entity_type = self._entity_type_for_abs_path(abs_path)
+                label = abs_path.stem
+                marker_ranges = ()
+                if abs_path.is_file() and not abs_path.is_symlink():
+                    try:
+                        text = abs_path.read_text(encoding="utf-8")
+                        label = _best_effort_entity_label(entity_type, text, abs_path.stem)
+                        marker_ranges = tuple(find_conflict_marker_ranges(text))
+                    except (OSError, UnicodeDecodeError):
+                        pass
+                reason = (
+                    "检测到 Git 合并冲突标记"
+                    if marker_ranges
+                    else "检测到 Git 未合并冲突条目（如 modify/delete 或 add/add），请解决冲突并执行 git add/rm 后重试"
+                )
+                conflicts.append(
+                    SyncConflict(
+                        path=disp,
+                        entity_type=entity_type,
+                        entity_label=label,
+                        lines=marker_ranges,
+                        reason=reason,
+                    )
+                )
+        return conflicts
+
+    def _entity_type_for_abs_path(self, abs_path: Path) -> str:
+        name = abs_path.name
+        if name == SYNC_CONFIG_NAME or name == "format.json":
+            return "format"
+        if name == "task.md":
+            return "task"
+        parent_name = abs_path.parent.name
+        return self._entity_type_for_rel(f"{parent_name}/{name}")
+
+    def find_git_unmerged_conflicts(self, store_dir: Optional[Path] = None) -> list:
+        targets = []
+        if self.repo_config_path.exists() or self.inkloop_dir.is_dir():
+            targets.append(self.repo_config_path)
+        if store_dir is not None and (store_dir.exists() or store_dir.parent.is_dir()):
+            targets.append(store_dir)
+        return self._git_unmerged_conflicts_for_paths(targets)
+
     def load_config(self) -> SyncConfig:
         """Load active sync configuration (local external override > committed sync.json > disabled)."""
         if self.local_config_path.exists() or self.local_config_path.is_symlink():
@@ -328,6 +559,9 @@ class SyncManager:
         if self.repo_config_path.exists() or self.repo_config_path.is_symlink():
             _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
             _check_not_symlink(self.repo_config_path, SYNC_CONFIG_NAME)
+            git_cfg_conflicts = self._git_unmerged_conflicts_for_paths([self.repo_config_path])
+            if git_cfg_conflicts:
+                raise SyncConflictError(git_cfg_conflicts)
             raw = self._read_config_json(self.repo_config_path)
             if not raw.get("enabled", False):
                 return SyncConfig(enabled=False, mode="disabled", store_dir=None, config_path=self.repo_config_path)
@@ -452,7 +686,7 @@ class SyncManager:
                     os.close(fd)
 
     def _collect_managed_files(self, store_dir: Path) -> list:
-        """Return sorted list of (rel_posix, abs_path) for all managed files in store_dir."""
+        """Return sorted list of (rel_posix, abs_path) ONLY for Inkloop-owned store files."""
         _check_not_symlink(store_dir, "文本持久化目录")
         if not store_dir.is_dir():
             return []
@@ -469,12 +703,12 @@ class SyncManager:
                 raise ForbiddenError(f"同步子目录是软链接，已拒绝访问：{sub_dir}")
             if not sub_dir.is_dir():
                 continue
-            expected_ext = ".md" if sub_name in ("nodes", "comments", "replies") else ".json"
+            expected_ext, stem_re = _SUBDIR_SPECS[sub_name]
             for child in sorted(sub_dir.iterdir(), key=lambda x: x.name):
                 if child.name.startswith("."):
                     continue
                 _check_not_symlink(child, f"同步文件 {sub_name}/{child.name}")
-                if child.is_file() and child.suffix == expected_ext:
+                if child.is_file() and child.suffix == expected_ext and stem_re.match(child.stem):
                     entries.append((f"{sub_name}/{child.name}", child))
         entries.sort(key=lambda item: item[0])
         return entries
@@ -621,7 +855,7 @@ class SyncManager:
         return file_map
 
     def write_store_files(self, store_dir: Path, desired: dict) -> dict:
-        """Incrementally and atomically write changed store files and delete removed ones."""
+        """Incrementally, atomically, and recoverably apply multi-file store updates with rollback on error."""
         _check_not_symlink(store_dir, "文本持久化目录")
         store_dir.mkdir(parents=True, exist_ok=True)
         for sub_name in STORE_SUBDIRS:
@@ -630,8 +864,7 @@ class SyncManager:
             sub_dir.mkdir(exist_ok=True)
 
         existing = dict(self._collect_managed_files(store_dir))
-        written = 0
-        removed = 0
+        to_write = []
         for rel, content in sorted(desired.items()):
             target = store_dir / rel
             if rel in existing:
@@ -640,43 +873,115 @@ class SyncManager:
                         continue
                 except OSError:
                     pass
-            _atomic_write_bytes(target, content)
-            written += 1
+            to_write.append((rel, target, content))
 
-        for rel, abs_path in existing.items():
-            if rel not in desired:
-                abs_path.unlink()
-                removed += 1
+        to_delete = []
+        for rel, abs_path in sorted(existing.items()):
+            if rel not in desired and _file_looks_like_inkloop_entity(rel, abs_path):
+                to_delete.append((rel, abs_path))
 
-        return {"written": written, "removed": removed, "total": len(desired)}
+        if not to_write and not to_delete:
+            return {"written": 0, "removed": 0, "total": len(desired)}
+
+        # Phase 1: Stage all temp files and snapshot previous bytes before touching any live file.
+        staged = []
+        backups = {}
+        try:
+            for rel, target, content in to_write:
+                backups[target] = target.read_bytes() if target.is_file() else None
+                tmp_path = _stage_temp_bytes(target, content)
+                staged.append((target, tmp_path))
+            for rel, target in to_delete:
+                backups[target] = target.read_bytes()
+        except Exception:
+            for _, tmp_path in staged:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+        # Phase 2: Commit swaps & deletions; roll back every applied file if any step fails.
+        applied = []
+        pending_temps = {target: tmp_path for target, tmp_path in staged}
+        try:
+            for target, tmp_path in staged:
+                self._replace_file(tmp_path, target)
+                pending_temps.pop(target, None)
+                applied.append(target)
+            for _, target in to_delete:
+                target.unlink()
+                applied.append(target)
+        except Exception:
+            for tmp_path in pending_temps.values():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            for target in reversed(applied):
+                old_bytes = backups.get(target)
+                try:
+                    if old_bytes is None:
+                        target.unlink()
+                    else:
+                        _atomic_write_bytes(target, old_bytes)
+                except OSError:
+                    pass
+            raise
+
+        return {"written": len(to_write), "removed": len(to_delete), "total": len(desired)}
+
+    @staticmethod
+    def _write_sync_baseline(conn: sqlite3.Connection, fingerprint: str, task_uid: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        for key, value in (
+            ("store_fingerprint", fingerprint),
+            ("synced_task_uid", task_uid),
+            ("local_dirty", "0"),
+            ("last_synced_at", now),
+        ):
+            conn.execute(
+                "INSERT INTO sync_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    @staticmethod
+    def _read_db_sync_state(conn: sqlite3.Connection) -> dict:
+        task_row = conn.execute("SELECT task_uid, instance_id FROM task WHERE id=1").fetchone()
+        meta = {r["key"]: str(r["value"]) for r in conn.execute("SELECT key, value FROM sync_meta").fetchall()}
+        return {
+            "task_uid": str(task_row["task_uid"] or "") if task_row else "",
+            "instance_id": str(task_row["instance_id"] or "") if task_row else "",
+            "store_fingerprint": meta.get("store_fingerprint", ""),
+            "synced_task_uid": meta.get("synced_task_uid", ""),
+            "local_dirty": meta.get("local_dirty", "0") == "1",
+        }
 
     def export_from_connection(self, conn: sqlite3.Connection, store_dir: Path) -> tuple:
         """Export current SQLite connection state to store_dir; returns (fingerprint, stats)."""
         desired = self.render_store_files(conn)
+        task_row = conn.execute("SELECT task_uid FROM task WHERE id=1").fetchone()
+        task_uid = str(task_row["task_uid"])
         fingerprint = self.compute_fingerprint_from_map(desired)
         stats = self.write_store_files(store_dir, desired)
-        now = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            "INSERT INTO sync_meta(key, value) VALUES('store_fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (fingerprint,),
-        )
-        conn.execute(
-            "INSERT INTO sync_meta(key, value) VALUES('last_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (now,),
-        )
+        self._write_sync_baseline(conn, fingerprint, task_uid)
         return fingerprint, stats
 
     def scan_conflicts_only(self, store_dir: Path) -> list:
-        """Quickly scan store_dir for Git merge conflict markers without full semantic import."""
-        conflicts = []
+        """Quickly scan store_dir for Git conflict markers and Git unmerged index entries."""
+        conflicts = self.find_git_unmerged_conflicts(store_dir)
+        seen = {c.path for c in conflicts}
         for rel, abs_path in self._collect_managed_files(store_dir):
+            disp = self._display_rel(abs_path)
+            if disp in seen:
+                continue
             entity_type = self._entity_type_for_rel(rel)
             try:
                 text = abs_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 conflicts.append(
                     SyncConflict(
-                        path=self._display_rel(abs_path),
+                        path=disp,
                         entity_type=entity_type,
                         entity_label=abs_path.stem,
                         reason=f"无法按 UTF-8 读取文件：{exc}",
@@ -687,7 +992,7 @@ class SyncManager:
             if ranges:
                 conflicts.append(
                     SyncConflict(
-                        path=self._display_rel(abs_path),
+                        path=disp,
                         entity_type=entity_type,
                         entity_label=_best_effort_entity_label(entity_type, text, abs_path.stem),
                         lines=tuple(ranges),
@@ -719,9 +1024,10 @@ class SyncManager:
             raise ValidationError(f"文本持久化目录不存在：{store_dir}")
         managed = self._collect_managed_files(store_dir)
         by_rel = dict(managed)
-        conflicts = []
+        conflicts = self.find_git_unmerged_conflicts(store_dir)
+        unmerged_paths = {c.path for c in conflicts}
 
-        if "format.json" not in by_rel:
+        if "format.json" not in by_rel and self._display_rel(store_dir / "format.json") not in unmerged_paths:
             conflicts.append(
                 SyncConflict(
                     path=self._display_rel(store_dir / "format.json"),
@@ -730,7 +1036,7 @@ class SyncManager:
                     reason="缺少 format.json",
                 )
             )
-        if "task.md" not in by_rel:
+        if "task.md" not in by_rel and self._display_rel(store_dir / "task.md") not in unmerged_paths:
             conflicts.append(
                 SyncConflict(
                     path=self._display_rel(store_dir / "task.md"),
@@ -742,24 +1048,28 @@ class SyncManager:
 
         texts = {}
         for rel, abs_path in managed:
+            disp = self._display_rel(abs_path)
             entity_type = self._entity_type_for_rel(rel)
             try:
                 text = abs_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
-                conflicts.append(
-                    SyncConflict(
-                        path=self._display_rel(abs_path),
-                        entity_type=entity_type,
-                        entity_label=abs_path.stem,
-                        reason=f"无法按 UTF-8 读取文件：{exc}",
+                if disp not in unmerged_paths:
+                    conflicts.append(
+                        SyncConflict(
+                            path=disp,
+                            entity_type=entity_type,
+                            entity_label=abs_path.stem,
+                            reason=f"无法按 UTF-8 读取文件：{exc}",
+                        )
                     )
-                )
                 continue
             ranges = find_conflict_marker_ranges(text)
             if ranges:
+                # Replace generic Git unmerged entry with line-accurate conflict marker entry if present.
+                conflicts = [c for c in conflicts if c.path != disp]
                 conflicts.append(
                     SyncConflict(
-                        path=self._display_rel(abs_path),
+                        path=disp,
                         entity_type=entity_type,
                         entity_label=_best_effort_entity_label(entity_type, text, abs_path.stem),
                         lines=tuple(ranges),
@@ -907,7 +1217,7 @@ class SyncManager:
             else:
                 edge_pairs[pair] = rec
 
-        # DAG acyclicity check on live (non-deleted) nodes
+        # Exact DAG cycle edge detection via Tarjan's Strongly Connected Components
         if not conflicts:
             cycle_edges = self._find_live_dag_cycle_edges(nodes_by_uid, parsed["edges"])
             for edge_rec in cycle_edges:
@@ -1007,26 +1317,69 @@ class SyncManager:
 
     @staticmethod
     def _find_live_dag_cycle_edges(nodes_by_uid: dict, edges: list) -> list:
-        live_nodes = {uid for uid, rec in nodes_by_uid.items() if not rec["deleted"]}
-        live_edges = [e for e in edges if e["from_uid"] in live_nodes and e["to_uid"] in live_nodes]
-        indeg = {uid: 0 for uid in live_nodes}
+        """Return ONLY edges that belong to a directed cycle via iterative Tarjan SCC."""
+        live_nodes = sorted(uid for uid, rec in nodes_by_uid.items() if not rec["deleted"])
+        live_set = set(live_nodes)
+        live_edges = [e for e in edges if e["from_uid"] in live_set and e["to_uid"] in live_set]
         adj = {uid: [] for uid in live_nodes}
         for e in live_edges:
             adj[e["from_uid"]].append(e["to_uid"])
-            indeg[e["to_uid"]] += 1
-        queue = deque(uid for uid, deg in indeg.items() if deg == 0)
-        visited = 0
-        while queue:
-            cur = queue.popleft()
-            visited += 1
-            for nxt in adj[cur]:
-                indeg[nxt] -= 1
-                if indeg[nxt] == 0:
-                    queue.append(nxt)
-        if visited == len(live_nodes):
-            return []
-        cyclic_nodes = {uid for uid, deg in indeg.items() if deg > 0}
-        return [e for e in live_edges if e["from_uid"] in cyclic_nodes and e["to_uid"] in cyclic_nodes]
+
+        index_counter = 0
+        indices = {}
+        lowlink = {}
+        on_stack = set()
+        tarjan_stack = []
+        scc_by_node = {}
+        scc_sizes = {}
+
+        for start in live_nodes:
+            if start in indices:
+                continue
+            call_stack = [(start, 0)]
+            while call_stack:
+                v, next_i = call_stack[-1]
+                if next_i == 0 and v not in indices:
+                    indices[v] = lowlink[v] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(v)
+                    on_stack.add(v)
+                neighbors = adj[v]
+                if next_i < len(neighbors):
+                    call_stack[-1] = (v, next_i + 1)
+                    w = neighbors[next_i]
+                    if w not in indices:
+                        call_stack.append((w, 0))
+                    elif w in on_stack:
+                        if indices[w] < lowlink[v]:
+                            lowlink[v] = indices[w]
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent = call_stack[-1][0]
+                        if lowlink[v] < lowlink[parent]:
+                            lowlink[parent] = lowlink[v]
+                    if lowlink[v] == indices[v]:
+                        comp_id = len(scc_sizes)
+                        comp = []
+                        while True:
+                            member = tarjan_stack.pop()
+                            on_stack.remove(member)
+                            scc_by_node[member] = comp_id
+                            comp.append(member)
+                            if member == v:
+                                break
+                        scc_sizes[comp_id] = len(comp)
+
+        return [
+            e
+            for e in live_edges
+            if e["from_uid"] == e["to_uid"]
+            or (
+                scc_by_node.get(e["from_uid"]) == scc_by_node.get(e["to_uid"])
+                and scc_sizes.get(scc_by_node.get(e["from_uid"], -1), 0) > 1
+            )
+        ]
 
     @staticmethod
     def _validate_uid(value, stem: str) -> str:
@@ -1210,13 +1563,91 @@ class SyncManager:
             "content_sha256": sha256,
         }
 
+    def check_auto_sync_plan(self, db, cfg: SyncConfig) -> tuple:
+        """Unified safety check for both read and write paths.
+
+        Returns ``(action, parsed, store_fp)`` where ``action`` is one of:
+        ``"noop"`` | ``"rebuild"`` | ``"adopt_baseline"``.
+        Raises ``SyncConflictError`` without mutating ``task.db`` whenever Git conflicts,
+        local pure-branch edits, missing sync baseline, or task_uid mismatch exist.
+        """
+        assert cfg.store_dir is not None
+        git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
+        if git_conflicts:
+            raise SyncConflictError(git_conflicts)
+
+        store_fp = self.compute_store_fingerprint(cfg.store_dir)
+        if not db.exists():
+            parsed = self.load_and_validate_store(cfg.store_dir)
+            return "rebuild", parsed, store_fp
+
+        conn = db.connect()
+        try:
+            state = self._read_db_sync_state(conn)
+            has_baseline = bool(state["store_fingerprint"] and state["synced_task_uid"])
+            if not has_baseline:
+                parsed = self.load_and_validate_store(cfg.store_dir)
+                rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn))
+                if rendered_fp == store_fp and state["task_uid"] == parsed["task"]["task_uid"]:
+                    return "adopt_baseline", parsed, store_fp
+                raise SyncConflictError(
+                    [
+                        SyncConflict(
+                            path=self._display_rel(self.db_path),
+                            entity_type="task",
+                            entity_label="本地任务库分歧",
+                            reason=(
+                                "当前目录已有独立的本地任务库且缺少同步基线，与文本持久化层内容不一致，已保留本地库原样；"
+                                "请显式选择数据来源：运行 inkloop sync rebuild 以文本层为准，运行 inkloop sync export --force 以本地库覆盖文本层，或运行 inkloop sync disable 关闭同步"
+                            ),
+                        )
+                    ]
+                )
+
+            if state["local_dirty"]:
+                raise SyncConflictError(
+                    [
+                        SyncConflict(
+                            path=self._display_rel(self.db_path),
+                            entity_type="task",
+                            entity_label="本地任务库分歧",
+                            reason=(
+                                "本地任务库在未启用同步期间或纯本地分支上有未同步修改，已暂停自动同步以防覆盖或泄漏私有数据；"
+                                "请运行 inkloop sync rebuild 以共享文本层为准，或运行 inkloop sync export --force 以当前本地库覆盖文本层，或运行 inkloop sync disable 关闭同步"
+                            ),
+                        )
+                    ]
+                )
+
+            if state["store_fingerprint"] == store_fp and state["synced_task_uid"] == state["task_uid"]:
+                return "noop", None, store_fp
+
+            parsed = self.load_and_validate_store(cfg.store_dir)
+            store_task_uid = parsed["task"]["task_uid"]
+            if state["task_uid"] != store_task_uid or state["synced_task_uid"] != store_task_uid:
+                raise SyncConflictError(
+                    [
+                        SyncConflict(
+                            path=self._display_rel(self.db_path),
+                            entity_type="task",
+                            entity_label="任务标识不匹配",
+                            reason=(
+                                "文本持久化层的 task_uid 与本地任务库不一致，已保留本地库原样；"
+                                "请显式运行 inkloop sync rebuild（改用文本层任务）或 inkloop sync export --force（以本地库覆盖文本层）"
+                            ),
+                        )
+                    ]
+                )
+            return "rebuild", parsed, store_fp
+        finally:
+            conn.close()
+
     def import_into_connection(self, conn: sqlite3.Connection, parsed: dict, fingerprint: str) -> dict:
-        """Replace SQLite content atomically from validated store data, preserving local instance_id & revisions."""
+        """Replace SQLite content atomically from validated store data, rotating instance_id on ID reassignment."""
         prev_task = conn.execute("SELECT task_uid, instance_id FROM task WHERE id=1").fetchone()
         prev_task_uid = str(prev_task["task_uid"] or "") if prev_task else ""
         prev_instance_id = str(prev_task["instance_id"] or "") if prev_task else ""
 
-        # Snapshot previous local content + revision by UID so open Web UI sessions detect pulled changes.
         prev_nodes = {}
         prev_node_uids = {}
         for r in conn.execute("SELECT * FROM node").fetchall():
@@ -1246,8 +1677,10 @@ class SyncManager:
         prev_comment_uids = {}
         for r in conn.execute("SELECT id, uid FROM comment").fetchall():
             prev_comment_uids[r["id"]] = r["uid"]
+        prev_reply_uids = {}
         prev_replies_by_comment = {}
-        for r in conn.execute("SELECT comment_id, uid, body, created FROM reply").fetchall():
+        for r in conn.execute("SELECT id, comment_id, uid, body, created FROM reply").fetchall():
+            prev_reply_uids[r["id"]] = r["uid"]
             cu = prev_comment_uids.get(r["comment_id"])
             if cu:
                 prev_replies_by_comment.setdefault(cu, []).append((r["uid"], r["body"], r["created"]))
@@ -1270,8 +1703,10 @@ class SyncManager:
         prev_art_uids = {}
         for r in conn.execute("SELECT id, uid FROM artifact").fetchall():
             prev_art_uids[r["id"]] = r["uid"]
+        prev_rev_uids = {}
         prev_art_revs = {}
         for r in conn.execute("SELECT * FROM artifact_revision").fetchall():
+            prev_rev_uids[r["id"]] = r["uid"]
             au = prev_art_uids.get(r["artifact_id"])
             if au:
                 prev_art_revs.setdefault(au, []).append(
@@ -1311,6 +1746,16 @@ class SyncManager:
         artifact_ids = _assign_stable_ids(parsed["artifacts"])
         rev_ids = _assign_stable_ids(parsed["artifact_revisions"])
 
+        id_reassigned = any(
+            (
+                _any_id_reassigned(prev_node_uids, node_ids),
+                _any_id_reassigned(prev_comment_uids, comment_ids),
+                _any_id_reassigned(prev_reply_uids, reply_ids),
+                _any_id_reassigned(prev_art_uids, artifact_ids),
+                _any_id_reassigned(prev_rev_uids, rev_ids),
+            )
+        )
+
         new_incoming_edges = {}
         for e in parsed["edges"]:
             new_incoming_edges.setdefault(e["to_uid"], []).append((e["from_uid"], e["relation"]))
@@ -1333,7 +1778,12 @@ class SyncManager:
             )
 
         task_data = parsed["task"]
-        if prev_task_uid and prev_task_uid == task_data["task_uid"] and prev_instance_id:
+        if (
+            prev_task_uid
+            and prev_task_uid == task_data["task_uid"]
+            and prev_instance_id
+            and not id_reassigned
+        ):
             instance_id = prev_instance_id
         else:
             instance_id = secrets.token_hex(16)
@@ -1352,7 +1802,6 @@ class SyncManager:
             (task_data["title"], task_data["goal"], instance_id, task_data["task_uid"]),
         )
 
-        # Insert nodes in two steps (requirement_id=NULL first, then update) to satisfy self-FK regardless of order.
         for rec in sorted(parsed["nodes"], key=lambda it: node_ids[it["uid"]]):
             nid = node_ids[rec["uid"]]
             sig = (
@@ -1491,15 +1940,7 @@ class SyncManager:
                 ),
             )
 
-        now = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            "INSERT INTO sync_meta(key, value) VALUES('store_fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (fingerprint,),
-        )
-        conn.execute(
-            "INSERT INTO sync_meta(key, value) VALUES('last_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (now,),
-        )
+        self._write_sync_baseline(conn, fingerprint, task_data["task_uid"])
         fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_errors:
             raise ValidationError("重建本地 SQLite 索引时检测到外键约束异常")
@@ -1511,27 +1952,28 @@ class SyncManager:
             "artifacts": len(parsed["artifacts"]),
             "artifact_revisions": len(parsed["artifact_revisions"]),
             "fingerprint": fingerprint,
+            "instance_rotated": id_reassigned,
         }
 
     def ensure_inkloop_gitignore(self) -> None:
         _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
         self.inkloop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _check_not_symlink(self.gitignore_path, ".inkloop/.gitignore")
-        desired = INKLOOP_GITIGNORE_CONTENT.encode("utf-8")
+        existing = ""
+        if self.gitignore_path.is_file():
+            existing = self.gitignore_path.read_text(encoding="utf-8")
+        merged = _merge_gitignore_block(existing).encode("utf-8")
         if self.gitignore_path.is_file():
             try:
-                if self.gitignore_path.read_bytes() == desired:
+                if self.gitignore_path.read_bytes() == merged:
                     return
             except OSError:
                 pass
-        _atomic_write_bytes(self.gitignore_path, desired)
+        _atomic_write_bytes(self.gitignore_path, merged)
 
     def check_root_gitignore_warning(self, cfg: SyncConfig) -> str:
-        """Warn if root .gitignore ignores .inkloop/ when using default .inkloop/store."""
+        """Warn whenever root .gitignore ignores .inkloop/ in repo mode (since .inkloop/sync.json lives there)."""
         if not cfg.enabled or cfg.mode != "repo" or cfg.store_dir is None:
-            return ""
-        rel_store = self._display_rel(cfg.store_dir)
-        if not (rel_store == ".inkloop" or rel_store.startswith(".inkloop/")):
             return ""
         root_gi = self.project_root / ".gitignore"
         if not root_gi.is_file() or root_gi.is_symlink():
@@ -1540,14 +1982,40 @@ class SyncManager:
             lines = [line.strip() for line in root_gi.read_text(encoding="utf-8").splitlines()]
         except OSError:
             return ""
-        ignores_inkloop = any(line in (".inkloop", ".inkloop/", "/.inkloop", "/.inkloop/") for line in lines)
-        unignores = any(line.startswith("!.inkloop") for line in lines)
-        if ignores_inkloop and not unignores:
+        ignores_inkloop_dir = any(line in (".inkloop", ".inkloop/", "/.inkloop", "/.inkloop/") for line in lines)
+        ignores_inkloop_glob = any(line in (".inkloop/*", "/.inkloop/*") for line in lines)
+        unignores_sync_json = any(
+            line in ("!.inkloop/sync.json", "!/ .inkloop/sync.json", "!/.inkloop/sync.json")
+            for line in lines
+        )
+        if ignores_inkloop_dir:
             return (
-                "项目根 .gitignore 忽略了 .inkloop/；如需将文本持久化层提交到 Git，请将根 .gitignore 中的 "
-                ".inkloop/ 替换为由 .inkloop/.gitignore 精细忽略 task.db，或改用 --dir 指定其他目录。"
+                "项目根 .gitignore 忽略了整个 .inkloop/ 目录，会导致 .inkloop/sync.json 无法提交（新克隆后无法自动识别同步目录）；"
+                "请删除根 .gitignore 中的 .inkloop/（改由 .inkloop/.gitignore 仅忽略 task.db），"
+                "或改写为 .inkloop/* 配合 !.inkloop/.gitignore 与 !.inkloop/sync.json（若使用默认目录还需 !.inkloop/store/）。"
+            )
+        if ignores_inkloop_glob and not unignores_sync_json:
+            return (
+                "项目根 .gitignore 匹配了 .inkloop/* 但未放行 !.inkloop/sync.json，新克隆仓库将无法自动识别同步配置；"
+                "请在根 .gitignore 中添加 !.inkloop/.gitignore 与 !.inkloop/sync.json（若使用默认目录还需 !.inkloop/store/）。"
             )
         return ""
+
+    @staticmethod
+    def _ensure_safe_target_dir_for_enable(target_dir: Path) -> bool:
+        """Return True if target_dir is already a valid Inkloop store; refuse non-empty unmanaged dirs."""
+        if not target_dir.exists():
+            return False
+        _check_not_symlink(target_dir, "文本持久化目录")
+        if not target_dir.is_dir():
+            raise ValidationError(f"目标路径不是目录：{target_dir}")
+        if _is_valid_inkloop_store_dir(target_dir):
+            return True
+        if any(target_dir.iterdir()):
+            raise ValidationError(
+                f"目标目录非空且不是有效的 Inkloop 文本持久化目录，已拒绝接管以防误删现有文件：{target_dir}"
+            )
+        return False
 
     def enable(
         self,
@@ -1555,10 +2023,13 @@ class SyncManager:
         *,
         store_dir: Optional[str] = None,
         external_dir: Optional[Path] = None,
+        source: Optional[str] = None,
     ) -> dict:
         """Enable Git text persistence for this project and perform initial export or rebuild."""
         if store_dir is not None and external_dir is not None:
             raise ValidationError("--dir 和 --external-dir 不能同时使用")
+        if source is not None and source not in ("store", "db"):
+            raise ValidationError("--source 只能是 store 或 db")
         _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
         self.inkloop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.sync_lock():
@@ -1589,17 +2060,22 @@ class SyncManager:
                 }
                 cfg_path = self.repo_config_path
 
-            store_has_data = target_dir.is_dir() and (
-                (target_dir / "format.json").exists() or (target_dir / "task.md").exists()
-            )
+            store_has_data = self._ensure_safe_target_dir_for_enable(target_dir)
             db_exists = db.exists()
             if not db_exists and not store_has_data:
                 raise ValidationError("当前目录既没有任务数据库也没有现有文本持久化目录，请先运行 inkloop init 任务名称")
+            if source == "store" and not store_has_data:
+                raise ValidationError(f"指定了 --source store，但目标目录缺少有效文本持久化数据：{target_dir}")
+            if source == "db" and not db_exists:
+                raise ValidationError("指定了 --source db，但本地任务数据库不存在")
 
             action = "exported"
             stats = {}
-            if db_exists and not store_has_data:
-                # Export existing SQLite DB to text store
+            if source == "db" or (db_exists and not store_has_data):
+                if store_has_data:
+                    conflicts = self.scan_conflicts_only(target_dir)
+                    if conflicts:
+                        raise SyncConflictError(conflicts)
                 conn = db.connect()
                 try:
                     with conn:
@@ -1608,14 +2084,13 @@ class SyncManager:
                 finally:
                     conn.close()
                 action = "exported"
-            elif store_has_data and not db_exists:
-                # Rebuild local SQLite DB from existing text store
+            elif source == "store" or (store_has_data and not db_exists):
                 parsed = self.load_and_validate_store(target_dir)
                 fingerprint = self.compute_store_fingerprint(target_dir)
                 stats = db._rebuild_from_parsed(parsed, fingerprint)
                 action = "rebuilt"
             else:
-                # Both exist: check if already identical; refuse silent overwrite if diverged
+                # Both exist and no explicit --source given: check if identical; refuse silent overwrite if diverged.
                 parsed = self.load_and_validate_store(target_dir)
                 store_fp = self.compute_store_fingerprint(target_dir)
                 prev_cfg = self.load_config()
@@ -1626,30 +2101,41 @@ class SyncManager:
                 )
                 conn = db.connect()
                 try:
-                    row = conn.execute("SELECT value FROM sync_meta WHERE key='store_fingerprint'").fetchone()
-                    db_fp = row["value"] if row else ""
+                    state = self._read_db_sync_state(conn)
                     rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn))
                 finally:
                     conn.close()
-                if rendered_fp == store_fp or (already_same_target and db_fp == store_fp):
-                    if db_fp != store_fp:
+                same_content = (
+                    rendered_fp == store_fp
+                    and state["task_uid"] == parsed["task"]["task_uid"]
+                    and not state["local_dirty"]
+                )
+                same_clean_baseline = (
+                    already_same_target
+                    and not state["local_dirty"]
+                    and state["store_fingerprint"] == store_fp
+                    and state["synced_task_uid"] == parsed["task"]["task_uid"]
+                )
+                if same_content or same_clean_baseline:
+                    if state["store_fingerprint"] != store_fp or state["synced_task_uid"] != parsed["task"]["task_uid"]:
                         conn = db.connect()
                         try:
                             with conn:
                                 conn.execute("BEGIN IMMEDIATE")
-                                conn.execute(
-                                    "INSERT INTO sync_meta(key, value) VALUES('store_fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                    (store_fp,),
-                                )
+                                self._write_sync_baseline(conn, store_fp, parsed["task"]["task_uid"])
                         finally:
                             conn.close()
                     fingerprint = store_fp
                     action = "unchanged"
                     stats = {"nodes": len(parsed["nodes"]), "comments": len(parsed["comments"])}
                 else:
+                    dir_flag = f" --external-dir {target_dir}" if mode == "external" else (
+                        f" --dir {self._display_rel(target_dir)}" if store_dir is not None else ""
+                    )
                     raise ValidationError(
                         f"本地数据库与现有文本持久化目录（{target_dir}）内容不一致，已拒绝静默覆盖。"
-                        "如需以文本层为准请运行 inkloop sync rebuild，如需以本地数据库为准请运行 inkloop sync export。"
+                        f"如需以文本层为准请运行 inkloop sync enable{dir_flag} --source store，"
+                        f"如需以本地数据库为准请运行 inkloop sync enable{dir_flag} --source db。"
                     )
 
             self.ensure_inkloop_gitignore()
@@ -1669,35 +2155,87 @@ class SyncManager:
                 "gitignore_warning": self.check_root_gitignore_warning(cfg),
             }
 
+    def _safe_remove_managed_store(self, store_dir: Path) -> tuple:
+        """Delete ONLY verified Inkloop-managed files and empty dirs; never rmtree unmanaged files."""
+        _check_not_symlink(store_dir, "文本持久化目录")
+        if not _is_valid_inkloop_store_dir(store_dir):
+            raise ValidationError(f"目标目录缺少有效的 Inkloop format.json，拒绝删除非托管目录：{store_dir}")
+        removed_files = 0
+        for rel, abs_path in self._collect_managed_files(store_dir):
+            if _file_looks_like_inkloop_entity(rel, abs_path):
+                abs_path.unlink()
+                removed_files += 1
+        for sub_name in STORE_SUBDIRS:
+            sub_dir = store_dir / sub_name
+            if sub_dir.is_dir() and not sub_dir.is_symlink():
+                try:
+                    sub_dir.rmdir()
+                except OSError:
+                    pass
+        removed_dir = False
+        try:
+            store_dir.rmdir()
+            removed_dir = True
+        except OSError:
+            removed_dir = False
+        return removed_files, removed_dir
+
     def disable(self, db=None, *, remove_store: bool = False) -> dict:
-        """Disable text persistence and return to pure-local SQLite mode."""
+        """Disable text persistence safely: materialize valid store into task.db first so no data is lost."""
         with self.sync_lock():
             cfg = self.load_config()
             removed_store = False
+            removed_files = 0
+            materialized = False
             store_dir = cfg.store_dir
+
+            if cfg.enabled and store_dir is not None and self.has_store_files(cfg):
+                if db is None:
+                    raise ValidationError("停用同步时缺少数据库上下文")
+                if not db.exists():
+                    # Cold clone: must validate & rebuild local task.db BEFORE disabling/removing store!
+                    parsed = self.load_and_validate_store(store_dir)
+                    store_fp = self.compute_store_fingerprint(store_dir)
+                    db._rebuild_from_parsed(parsed, store_fp)
+                    materialized = True
+                else:
+                    try:
+                        action, parsed, store_fp = self.check_auto_sync_plan(db, cfg)
+                    except SyncConflictError:
+                        if remove_store:
+                            raise
+                        # Without --remove-store, allow detaching from conflicted/diverged store while preserving both.
+                        action, parsed, store_fp = "noop", None, ""
+                    if action == "rebuild" and parsed is not None:
+                        db._rebuild_from_parsed(parsed, store_fp)
+                        materialized = True
+
             if self.local_config_path.exists():
                 _check_not_symlink(self.local_config_path, SYNC_LOCAL_CONFIG_NAME)
                 self.local_config_path.unlink()
             if self.repo_config_path.exists():
                 _check_not_symlink(self.repo_config_path, SYNC_CONFIG_NAME)
                 self.repo_config_path.unlink()
+
             if db is not None and db.exists():
                 conn = db.connect()
                 try:
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
-                        conn.execute("DELETE FROM sync_meta WHERE key='store_fingerprint'")
+                        conn.execute(
+                            "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'local_dirty')"
+                        )
                 finally:
                     conn.close()
+
             if remove_store and store_dir is not None and store_dir.is_dir():
-                _check_not_symlink(store_dir, "文本持久化目录")
-                if not (store_dir / "format.json").is_file():
-                    raise ValidationError(f"目标目录缺少 format.json，拒绝删除非 Inkloop 同步目录：{store_dir}")
-                shutil.rmtree(store_dir)
-                removed_store = True
+                removed_files, removed_store = self._safe_remove_managed_store(store_dir)
+
             return {
                 "enabled": False,
+                "materialized_db": materialized,
                 "removed_store": removed_store,
+                "removed_files": removed_files,
                 "store_dir": cfg.store_dir_label,
             }
 
@@ -1736,6 +2274,8 @@ class SyncManager:
         counts = {}
         store_fp = ""
         db_fp = ""
+        local_dirty = False
+        diverged = False
 
         if store_exists:
             try:
@@ -1751,17 +2291,29 @@ class SyncManager:
                 }
             except SyncConflictError as exc:
                 conflicts = [c.to_dict() for c in exc.conflicts]
+        else:
+            git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
+            if git_conflicts:
+                conflicts = [c.to_dict() for c in git_conflicts]
 
         if db_exists:
             try:
                 conn = db.connect()
                 try:
-                    row = conn.execute("SELECT value FROM sync_meta WHERE key='store_fingerprint'").fetchone()
-                    db_fp = row["value"] if row else ""
+                    state = self._read_db_sync_state(conn)
+                    db_fp = state["store_fingerprint"]
+                    local_dirty = state["local_dirty"]
                 finally:
                     conn.close()
             except sqlite3.Error:
                 db_fp = ""
+
+        if store_exists and db_exists and not conflicts:
+            try:
+                self.check_auto_sync_plan(db, cfg)
+            except SyncConflictError as exc:
+                diverged = True
+                conflicts = [c.to_dict() for c in exc.conflicts]
 
         return {
             "enabled": True,
@@ -1769,7 +2321,9 @@ class SyncManager:
             "store_dir": cfg.store_dir_label,
             "db_exists": db_exists,
             "store_exists": store_exists,
-            "in_sync": bool(store_fp and db_fp and store_fp == db_fp and not conflicts),
+            "local_dirty": local_dirty,
+            "diverged": diverged,
+            "in_sync": bool(store_fp and db_fp and store_fp == db_fp and not local_dirty and not conflicts),
             "store_fingerprint": store_fp,
             "db_fingerprint": db_fp,
             "counts": counts,
@@ -1778,7 +2332,7 @@ class SyncManager:
         }
 
     def rebuild(self, db) -> dict:
-        """Validate text store and rebuild local SQLite index."""
+        """Validate text store and rebuild local SQLite index (explicitly adopting store as source of truth)."""
         with self.sync_lock():
             cfg = self.load_config()
             if not cfg.enabled or cfg.store_dir is None:
@@ -1792,8 +2346,13 @@ class SyncManager:
                 **counts,
             }
 
-    def export(self, db) -> dict:
-        """Export current SQLite database into the configured text store (refusing to overwrite conflicts)."""
+    def export(self, db, *, force: bool = False) -> dict:
+        """Export current SQLite database into the configured text store.
+
+        Normal export runs full semantic validation of the existing store first;
+        ``force=True`` allows overriding a diverged or semantically broken store from local DB
+        while still refusing active Git merge conflicts.
+        """
         with self.sync_lock():
             cfg = self.load_config()
             if not cfg.enabled or cfg.store_dir is None:
@@ -1801,9 +2360,17 @@ class SyncManager:
             if not db.exists():
                 raise ValidationError("本地任务数据库不存在，请先运行 inkloop init 或 inkloop sync rebuild")
             if cfg.store_dir.is_dir():
-                conflicts = self.scan_conflicts_only(cfg.store_dir)
-                if conflicts:
-                    raise SyncConflictError(conflicts)
+                if force:
+                    conflicts = self.scan_conflicts_only(cfg.store_dir)
+                    if conflicts:
+                        raise SyncConflictError(conflicts)
+                elif self.has_store_files(cfg):
+                    # Full semantic validation before overwriting an existing store.
+                    self.load_and_validate_store(cfg.store_dir)
+                else:
+                    git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
+                    if git_conflicts:
+                        raise SyncConflictError(git_conflicts)
             conn = db.connect()
             try:
                 with conn:

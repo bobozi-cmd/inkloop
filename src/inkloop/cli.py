@@ -476,10 +476,16 @@ class InkloopCLI:
             default=None,
             help="本地独享的外部同步目录（如独立 Git worktree，写入 gitignored 的 .inkloop/sync.local.json）",
         )
+        sy_en.add_argument(
+            "--source",
+            choices=("store", "db"),
+            default=None,
+            help="当本地库与已有文本层内容不一致时，显式指定以哪一侧为准（store 或 db）",
+        )
         sy_en.add_argument("--json", action="store_true")
 
         sy_dis = sync_cmd.add_parser("disable", help="关闭文本持久化层，切回纯本地 .inkloop/task.db 模式")
-        sy_dis.add_argument("--remove-store", action="store_true", help="同时删除文本持久化目录")
+        sy_dis.add_argument("--remove-store", action="store_true", help="同时仅删除 Inkloop 托管的文本持久化文件")
         sy_dis.add_argument("--json", action="store_true")
 
         sy_st = sync_cmd.add_parser("status", help="查看文本持久化配置、同步状态与冲突列表")
@@ -489,6 +495,7 @@ class InkloopCLI:
         sy_rb.add_argument("--json", action="store_true")
 
         sy_ex = sync_cmd.add_parser("export", help="将当前本地 .inkloop/task.db 导出到文本持久化层")
+        sy_ex.add_argument("--force", action="store_true", help="显式以本地库覆盖已分歧或存在语义损坏的文本层（仍拦截未解决的 Git 冲突）")
         sy_ex.add_argument("--json", action="store_true")
         return p
 
@@ -733,7 +740,12 @@ class InkloopCLI:
 
     def _cmd_sync(self, db: Database, args) -> None:
         if args.action == "enable":
-            result = db.sync.enable(db, store_dir=args.store_dir, external_dir=args.external_dir)
+            result = db.sync.enable(
+                db,
+                store_dir=args.store_dir,
+                external_dir=args.external_dir,
+                source=args.source,
+            )
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
@@ -749,8 +761,14 @@ class InkloopCLI:
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
-                extra = "并已删除文本持久化目录" if result["removed_store"] else "（保留已有文本文件与本地 task.db）"
-                print(f"已关闭文本持久化层{extra}")
+                if result["removed_store"]:
+                    extra = "并已删除托管文本持久化目录"
+                elif result.get("removed_files"):
+                    extra = f"并已清理 {result['removed_files']} 个托管文件（保留目录中非托管内容）"
+                else:
+                    extra = "（保留已有文本文件与本地 task.db）"
+                synced_note = "已将最新文本层同步至本地 task.db，" if result.get("materialized_db") else ""
+                print(f"{synced_note}已关闭文本持久化层{extra}")
         elif args.action == "status":
             info = db.sync.status(db)
             if args.json:
@@ -797,7 +815,7 @@ class InkloopCLI:
                     f"评论 {result['comments']} · 回复 {result['replies']} · 产物 {result['artifacts']}）"
                 )
         elif args.action == "export":
-            result = db.sync.export(db)
+            result = db.sync.export(db, force=args.force)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:

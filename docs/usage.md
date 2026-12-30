@@ -99,14 +99,26 @@ inkloop sync enable
 
 - `.inkloop/sync.json`：同步配置（纳入 Git，默认指向 `.inkloop/store`）；
 - `.inkloop/store/`：按实体拆分的确定性文本目录（纳入 Git）。含多行正文的 `task`、`node`、`comment`、`reply` 使用 JSON Frontmatter + 原始多行 Markdown 正文（`.md`），`edge`、`artifact`、`artifact_revision` 使用规范缩进 JSON（`.json`），并以全局唯一 UID 作为文件名和外键；
-- `.inkloop/.gitignore`：自动忽略本地索引缓存 `.inkloop/task.db`、SQLite 临时文件、`.sync.lock` 与本机独享配置 `sync.local.json`。
+- `.inkloop/.gitignore`：以托管块方式自动忽略本地索引缓存 `.inkloop/task.db`、SQLite 临时文件、`.sync.lock` 与本机独享配置 `sync.local.json`，同时保留你在该文件中手写的自定义规则。
 
-如果你的项目根目录 `.gitignore` 之前写过整目录忽略 `.inkloop/`，需要删掉那一行（改由 `.inkloop/.gitignore` 只忽略 `task.db`），或者用 `--dir` 把文本层放到其他仓库相对目录（如 `inkloop sync enable --dir .inkloop-sync`）。
+如果你的项目根目录 `.gitignore` 之前写过整目录忽略 `.inkloop/`，**无论使用默认 `.inkloop/store` 还是自定义 `--dir .inkloop-sync`**，都必须确保 `.inkloop/sync.json` 能提交到 Git（否则新克隆仓库后无法自动识别同步配置）。建议做法二选一：
+
+1. 直接从项目根 `.gitignore` 中删除 `.inkloop/`，交由 `.inkloop/.gitignore` 精细忽略 `task.db*`；
+2. 若想在根 `.gitignore` 显式控制白名单，将 `.inkloop/` 改为：
+
+```gitignore
+.inkloop/*
+!.inkloop/.gitignore
+!.inkloop/sync.json
+# 若使用默认的 .inkloop/store，再额外加上这一行：
+!.inkloop/store/
+```
 
 ### 日常同步与独立目录模式
 
 - **自动写透与自动重建**：启用后，所有 CLI 写操作和网页端保存都会同步更新文本层；在另一台设备执行 `git clone` 或 `git pull` / `git merge` 后，直接运行 `inkloop show` 或 `inkloop serve`（即使尚未生成 `.inkloop/task.db`），Inkloop 会自动检测文本层变化并无损重建本地 SQLite 索引。
-- **并发无冲突合并**：两端同时修改不同节点、在不同节点下各自新增评论或回复、各自新建独立需求，甚至修改同一节点的不同字段（例如一端改状态、另一端改正文）时，Git 可以直接自动合并。重建本地索引时会为并发新建的实体确定性地分配不冲突的 `N-xx` / `C-xx` 编号，两端看到的结果一致。
+- **并发无冲突合并**：两端同时修改不同节点、在不同节点下各自新增评论或回复、各自新建独立需求，甚至修改同一节点的不同字段（例如一端改状态、另一端改正文）时，Git 可以直接自动合并。重建本地索引时会为并发新建的实体确定性地分配不冲突的 `N-xx` / `C-xx` 编号，两端看到的结果一致；若合并导致既有编号重排，会自动轮换本地库实例标识以拦截旧网页标签页的误写。
+- **纯本地库保护与跨分支分歧保护**：若当前目录已有独立的纯本地 `.inkloop/task.db`，或在无同步配置的分支上对本地库做了私有修改后再切回同步分支，Inkloop 会暂停自动同步并保留本地库原样，避免覆盖本地记录或把私有节点带入共享目录；此时可显式选择 `inkloop sync rebuild`（以共享文本层为准）、`inkloop sync export --force`（以本地库覆盖文本层）或 `inkloop sync disable`。
 - **独立分支 / 外部工作树同步**：如果不想让任务板随业务代码分支来回切换，可以把文本层放在项目外的独立目录（例如指向单独同步分支的 `git worktree`）：
 
 ```sh
@@ -117,12 +129,12 @@ inkloop sync enable --external-dir /path/to/inkloop-sync-worktree
 
 ### 合并冲突识别与恢复
 
-当两端同时修改了同一节点正文的同一行、同一条评论内容，或并发连边形成了 DAG 循环依赖时，Inkloop 会拒绝静默覆盖本地 `.inkloop/task.db`，并在 CLI 与网页顶部提示栏指出具体的冲突文件和行号。排查和恢复步骤：
+当两端同时修改了同一节点正文的同一行、同一条评论内容，出现 Git `modify/delete` 等未合并索引条目，或并发连边形成了 DAG 循环依赖时，Inkloop 会拒绝静默覆盖本地 `.inkloop/task.db`，并在 CLI 与网页顶部提示栏指出具体的冲突文件和行号。排查和恢复步骤：
 
 ```sh
 # 查看全部冲突文件、实体编号、行号和原因
 inkloop sync status
-# 手动编辑冲突文件，解决 <<<<<<< / ======= / >>>>>>> 标记后重建本地索引
+# 手动编辑冲突文件，解决 <<<<<<< / ======= / >>>>>>> 或 Git 未合并状态（git add/rm）后重建本地索引
 inkloop sync rebuild
 ```
 
@@ -130,10 +142,11 @@ inkloop sync rebuild
 
 | 命令 | 作用 |
 | --- | --- |
+| `inkloop sync enable [--dir PATH \| --external-dir PATH] [--source store\|db]` | 启用文本持久化层；本地库与已有文本层分歧时用 `--source` 显式选边 |
 | `inkloop sync status [--json]` | 查看同步模式、实体计数、是否与本地索引一致及冲突列表 |
 | `inkloop sync rebuild` | 校验文本层并从文本层重建 `.inkloop/task.db` |
-| `inkloop sync export` | 将当前本地 `.inkloop/task.db` 导出到文本层（存在未解决冲突时会拒绝覆盖） |
-| `inkloop sync disable [--remove-store]` | 关闭文本持久化层并切回纯本地 `.inkloop/task.db` 模式（默认保留已有文本文件） |
+| `inkloop sync export [--force]` | 将当前本地 `.inkloop/task.db` 导出到文本层（默认先做完整语义校验，`--force` 可覆盖分歧或损坏文本层，但仍拦截未解决的 Git 冲突） |
+| `inkloop sync disable [--remove-store]` | 先将最新有效文本层落盘到本地 `task.db` 再切回纯本地模式；`--remove-store` 仅清理 Inkloop 托管文件并保留目录中非托管文件 |
 
 ## 怎样让编程助手接手？
 

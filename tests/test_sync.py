@@ -7,14 +7,17 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from helpers import ROOT
 
 from inkloop.db import Database
-from inkloop.projects import ProjectRegistry
+from inkloop.models import TaskService
+from inkloop.projects import ProjectManager, ProjectRegistry
 from inkloop.server import InkloopServer
+from inkloop.sync import SyncManager
 
 
 def _run_git(cwd: Path, *args, check: bool = True) -> subprocess.CompletedProcess:
@@ -285,7 +288,7 @@ class GitTextPersistenceTests(unittest.TestCase):
         self.assertFalse(proj_body["projects"][0]["available"])
         self.assertTrue(proj_body["projects"][0]["conflict"])
 
-        # Resolve conflict markers in the node file (combining both edits)
+        # Resolve conflict markers in the node file (combining both edits) and mark resolved in Git index
         conflict_file = dev_b / conflict["path"]
         raw_text = conflict_file.read_text(encoding="utf-8")
         self.assertIn("<<<<<<<", raw_text)
@@ -294,6 +297,7 @@ class GitTextPersistenceTests(unittest.TestCase):
         self.assertGreater(front_end, 0)
         resolved_text = raw_text[: front_end + 5] + "设备 A 与设备 B 合并后的第一段\n\n第二段说明\n"
         conflict_file.write_text(resolved_text, encoding="utf-8")
+        _run_git(dev_b, "add", conflict["path"])
 
         # Rebuild & verify both CLI and live Web server recover cleanly!
         rebuilt = json.loads(_run_cli(dev_b, "sync", "rebuild", "--json"))
@@ -520,18 +524,419 @@ class GitTextPersistenceTests(unittest.TestCase):
         self.assertEqual(by_title["B 的新需求"]["comments"][0]["body"], "B 对新需求的评论")
 
         # Enable divergence guard: disabling, mutating local DB, then re-enabling refuses silent overwrite
+        # and provides executable --source store / --source db CLI recovery without manual config edits.
         _run_cli(dev_b, "sync", "disable")
         _run_cli(dev_b, "add", "仅存在于本地库的新节点")
         err_div = _run_cli(dev_b, "sync", "enable", fail=True)
         self.assertIn("内容不一致", err_div)
-        # Explicit sync export is allowed once sync.json is enabled or via disable/rebuild
-        (dev_b / ".inkloop" / "sync.json").write_text(
-            json.dumps({"enabled": True, "format_version": 1, "store_dir": ".inkloop/store"}) + "\n",
-            encoding="utf-8",
-        )
-        _run_cli(dev_b, "sync", "export")
+        self.assertIn("--source store", err_div)
+        self.assertIn("--source db", err_div)
+
+        # Direction 1: pure CLI recovery trusting db (--source db)
+        en_db = json.loads(_run_cli(dev_b, "sync", "enable", "--source", "db", "--json"))
+        self.assertEqual(en_db["action"], "exported")
         st = json.loads(_run_cli(dev_b, "sync", "status", "--json"))
         self.assertTrue(st["in_sync"])
+        titles_db = {n["title"] for n in json.loads(_run_cli(dev_b, "show", "--json"))["nodes"]}
+        self.assertIn("仅存在于本地库的新节点", titles_db)
+
+        # Direction 2: disable, mutate local DB again, recover via pure CLI trusting store (--source store)
+        _run_cli(dev_b, "sync", "disable")
+        _run_cli(dev_b, "add", "将被丢弃的临时本地节点")
+        en_store = json.loads(_run_cli(dev_b, "sync", "enable", "--source", "store", "--json"))
+        self.assertEqual(en_store["action"], "rebuilt")
+        titles_store = {n["title"] for n in json.loads(_run_cli(dev_b, "show", "--json"))["nodes"]}
+        self.assertNotIn("将被丢弃的临时本地节点", titles_store)
+        self.assertIn("仅存在于本地库的新节点", titles_store)
+
+    def test_p0_pulling_sync_config_into_existing_local_db_preserves_local_db(self):
+        # Project A: existing independent pure-local Inkloop task
+        proj_local = self.base / "existing-local"
+        proj_local.mkdir()
+        _run_cli(proj_local, "init", "原有本地任务")
+        _run_cli(proj_local, "add", "纯本地私密节点", "--body", "不可被共享库静默覆盖")
+
+        # Project B: another device's synced store
+        proj_shared = self.base / "other-shared"
+        proj_shared.mkdir()
+        _run_cli(proj_shared, "init", "另一台设备的共享任务", "--sync")
+        _run_cli(proj_shared, "add", "共享节点一")
+
+        # Simulate pulling sync.json + store/ into existing pure-local project
+        import shutil
+
+        shutil.copy2(proj_shared / ".inkloop" / "sync.json", proj_local / ".inkloop" / "sync.json")
+        shutil.copytree(proj_shared / ".inkloop" / "store", proj_local / ".inkloop" / "store")
+
+        # Both CLI show and multi-project ProjectManager probe MUST refuse auto-overwrite and preserve local DB
+        err_show = _run_cli(proj_local, "show", fail=True)
+        self.assertIn("保留本地库原样", err_show)
+
+        reg = ProjectRegistry(path=self.base / "p0-projects.json")
+        reg.add(proj_local)
+        listing = ProjectManager(registry=reg).list_projects()
+        self.assertEqual(len(listing["projects"]), 1)
+        self.assertFalse(listing["projects"][0]["available"])
+        self.assertTrue(listing["projects"][0]["conflict"])
+
+        # Assert local task.db was NOT overwritten!
+        with sqlite3.connect(proj_local / ".inkloop" / "task.db") as conn:
+            task_title = conn.execute("SELECT title FROM task WHERE id=1").fetchone()[0]
+            node_titles = [r[0] for r in conn.execute("SELECT title FROM node").fetchall()]
+        self.assertEqual(task_title, "原有本地任务")
+        self.assertEqual(node_titles, ["纯本地私密节点"])
+
+    def test_p0_pure_local_branch_edits_do_not_leak_back_to_shared_branch(self):
+        repo = self.base / "branch-switch-repo"
+        repo.mkdir()
+        _run_git(repo, "init")
+        _run_git(repo, "checkout", "-b", "legacy")
+        (repo / "README.md").write_text("# legacy\n", encoding="utf-8")
+        _run_git(repo, "add", "README.md")
+        _run_git(repo, "commit", "-m", "legacy base")
+
+        _run_git(repo, "checkout", "-b", "main")
+        _run_cli(repo, "init", "共享主线任务", "--sync")
+        _run_cli(repo, "add", "共享节点")
+        _run_git(repo, "add", ".inkloop")
+        _run_git(repo, "commit", "-m", "enable sync on main")
+
+        # Switch to legacy branch (no sync.json), confirm disabled, add private node
+        _run_git(repo, "checkout", "legacy")
+        st_legacy = json.loads(_run_cli(repo, "sync", "status", "--json"))
+        self.assertFalse(st_legacy["enabled"])
+        _run_cli(repo, "add", "私有本地节点")
+
+        # Switch back to main: sync status must detect local_dirty divergence and block both read & write!
+        _run_git(repo, "checkout", "main")
+        st_main = json.loads(_run_cli(repo, "sync", "status", "--json"))
+        self.assertTrue(st_main["local_dirty"])
+        self.assertFalse(st_main["in_sync"])
+        self.assertEqual(len(st_main["conflicts"]), 1)
+
+        err_show = _run_cli(repo, "show", fail=True)
+        self.assertIn("未同步修改", err_show)
+        err_add = _run_cli(repo, "add", "试图写入的新共享节点", fail=True)
+        self.assertIn("未同步修改", err_add)
+
+        # Verify private node was NEVER leaked into .inkloop/store/
+        store_text = "\n".join(p.read_text(encoding="utf-8") for p in (repo / ".inkloop" / "store" / "nodes").glob("*.md"))
+        self.assertNotIn("私有本地节点", store_text)
+        self.assertNotIn("试图写入的新共享节点", store_text)
+        # And local DB still has the private node intact until user explicitly decides
+        with sqlite3.connect(repo / ".inkloop" / "task.db") as conn:
+            local_titles = [r[0] for r in conn.execute("SELECT title FROM node").fetchall()]
+        self.assertIn("私有本地节点", local_titles)
+
+        # Explicit rebuild cleanly returns to shared main store
+        _run_cli(repo, "sync", "rebuild")
+        snap = json.loads(_run_cli(repo, "show", "--json"))
+        self.assertEqual([n["title"] for n in snap["nodes"]], ["共享节点"])
+
+    def test_p0_ownership_guards_nonempty_dir_remove_store_and_custom_gitignore(self):
+        proj = self.base / "ownership-proj"
+        proj.mkdir()
+        (proj / "docs" / "nodes").mkdir(parents=True)
+        intro = proj / "docs" / "nodes" / "intro.md"
+        intro.write_text("# User Guide\nDo not delete me!\n", encoding="utf-8")
+
+        _run_cli(proj, "init", "归属保护测试")
+        _run_cli(proj, "add", "节点一")
+
+        # 1. Pre-populate custom rules in .inkloop/.gitignore
+        custom_gi = proj / ".inkloop" / ".gitignore"
+        custom_gi.write_text("# my custom local rule\n*.bak\n", encoding="utf-8")
+
+        # 2. sync enable --dir docs MUST refuse non-empty unmanaged directory and keep intro.md intact
+        err_takeover = _run_cli(proj, "sync", "enable", "--dir", "docs", fail=True)
+        self.assertIn("非空", err_takeover)
+        self.assertTrue(intro.is_file())
+        self.assertIn("Do not delete me!", intro.read_text(encoding="utf-8"))
+
+        # 3. Enable in default .inkloop/store: custom .inkloop/.gitignore rule is preserved!
+        _run_cli(proj, "sync", "enable")
+        gi_text = custom_gi.read_text(encoding="utf-8")
+        self.assertIn("# my custom local rule", gi_text)
+        self.assertIn("*.bak", gi_text)
+        self.assertIn("# >>> inkloop sync >>>", gi_text)
+        self.assertIn("task.db", gi_text)
+
+        # 4. Drop unmanaged files inside store/; subsequent writes and disable --remove-store must NEVER delete them
+        user_note = proj / ".inkloop" / "store" / "nodes" / "intro.md"
+        user_readme = proj / ".inkloop" / "store" / "README.md"
+        user_note.write_text("# Hand-written note\n", encoding="utf-8")
+        user_readme.write_text("# Store readme\n", encoding="utf-8")
+
+        _run_cli(proj, "add", "节点二")
+        self.assertTrue(user_note.is_file())
+        self.assertTrue(user_readme.is_file())
+
+        dis = json.loads(_run_cli(proj, "sync", "disable", "--remove-store", "--json"))
+        self.assertFalse(dis["enabled"])
+        self.assertFalse(dis["removed_store"])  # dir kept because unmanaged files remain
+        self.assertGreater(dis["removed_files"], 0)
+        self.assertTrue(user_note.is_file())
+        self.assertTrue(user_readme.is_file())
+        self.assertFalse((proj / ".inkloop" / "store" / "format.json").exists())
+
+    def test_p0_id_collision_rotates_instance_id_blocking_stale_http_writes_for_node_comment_artifact(self):
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+        _run_cli(dev_b, "show", "--json")
+
+        # Prepare relative files on both sides so global artifacts can be registered cleanly
+        (dev_a / "docs" / "a-doc.md").write_text("# A\n", encoding="utf-8")
+        (dev_b / "docs" / "b-doc.md").write_text("# B\n", encoding="utf-8")
+
+        # A creates colliding N-04, C-01, A-03 (earlier UIDs)
+        self.assertEqual(_run_cli(dev_a, "add", "A 的节点四", "--body", "A 正文"), "N-04")
+        self.assertEqual(_run_cli(dev_a, "comment", "N-01", "A 的评论一"), "C-01")
+        self.assertEqual(_run_cli(dev_a, "global", "add", "docs/a-doc.md", "--title", "A 全局文档"), "A-03")
+        _run_git(dev_a, "add", ".")
+        _run_git(dev_a, "commit", "-m", "A adds colliding N-04 C-01 A-03")
+        _run_git(dev_a, "push")
+
+        # B concurrently creates colliding N-04, C-01, A-03 (later UIDs)
+        self.assertEqual(_run_cli(dev_b, "add", "B 的节点四", "--body", "B 正文"), "N-04")
+        self.assertEqual(_run_cli(dev_b, "comment", "N-02", "B 的评论一"), "C-01")
+        self.assertEqual(_run_cli(dev_b, "global", "add", "docs/b-doc.md", "--title", "B 全局文档"), "A-03")
+        _run_git(dev_b, "add", ".")
+        _run_git(dev_b, "commit", "-m", "B adds colliding N-04 C-01 A-03")
+
+        # Start InkloopServer on B and capture pre-merge db_id and entity revisions
+        app = InkloopServer(dev_b / ".inkloop" / "task.db", port=0)
+        httpd = app.build_http_server()
+        port = httpd.server_port
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+
+        st0, snap0 = _http_json(f"http://127.0.0.1:{port}/api/task")
+        self.assertEqual(st0, 200)
+        stale_db_id = snap0["project"]["db_id"]
+        token = snap0["token"]
+        stale_headers = {
+            "Content-Type": "application/json",
+            "X-Inkloop": token,
+            "X-Inkloop-Db": stale_db_id,
+        }
+
+        # Now merge A into B -> A keeps N-04 / C-01 / A-03, B's entities shift to N-05 / C-02 / A-04
+        _run_git(dev_b, "pull", "--no-rebase", "origin", "main")
+
+        # Replay B's stale HTTP writes targeting N-04, C-01, A-03 with old X-Inkloop-Db: ALL MUST return 409!
+        c_node, b_node = _http_json(
+            f"http://127.0.0.1:{port}/api/nodes/update",
+            method="POST",
+            headers=stale_headers,
+            body={"id": "N-04", "revision": 0, "body": "B 的旧草稿覆盖 A"},
+        )
+        self.assertEqual(c_node, 409)
+        self.assertEqual(b_node["code"], "project_db_changed")
+
+        c_comm, b_comm = _http_json(
+            f"http://127.0.0.1:{port}/api/comments/edit",
+            method="POST",
+            headers=stale_headers,
+            body={"id": "C-01", "revision": 0, "body": "B 的旧评论覆盖 A"},
+        )
+        self.assertEqual(c_comm, 409)
+        self.assertEqual(b_comm["code"], "project_db_changed")
+
+        c_art, b_art = _http_json(
+            f"http://127.0.0.1:{port}/api/artifacts/update",
+            method="POST",
+            headers=stale_headers,
+            body={"id": "A-03", "revision": 0, "title": "B 的旧标题覆盖 A"},
+        )
+        self.assertEqual(c_art, 409)
+        self.assertEqual(b_art["code"], "project_db_changed")
+
+        # Verify A's N-04, C-01, A-03 remain completely intact and instance_id was rotated!
+        st1, snap1 = _http_json(f"http://127.0.0.1:{port}/api/task")
+        self.assertEqual(st1, 200)
+        self.assertNotEqual(snap1["project"]["db_id"], stale_db_id)
+        nodes_by_id = {n["id"]: n for n in snap1["nodes"]}
+        self.assertEqual(nodes_by_id["N-04"]["title"], "A 的节点四")
+        self.assertEqual(nodes_by_id["N-04"]["body"], "A 正文")
+        self.assertEqual(nodes_by_id["N-01"]["comments"][0]["body"], "A 的评论一")
+        arts_by_id = {a["id"]: a for a in snap1["artifacts"]}
+        self.assertEqual(arts_by_id["A-03"]["title"], "A 全局文档")
+
+    def test_p1_multifile_write_failure_rolls_back_store_without_orphan_files(self):
+        proj = self.base / "fault-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "故障回滚测试", "--sync")
+        _run_cli(proj, "requirement", "需求一")
+
+        db = Database(proj / ".inkloop" / "task.db")
+        service = TaskService(db)
+        store = proj / ".inkloop" / "store"
+        before_files = sorted(p.relative_to(store).as_posix() for p in store.rglob("*") if p.is_file())
+
+        # Inject OSError on the 2nd file swap when adding a design stage (touches edge + node files)
+        real_replace = SyncManager._replace_file
+        call_count = {"n": 0}
+
+        def flaky_replace(src, dst):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                raise OSError("simulated disk full during multi-file commit")
+            return real_replace(src, dst)
+
+        with mock.patch.object(SyncManager, "_replace_file", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                service.requirements.add_stage("N-01", "design", title="中断设计", body="不应留下孤儿边")
+
+        # Both SQLite and store rolled back cleanly — zero orphan files, next read succeeds cleanly!
+        after_files = sorted(p.relative_to(store).as_posix() for p in store.rglob("*") if p.is_file())
+        self.assertEqual(before_files, after_files)
+        snap = json.loads(_run_cli(proj, "show", "--json"))
+        self.assertEqual([n["id"] for n in snap["nodes"]], ["N-01"])
+        self.assertEqual(snap["edges"], [])
+
+    def test_p1_disable_sync_materializes_cold_clone_and_pulled_updates_before_disabling(self):
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+
+        # Case 1: Cold clone (no task.db yet) runs `sync disable --remove-store`: MUST materialize task.db first!
+        self.assertFalse((dev_b / ".inkloop" / "task.db").exists())
+        dis_cold = json.loads(_run_cli(dev_b, "sync", "disable", "--remove-store", "--json"))
+        self.assertFalse(dis_cold["enabled"])
+        self.assertTrue(dis_cold["materialized_db"])
+        self.assertTrue(dis_cold["removed_store"])
+        self.assertTrue((dev_b / ".inkloop" / "task.db").is_file())
+        snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual([n["id"] for n in snap_b["nodes"]], ["N-01", "N-02", "N-03"])
+
+        # Case 2: Existing task.db pulls newer commit from A, then runs `sync disable` without running `show` first
+        _run_cli(dev_a, "add", "最新拉取的节点四")
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "add N-04")
+        _run_git(dev_a, "push")
+
+        dev_c = self.base / "device-c"
+        _run_git(self.base, "clone", str(self.base / "remote.git"), str(dev_c))
+        _run_git(dev_c, "checkout", "HEAD~1")
+        _run_cli(dev_c, "show", "--json")  # builds task.db with 3 nodes
+        _run_git(dev_c, "checkout", "main")  # store now has 4 nodes, task.db still has 3
+        dis_pull = json.loads(_run_cli(dev_c, "sync", "disable", "--json"))
+        self.assertTrue(dis_pull["materialized_db"])
+        snap_c = json.loads(_run_cli(dev_c, "show", "--json"))
+        self.assertEqual(len(snap_c["nodes"]), 4)
+        self.assertEqual(snap_c["nodes"][3]["title"], "最新拉取的节点四")
+
+    def test_p1_git_modify_delete_unmerged_conflict_detected(self):
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+        _run_cli(dev_b, "show", "--json")
+
+        # Device A removes global artifact A-01 (deletes artifacts/a_*.json)
+        _run_cli(dev_a, "artifact", "remove", "A-01")
+        _run_git(dev_a, "add", "-A", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "A removes global artifact A-01")
+        _run_git(dev_a, "push")
+
+        # Device B marks A-01 stale (modifies artifacts/a_*.json)
+        _run_cli(dev_b, "global", "stale", "A-01", "--reason", "待同步")
+        _run_git(dev_b, "add", ".inkloop")
+        _run_git(dev_b, "commit", "-m", "B marks A-01 stale")
+
+        # Git merge produces modify/delete conflict (no <<<<<<< markers inside file, only unmerged index entry!)
+        merge_proc = _run_git(dev_b, "pull", "--no-rebase", "origin", "main", check=False)
+        self.assertNotEqual(merge_proc.returncode, 0)
+
+        st = json.loads(_run_cli(dev_b, "sync", "status", "--json"))
+        self.assertGreaterEqual(len(st["conflicts"]), 1)
+        self.assertTrue(any("未合并" in c["reason"] for c in st["conflicts"]))
+
+        err_add = _run_cli(dev_b, "add", "冲突期间不允许写入", fail=True)
+        self.assertIn("未合并", err_add)
+        err_show = _run_cli(dev_b, "show", fail=True)
+        self.assertIn("未合并", err_show)
+
+        # Resolve Git modify/delete conflict by keeping B's modified artifact (git add) and rebuilding
+        _run_git(dev_b, "add", ".inkloop")
+        _run_cli(dev_b, "sync", "rebuild")
+        snap = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual(snap["artifacts"][0]["freshness"], "stale")
+
+    def test_p1_export_runs_full_semantic_validation_and_supports_force_recovery(self):
+        proj = self.base / "export-val-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "导出校验测试", "--sync")
+        _run_cli(proj, "add", "节点一")
+        _run_cli(proj, "comment", "N-01", "引用节点一的评论")
+
+        # Delete node file while comment file still references it
+        node_files = list((proj / ".inkloop" / "store" / "nodes").glob("*.md"))
+        self.assertEqual(len(node_files), 1)
+        node_files[0].unlink()
+
+        # Normal `sync export` MUST fail semantic validation instead of silently overwriting
+        err_exp = _run_cli(proj, "sync", "export", fail=True)
+        self.assertIn("引用的节点不存在", err_exp)
+
+        # Explicit `sync export --force` recovers from healthy local DB
+        res_force = json.loads(_run_cli(proj, "sync", "export", "--force", "--json"))
+        self.assertEqual(res_force["action"], "exported")
+        st = json.loads(_run_cli(proj, "sync", "status", "--json"))
+        self.assertTrue(st["in_sync"])
+        self.assertEqual(st["conflicts"], [])
+
+    def test_p2_dag_cycle_detection_reports_only_cycle_edges_not_downstream_branch(self):
+        proj = self.base / "scc-cycle-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "SCC 精准环定位", "--sync")
+        _run_cli(proj, "add", "A")  # N-01
+        _run_cli(proj, "add", "B")  # N-02
+        _run_cli(proj, "add", "C")  # N-03 (downstream of B)
+        _run_cli(proj, "add", "X")  # N-04 (upstream of A)
+
+        with sqlite3.connect(proj / ".inkloop" / "task.db") as conn:
+            u_a, u_b, u_c, u_x = [r[0] for r in conn.execute("SELECT uid FROM node ORDER BY id").fetchall()]
+        edges_dir = proj / ".inkloop" / "store" / "edges"
+        for src, dst in ((u_a, u_b), (u_b, u_a), (u_b, u_c), (u_x, u_a)):
+            (edges_dir / f"{src}__{dst}.json").write_text(
+                json.dumps({"from_uid": src, "to_uid": dst, "relation": "depends"}) + "\n",
+                encoding="utf-8",
+            )
+
+        st = json.loads(_run_cli(proj, "sync", "status", "--json"))
+        reported_paths = {c["path"] for c in st["conflicts"]}
+        self.assertEqual(
+            reported_paths,
+            {
+                f".inkloop/store/edges/{u_a}__{u_b}.json",
+                f".inkloop/store/edges/{u_b}__{u_a}.json",
+            },
+        )
+
+    def test_p2_custom_dir_gitignore_warning_and_cloned_whitelist_workflow(self):
+        remote = self.base / "gi-remote.git"
+        _run_git(self.base, "init", "--bare", str(remote))
+        dev_a = self.base / "gi-dev-a"
+        _run_git(self.base, "clone", str(remote), str(dev_a))
+        _run_git(dev_a, "checkout", "-b", "main")
+
+        # Root .gitignore ignores .inkloop/: enabling with custom --dir MUST still warn about .inkloop/sync.json
+        (dev_a / ".gitignore").write_text(".inkloop/\n", encoding="utf-8")
+        _run_cli(dev_a, "init", "自定义目录测试")
+        _run_cli(dev_a, "add", "节点一")
+        en = json.loads(_run_cli(dev_a, "sync", "enable", "--dir", ".inkloop-sync", "--json"))
+        self.assertIn(".inkloop/sync.json", en["gitignore_warning"])
+
+        # Follow documented whitelist snippet -> warning clears and fresh clone works immediately
+        (dev_a / ".gitignore").write_text(".inkloop/*\n!.inkloop/.gitignore\n!.inkloop/sync.json\n", encoding="utf-8")
+        st = json.loads(_run_cli(dev_a, "sync", "status", "--json"))
+        self.assertEqual(st["gitignore_warning"], "")
+
+        _run_git(dev_a, "add", ".")
+        _run_git(dev_a, "commit", "-m", "custom dir with whitelisted sync.json")
+        _run_git(dev_a, "push", "-u", "origin", "main")
+
+        dev_b = self.base / "gi-dev-b"
+        _run_git(self.base, "clone", str(remote), str(dev_b))
+        self.assertFalse((dev_b / ".inkloop" / "task.db").exists())
+        snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual([n["title"] for n in snap_b["nodes"]], ["节点一"])
 
 
 if __name__ == "__main__":

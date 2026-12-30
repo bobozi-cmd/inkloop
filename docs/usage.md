@@ -84,7 +84,56 @@ inkloop serve
 - 服务运行期间执行 `inkloop project add` 登记新项目后，无需重启 `inkloop serve`，切换列表会自动加载。
 - 解除登记运行 `inkloop project remove <项目编号或路径>`（不会删除磁盘上的目录和任务库），清理已移动或删除的失效条目运行 `inkloop project prune`。
 - 如果只想锁定服务当前单个项目、不加载其他已登记项目，可加 `--single`：`inkloop --project /path/to/project serve --single`。
-- 如果目标项目用 Git，建议把 `.inkloop/` 加到它的 `.gitignore`。服务只供本机可信用户使用。编程助手能看到你让它读取的任务和讨论，请勿把密码或密钥写进去。
+- 默认纯本地模式下，建议把 `.inkloop/` 加到项目的 `.gitignore`。如果需要把任务和讨论通过 Git 跨设备同步或多人协作合并，请看下一节「用 Git 跨设备同步与多人合并」。服务只供本机可信用户使用。编程助手能看到你让它读取的任务和讨论，请勿把密码或密钥写进去。
+
+## 用 Git 跨设备同步与多人合并
+
+默认情况下，Inkloop 只在本地写二进制文件 `.inkloop/task.db`，不要求把内部讨论提交到公开仓库。当需要在多台设备之间同步，或由多名成员通过 Git 分支并行编辑节点和评论时，可以按项目启用可合并文本持久化层：
+
+```sh
+# 已有任务的项目启用文本持久化层（或新建时直接运行 inkloop init "任务名" --sync）
+inkloop sync enable
+```
+
+启用后，Inkloop 会在项目里维护以下文件：
+
+- `.inkloop/sync.json`：同步配置（纳入 Git，默认指向 `.inkloop/store`）；
+- `.inkloop/store/`：按实体拆分的确定性文本目录（纳入 Git）。含多行正文的 `task`、`node`、`comment`、`reply` 使用 JSON Frontmatter + 原始多行 Markdown 正文（`.md`），`edge`、`artifact`、`artifact_revision` 使用规范缩进 JSON（`.json`），并以全局唯一 UID 作为文件名和外键；
+- `.inkloop/.gitignore`：自动忽略本地索引缓存 `.inkloop/task.db`、SQLite 临时文件、`.sync.lock` 与本机独享配置 `sync.local.json`。
+
+如果你的项目根目录 `.gitignore` 之前写过整目录忽略 `.inkloop/`，需要删掉那一行（改由 `.inkloop/.gitignore` 只忽略 `task.db`），或者用 `--dir` 把文本层放到其他仓库相对目录（如 `inkloop sync enable --dir .inkloop-sync`）。
+
+### 日常同步与独立目录模式
+
+- **自动写透与自动重建**：启用后，所有 CLI 写操作和网页端保存都会同步更新文本层；在另一台设备执行 `git clone` 或 `git pull` / `git merge` 后，直接运行 `inkloop show` 或 `inkloop serve`（即使尚未生成 `.inkloop/task.db`），Inkloop 会自动检测文本层变化并无损重建本地 SQLite 索引。
+- **并发无冲突合并**：两端同时修改不同节点、在不同节点下各自新增评论或回复、各自新建独立需求，甚至修改同一节点的不同字段（例如一端改状态、另一端改正文）时，Git 可以直接自动合并。重建本地索引时会为并发新建的实体确定性地分配不冲突的 `N-xx` / `C-xx` 编号，两端看到的结果一致。
+- **独立分支 / 外部工作树同步**：如果不想让任务板随业务代码分支来回切换，可以把文本层放在项目外的独立目录（例如指向单独同步分支的 `git worktree`）：
+
+```sh
+inkloop sync enable --external-dir /path/to/inkloop-sync-worktree
+```
+
+该路径只写入被忽略的 `.inkloop/sync.local.json`，不会随业务代码提交。
+
+### 合并冲突识别与恢复
+
+当两端同时修改了同一节点正文的同一行、同一条评论内容，或并发连边形成了 DAG 循环依赖时，Inkloop 会拒绝静默覆盖本地 `.inkloop/task.db`，并在 CLI 与网页顶部提示栏指出具体的冲突文件和行号。排查和恢复步骤：
+
+```sh
+# 查看全部冲突文件、实体编号、行号和原因
+inkloop sync status
+# 手动编辑冲突文件，解决 <<<<<<< / ======= / >>>>>>> 标记后重建本地索引
+inkloop sync rebuild
+```
+
+其他常用同步命令：
+
+| 命令 | 作用 |
+| --- | --- |
+| `inkloop sync status [--json]` | 查看同步模式、实体计数、是否与本地索引一致及冲突列表 |
+| `inkloop sync rebuild` | 校验文本层并从文本层重建 `.inkloop/task.db` |
+| `inkloop sync export` | 将当前本地 `.inkloop/task.db` 导出到文本层（存在未解决冲突时会拒绝覆盖） |
+| `inkloop sync disable [--remove-store]` | 关闭文本持久化层并切回纯本地 `.inkloop/task.db` 模式（默认保留已有文本文件） |
 
 ## 怎样让编程助手接手？
 

@@ -598,7 +598,9 @@ export class InkloopApp {
         ) {
           return;
         }
-        if (err?.status === 404) {
+        if (err?.status === 404 || (err?.status === 409 && err?.code === "sync_conflict")) {
+          const isConflict = err?.status === 409 && err?.code === "sync_conflict";
+          const statusTitle = isConflict ? "存在同步冲突" : "项目不可用";
           $("#live").textContent = "本地在线";
           $("#live").className = "on";
           if (this.store.selectedId && this.composerField.value) {
@@ -613,7 +615,7 @@ export class InkloopApp {
           this._composerOwner = { projectId: this.store.projectId, dbId: "", nodeId: this.store.selectedId };
           this.textEditor.suspendForProjectUnavailable();
           this.panel.suspendActiveEditor();
-          this.store.projectError = err.message || "该项目不存在或已不可用";
+          this.store.projectError = err.message || (isConflict ? "检测到文本持久化层冲突，请解决冲突后刷新" : "该项目不存在或已不可用");
           this.store.task = null;
           this.store.loadedProjectId = "";
           this.store.loadedDbId = "";
@@ -621,10 +623,10 @@ export class InkloopApp {
           this.store.previousRaw = null;
           this.viewer.close();
           this.dialogs.suspendForProjectUnavailable();
-          this._clearProjectUi("项目不可用");
+          this._clearProjectUi(statusTitle);
           this._renderProjectSwitcher();
           this._syncProjectAlert();
-          this._syncDocumentTitle("项目不可用");
+          this._syncDocumentTitle(statusTitle);
           this.refreshProjects();
           return;
         }

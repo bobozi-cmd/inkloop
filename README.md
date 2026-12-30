@@ -46,8 +46,8 @@ inkloop reply C-01 "用 inkloop serve --port 7843 启动，再打开 http://127.
 
 > 用 Inkloop 看看待回复的评论。处理完后，按评论编号回复，告诉我怎么验证。
 
-服务只监听本机。按 Ctrl+C 停止，下次在同一目录运行 `inkloop serve` 就能继续。用 `inkloop project add /path/to/project` 登记多个项目后，单个 `inkloop serve` 即可在网页顶栏直接切换，原有 `.inkloop/task.db` 与 `~/.inkloop/projects.json` 均可直接沿用。
+服务只监听本机。按 Ctrl+C 停止，下次在同一目录运行 `inkloop serve` 就能继续。用 `inkloop project add /path/to/project` 登记多个项目后，单个 `inkloop serve` 即可在网页顶栏直接切换，原有 `.inkloop/task.db` 与 `~/.inkloop/projects.json` 均可直接沿用。需要跨设备同步或多人通过 Git 合并任务与讨论时，可运行 `inkloop sync enable` 启用可合并文本持久化层（默认仍保持纯本地 `.inkloop/task.db`）。
 
-自定义安装目录、其他助手的 Skill 目录、卸载和完整命令用法请看[使用指南](docs/usage.md)。
+自定义安装目录、其他助手的 Skill 目录、Git 文本同步、卸载和完整命令用法请看[使用指南](docs/usage.md)。
 
 [MIT 许可证](LICENSE)

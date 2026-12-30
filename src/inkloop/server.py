@@ -153,6 +153,9 @@ class InkloopServer:
         payload = {"error": str(exc)}
         if getattr(exc, "code", None):
             payload["code"] = exc.code
+        conflicts = getattr(exc, "conflicts", None)
+        if conflicts:
+            payload["conflicts"] = [item.to_dict() for item in conflicts]
         return payload
 
     @staticmethod

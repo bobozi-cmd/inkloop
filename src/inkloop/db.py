@@ -1,12 +1,15 @@
 """SQLite database management, schema creation, and automatic migrations."""
 from contextlib import closing, contextmanager
 import contextvars
+import os
 from pathlib import Path
 import secrets
 import sqlite3
+import tempfile
 from typing import Optional
 
 from .domain import ConflictError, ValidationError, clean_text
+from .sync import SyncManager, backfill_missing_uids
 
 _EXPECTED_INSTANCE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "inkloop_expected_instance_id", default=None
@@ -15,7 +18,8 @@ _EXPECTED_INSTANCE_ID: contextvars.ContextVar[Optional[str]] = contextvars.Conte
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS task (
   id INTEGER PRIMARY KEY CHECK(id=1), title TEXT NOT NULL, goal TEXT NOT NULL,
-  instance_id TEXT NOT NULL DEFAULT ''
+  instance_id TEXT NOT NULL DEFAULT '',
+  task_uid TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS node (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -59,17 +63,22 @@ CREATE TABLE IF NOT EXISTS node_edge (
   PRIMARY KEY (from_id, to_id),
   CHECK (from_id <> to_id)
 );
+CREATE TABLE IF NOT EXISTS sync_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
 
 
 class Database:
     """Encapsulates SQLite connections, migrations, and transaction boundaries."""
 
-    SCHEMA_VERSION = 11
+    SCHEMA_VERSION = 12
 
     def __init__(self, path, connect_timeout: float = 5.0):
         self.path = Path(path)
         self.connect_timeout = max(0.05, float(connect_timeout))
+        self.sync = SyncManager(self.path)
 
     @property
     def project_root(self) -> Path:
@@ -77,6 +86,9 @@ class Database:
 
     def exists(self) -> bool:
         return self.path.is_file()
+
+    def is_initialized(self) -> bool:
+        return self.exists() or self.sync.has_initialized_source()
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=self.connect_timeout)
@@ -250,6 +262,23 @@ class Database:
                         "UPDATE task SET instance_id=? WHERE id=1 AND (instance_id IS NULL OR instance_id='')",
                         (secrets.token_hex(16),),
                     )
+                if version < 12:
+                    task_cols = {r[1] for r in conn.execute("PRAGMA table_info(task)")}
+                    if "task_uid" not in task_cols:
+                        conn.execute("ALTER TABLE task ADD COLUMN task_uid TEXT NOT NULL DEFAULT ''")
+                    for tbl in ("node", "comment", "reply", "artifact", "artifact_revision"):
+                        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")}
+                        if "uid" not in cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS sync_meta (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
+                        )"""
+                    )
+                    backfill_missing_uids(conn)
+                    for tbl in ("node", "comment", "reply", "artifact", "artifact_revision"):
+                        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {tbl}_uid_uq ON {tbl}(uid) WHERE uid <> ''")
                 conn.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
         finally:
             conn.execute("PRAGMA legacy_alter_table=OFF")
@@ -257,16 +286,84 @@ class Database:
 
     def initialize(self, title: str, goal: str = "") -> None:
         title = clean_text(title, 160)
+        if not self.exists() and self.sync.has_initialized_source():
+            raise ValidationError("当前目录已有可同步的任务持久化数据，请直接运行 inkloop show")
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(self.connect()) as conn, conn:
             conn.executescript(SCHEMA)
             self.migrate(conn)
             instance_id = secrets.token_hex(16)
+            task_uid = secrets.token_hex(16)
             if not conn.execute(
-                "INSERT OR IGNORE INTO task(id, title, goal, instance_id) VALUES (1,?,?,?)",
-                (title, goal.strip(), instance_id),
+                "INSERT OR IGNORE INTO task(id, title, goal, instance_id, task_uid) VALUES (1,?,?,?,?)",
+                (title, goal.strip(), instance_id, task_uid),
             ).rowcount:
                 raise ValidationError("当前目录已有任务，请运行 inkloop show")
+
+    def _read_sync_fingerprint(self) -> str:
+        if not self.exists():
+            return ""
+        conn = self.connect()
+        try:
+            row = conn.execute("SELECT value FROM sync_meta WHERE key='store_fingerprint'").fetchone()
+            return str(row["value"]) if row else ""
+        finally:
+            conn.close()
+
+    def _rebuild_from_parsed(self, parsed: dict, fingerprint: str) -> dict:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.exists():
+            fd, tmp_name = tempfile.mkstemp(prefix=".task-rebuild-", suffix=".db", dir=str(self.path.parent))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                tmp_db = Database(tmp_path, connect_timeout=self.connect_timeout)
+                with closing(tmp_db.connect()) as conn, conn:
+                    conn.executescript(SCHEMA)
+                    tmp_db.migrate(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    stats = self.sync.import_into_connection(conn, parsed, fingerprint)
+                os.replace(tmp_path, self.path)
+                return stats
+            except Exception:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+                raise
+
+        conn = self.connect()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return self.sync.import_into_connection(conn, parsed, fingerprint)
+        finally:
+            conn.close()
+
+    def ensure_synced(self) -> bool:
+        """Rebuild local SQLite index transparently when the Git text store has changed."""
+        if not self.sync.is_enabled():
+            return False
+        cfg = self.sync.load_config()
+        if not cfg.enabled or cfg.store_dir is None:
+            return False
+        if not self.sync.has_store_files(cfg):
+            if self.exists():
+                return False
+            raise ValidationError(f"已启用文本持久化层，但同步目录缺少任务数据：{cfg.store_dir_label}")
+        store_fp = self.sync.compute_store_fingerprint(cfg.store_dir)
+        if self.exists() and self._read_sync_fingerprint() == store_fp:
+            return False
+        with self.sync.sync_lock():
+            cfg = self.sync.load_config()
+            if not cfg.enabled or cfg.store_dir is None or not self.sync.has_store_files(cfg):
+                return False
+            store_fp = self.sync.compute_store_fingerprint(cfg.store_dir)
+            if self.exists() and self._read_sync_fingerprint() == store_fp:
+                return False
+            parsed = self.sync.load_and_validate_store(cfg.store_dir)
+            self._rebuild_from_parsed(parsed, store_fp)
+            return True
 
     @contextmanager
     def expect_instance(self, expected_instance_id: Optional[str]):
@@ -279,27 +376,55 @@ class Database:
         finally:
             _EXPECTED_INSTANCE_ID.reset(token)
 
+    @staticmethod
+    def _check_expected_instance(conn: sqlite3.Connection) -> None:
+        expected = _EXPECTED_INSTANCE_ID.get()
+        if expected:
+            row = conn.execute("SELECT instance_id FROM task WHERE id=1").fetchone()
+            actual = str(row["instance_id"] or "") if row else ""
+            if actual != expected:
+                raise ConflictError(
+                    "目标项目的任务库已被替换，已拒绝写入以防覆盖新库，请先复制草稿再刷新页面",
+                    code="project_db_changed",
+                )
+
     @contextmanager
     def transaction(self, immediate: bool = True):
-        conn = self.connect()
-        try:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-                expected = _EXPECTED_INSTANCE_ID.get()
-                if expected:
-                    row = conn.execute("SELECT instance_id FROM task WHERE id=1").fetchone()
-                    actual = str(row["instance_id"] or "") if row else ""
-                    if actual != expected:
-                        raise ConflictError(
-                            "目标项目的任务库已被替换，已拒绝写入以防覆盖新库，请先复制草稿再刷新页面",
-                            code="project_db_changed",
-                        )
-                yield conn
-        finally:
-            conn.close()
+        if not self.sync.is_enabled():
+            conn = self.connect()
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                    self._check_expected_instance(conn)
+                    yield conn
+                    backfill_missing_uids(conn)
+            finally:
+                conn.close()
+            return
+
+        with self.sync.sync_lock():
+            cfg = self.sync.load_config()
+            if cfg.enabled and cfg.store_dir is not None and self.sync.has_store_files(cfg):
+                store_fp = self.sync.compute_store_fingerprint(cfg.store_dir)
+                if not self.exists() or self._read_sync_fingerprint() != store_fp:
+                    parsed = self.sync.load_and_validate_store(cfg.store_dir)
+                    self._rebuild_from_parsed(parsed, store_fp)
+            conn = self.connect()
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                    self._check_expected_instance(conn)
+                    yield conn
+                    if cfg.enabled and cfg.store_dir is not None:
+                        self.sync.export_from_connection(conn, cfg.store_dir)
+                    else:
+                        backfill_missing_uids(conn)
+            finally:
+                conn.close()
 
     @contextmanager
     def read_only(self):
+        self.ensure_synced()
         conn = self.connect()
         try:
             conn.execute("BEGIN")

@@ -1,0 +1,1820 @@
+"""Git-friendly deterministic text persistence layer and SQLite index synchronizer."""
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from typing import Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
+from .domain import (
+    ArtifactFreshness,
+    EdgeRelation,
+    EntityRef,
+    ForbiddenError,
+    NodeKind,
+    NodeStatus,
+    SyncConflict,
+    SyncConflictError,
+    ValidationError,
+)
+
+FORMAT_VERSION = 1
+DEFAULT_STORE_REL = ".inkloop/store"
+SYNC_CONFIG_NAME = "sync.json"
+SYNC_LOCAL_CONFIG_NAME = "sync.local.json"
+SYNC_LOCK_NAME = ".sync.lock"
+STORE_SUBDIRS = ("nodes", "edges", "comments", "replies", "artifacts", "artifact_revisions")
+UID_RE = re.compile(r"^[a-z][a-z0-9_-]{2,80}$")
+
+INKLOOP_GITIGNORE_CONTENT = """# Inkloop local SQLite index and transient files (auto-rebuilt from text store)
+task.db
+task.db-journal
+task.db-wal
+task.db-shm
+sync.local.json
+.sync.lock
+*.tmp
+"""
+
+_UID_LOCK = threading.Lock()
+_LAST_UID_MS = 0
+_SYNC_LOCK_GUARD = threading.Lock()
+_SYNC_THREAD_LOCKS: dict = {}
+
+
+def generate_uid(prefix: str) -> str:
+    """Generate a globally unique, lexicographically time-ordered, filesystem-safe UID."""
+    global _LAST_UID_MS
+    with _UID_LOCK:
+        now_ms = time.time_ns() // 1_000_000
+        if now_ms <= _LAST_UID_MS:
+            now_ms = _LAST_UID_MS + 1
+        _LAST_UID_MS = now_ms
+    return f"{prefix}_{now_ms:013d}_{secrets.token_hex(4)}"
+
+
+def _thread_lock_for(lock_path: Path) -> threading.RLock:
+    key = str(lock_path.parent.resolve() / lock_path.name)
+    with _SYNC_LOCK_GUARD:
+        lock = _SYNC_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _SYNC_THREAD_LOCKS[key] = lock
+        return lock
+
+
+def backfill_missing_uids(conn: sqlite3.Connection) -> bool:
+    """Ensure task_uid and all entity uids are populated; returns True if any row was updated."""
+    changed = False
+    task_row = conn.execute("SELECT task_uid FROM task WHERE id=1").fetchone()
+    if task_row is not None and not (task_row["task_uid"] or ""):
+        conn.execute("UPDATE task SET task_uid=? WHERE id=1", (secrets.token_hex(16),))
+        changed = True
+    for table, prefix in (
+        ("node", "n"),
+        ("comment", "c"),
+        ("reply", "r"),
+        ("artifact", "a"),
+        ("artifact_revision", "ar"),
+    ):
+        rows = conn.execute(f"SELECT id FROM {table} WHERE uid='' OR uid IS NULL ORDER BY id ASC").fetchall()
+        for row in rows:
+            conn.execute(f"UPDATE {table} SET uid=? WHERE id=?", (generate_uid(prefix), row["id"]))
+            changed = True
+    return changed
+
+
+def encode_json_document(data: dict) -> str:
+    """Encode a structured record deterministically for clean Git diffs."""
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def encode_md_document(meta: dict, body: str) -> str:
+    """Encode metadata as sorted JSON frontmatter followed by raw multiline Markdown body."""
+    front = json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True)
+    if body == "":
+        return f"---\n{front}\n---\n"
+    return f"---\n{front}\n---\n{body}\n"
+
+
+def decode_md_document(text: str) -> tuple:
+    """Parse a JSON-frontmatter + raw Markdown document losslessly."""
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        raise ValueError("缺少合法的 Frontmatter 起始标记 '---'")
+    lines = normalized.split("\n")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx] == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise ValueError("缺少 Frontmatter 结束标记 '---'")
+    front_raw = "\n".join(lines[1:end_idx])
+    meta = json.loads(front_raw)
+    if not isinstance(meta, dict):
+        raise ValueError("Frontmatter 必须是 JSON 对象")
+    rest = "\n".join(lines[end_idx + 1 :])
+    if rest.endswith("\n"):
+        rest = rest[:-1]
+    return meta, rest
+
+
+def find_conflict_marker_ranges(text: str) -> list:
+    """Detect Git merge conflict marker blocks (2-way and diff3) without false positives on Setext headings."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    ranges = []
+    start_line = None
+    saw_mid = False
+    for idx, line in enumerate(lines, start=1):
+        if line == "<<<<<<<" or line.startswith("<<<<<<< "):
+            if start_line is not None:
+                ranges.append((start_line, idx - 1))
+            start_line = idx
+            saw_mid = False
+        elif start_line is not None and line == "=======":
+            saw_mid = True
+        elif line == ">>>>>>>" or line.startswith(">>>>>>> "):
+            if start_line is not None:
+                ranges.append((start_line, idx))
+                start_line = None
+                saw_mid = False
+            else:
+                ranges.append((idx, idx))
+    if start_line is not None:
+        ranges.append((start_line, start_line if not saw_mid else len(lines)))
+    return ranges
+
+
+def _best_effort_entity_label(entity_type: str, text: str, stem: str) -> str:
+    prefix_map = {
+        "node": ("N", "节点"),
+        "comment": ("C", "评论"),
+        "reply": ("R", "回复"),
+        "artifact": ("A", "产物"),
+        "artifact_revision": ("AR", "产物版本"),
+        "edge": ("", "依赖边"),
+        "task": ("", "任务信息"),
+        "format": ("", "格式清单"),
+    }
+    ref_prefix, kind_label = prefix_map.get(entity_type, ("", entity_type))
+    if entity_type in ("task", "format"):
+        return kind_label
+    if entity_type == "edge":
+        return f"依赖边 {stem}"
+    id_match = re.search(r'"id"\s*:\s*(\d+)', text)
+    title_match = re.search(r'"title"\s*:\s*"([^"\n]{1,60})"', text)
+    parts = []
+    if id_match and ref_prefix in ("N", "C", "R", "A"):
+        parts.append(f"{kind_label} {EntityRef(ref_prefix, int(id_match.group(1))).format()}")
+    else:
+        parts.append(f"{kind_label} {stem}")
+    if title_match and title_match.group(1).strip():
+        parts.append(title_match.group(1).strip())
+    return " · ".join(parts)
+
+
+def _assign_stable_ids(items: list) -> dict:
+    """Deterministically map entity UIDs to positive SQLite integer IDs without collisions."""
+    ordered = sorted(
+        items,
+        key=lambda it: (it["local_id"] if isinstance(it["local_id"], int) and it["local_id"] >= 1 else 10**18, it["uid"]),
+    )
+    assigned = {}
+    used = set()
+    deferred = []
+    for item in ordered:
+        lid = item["local_id"]
+        if isinstance(lid, int) and lid >= 1 and lid not in used:
+            assigned[item["uid"]] = lid
+            used.add(lid)
+        else:
+            deferred.append(item)
+    next_id = 1
+    for item in deferred:
+        while next_id in used:
+            next_id += 1
+        assigned[item["uid"]] = next_id
+        used.add(next_id)
+        next_id += 1
+    return assigned
+
+
+def _validate_safe_rel_store_dir(raw: str, project_root: Path) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValidationError("sync.json 中的 store_dir 不能为空")
+    cleaned = raw.strip()
+    if any(ord(ch) < 32 for ch in cleaned) or "\\" in cleaned:
+        raise ValidationError("store_dir 必须是项目内的安全相对路径")
+    rel = Path(cleaned)
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+        raise ValidationError("store_dir 必须是项目内的相对路径，不能包含 '..' 或绝对路径")
+    root_resolved = project_root.resolve()
+    cur = root_resolved
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ForbiddenError(f"同步目录路径包含软链接，已拒绝访问：{cur}")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ForbiddenError("store_dir 超出项目根目录范围，已拒绝访问") from exc
+    if resolved == root_resolved:
+        raise ValidationError("store_dir 不能直接指向项目根目录，请使用子目录（如 .inkloop/store）")
+    return resolved
+
+
+def _check_not_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ForbiddenError(f"{label} 是软链接，已拒绝访问：{path}")
+
+
+def _atomic_write_bytes(target: Path, content: bytes) -> None:
+    _check_not_symlink(target.parent, "目标目录")
+    _check_not_symlink(target, "目标文件")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+@dataclass(frozen=True)
+class SyncConfig:
+    """Resolved text persistence configuration for an Inkloop project."""
+
+    enabled: bool
+    mode: str  # "disabled" | "repo" | "external"
+    store_dir: Optional[Path]
+    store_dir_label: str = ""
+    format_version: int = FORMAT_VERSION
+    config_path: Optional[Path] = None
+
+
+class SyncManager:
+    """Coordinates Git-friendly text persistence, conflict detection, and SQLite cache rebuild."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path).resolve()
+        self.inkloop_dir = self.db_path.parent
+        self.project_root = self.inkloop_dir.parent
+        self.repo_config_path = self.inkloop_dir / SYNC_CONFIG_NAME
+        self.local_config_path = self.inkloop_dir / SYNC_LOCAL_CONFIG_NAME
+        self.lock_path = self.inkloop_dir / SYNC_LOCK_NAME
+        self.gitignore_path = self.inkloop_dir / ".gitignore"
+
+    def _display_rel(self, path: Path) -> str:
+        try:
+            return path.resolve().relative_to(self.project_root).as_posix()
+        except ValueError:
+            return str(path)
+
+    def load_config(self) -> SyncConfig:
+        """Load active sync configuration (local external override > committed sync.json > disabled)."""
+        if self.local_config_path.exists() or self.local_config_path.is_symlink():
+            _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
+            _check_not_symlink(self.local_config_path, SYNC_LOCAL_CONFIG_NAME)
+            raw = self._read_config_json(self.local_config_path)
+            if raw.get("enabled", True):
+                ext_raw = raw.get("external_store_dir")
+                if not isinstance(ext_raw, str) or not ext_raw.strip():
+                    raise ValidationError(f"{self.local_config_path} 缺少有效的 external_store_dir")
+                ext_path = Path(ext_raw).expanduser()
+                if not ext_path.is_absolute():
+                    ext_path = (self.project_root / ext_path).resolve()
+                else:
+                    ext_path = ext_path.resolve()
+                _check_not_symlink(ext_path, "外部同步目录")
+                return SyncConfig(
+                    enabled=True,
+                    mode="external",
+                    store_dir=ext_path,
+                    store_dir_label=str(ext_path),
+                    format_version=int(raw.get("format_version", FORMAT_VERSION)),
+                    config_path=self.local_config_path,
+                )
+
+        if self.repo_config_path.exists() or self.repo_config_path.is_symlink():
+            _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
+            _check_not_symlink(self.repo_config_path, SYNC_CONFIG_NAME)
+            raw = self._read_config_json(self.repo_config_path)
+            if not raw.get("enabled", False):
+                return SyncConfig(enabled=False, mode="disabled", store_dir=None, config_path=self.repo_config_path)
+            fmt = raw.get("format_version", FORMAT_VERSION)
+            if type(fmt) is not int or fmt != FORMAT_VERSION:
+                raise ValidationError(f"不支持的文本持久化格式版本：{fmt}（当前仅支持版本 {FORMAT_VERSION}）")
+            rel_str = raw.get("store_dir", DEFAULT_STORE_REL)
+            store_dir = _validate_safe_rel_store_dir(rel_str, self.project_root)
+            return SyncConfig(
+                enabled=True,
+                mode="repo",
+                store_dir=store_dir,
+                store_dir_label=self._display_rel(store_dir),
+                format_version=fmt,
+                config_path=self.repo_config_path,
+            )
+
+        return SyncConfig(enabled=False, mode="disabled", store_dir=None)
+
+    def _read_config_json(self, path: Path) -> dict:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValidationError(f"无法读取同步配置 {path}：{exc}") from exc
+        ranges = find_conflict_marker_ranges(text)
+        if ranges:
+            raise SyncConflictError(
+                [
+                    SyncConflict(
+                        path=self._display_rel(path),
+                        entity_type="format",
+                        entity_label="同步配置",
+                        lines=tuple(ranges),
+                        reason="检测到 Git 合并冲突标记",
+                    )
+                ]
+            )
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise SyncConflictError(
+                [
+                    SyncConflict(
+                        path=self._display_rel(path),
+                        entity_type="format",
+                        entity_label="同步配置",
+                        reason=f"JSON 解析失败：{exc}",
+                    )
+                ]
+            ) from exc
+        if not isinstance(data, dict):
+            raise ValidationError(f"同步配置格式无效：{path}")
+        return data
+
+    def is_enabled(self) -> bool:
+        if not (
+            self.local_config_path.exists()
+            or self.local_config_path.is_symlink()
+            or self.repo_config_path.exists()
+            or self.repo_config_path.is_symlink()
+        ):
+            return False
+        return self.load_config().enabled
+
+    def has_store_files(self, cfg: Optional[SyncConfig] = None) -> bool:
+        cfg = cfg or self.load_config()
+        if not cfg.enabled or cfg.store_dir is None:
+            return False
+        if not cfg.store_dir.is_dir():
+            return False
+        return (cfg.store_dir / "format.json").is_file() or (cfg.store_dir / "task.md").is_file()
+
+    def has_initialized_source(self) -> bool:
+        """Return True if sync is enabled and a text store directory exists (even if conflicted)."""
+        if not (
+            self.local_config_path.exists()
+            or self.local_config_path.is_symlink()
+            or self.repo_config_path.exists()
+            or self.repo_config_path.is_symlink()
+        ):
+            return False
+        try:
+            cfg = self.load_config()
+        except SyncConflictError:
+            return True
+        if not cfg.enabled or cfg.store_dir is None:
+            return False
+        return cfg.store_dir.is_dir() and (
+            (cfg.store_dir / "format.json").exists() or (cfg.store_dir / "task.md").exists()
+        )
+
+    @contextmanager
+    def sync_lock(self):
+        """Acquire cross-thread and cross-process exclusive lock for store <-> DB sync."""
+        _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
+        self.inkloop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_not_symlink(self.lock_path, "同步锁文件")
+        tlock = _thread_lock_for(self.lock_path)
+        with tlock:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(str(self.lock_path), flags, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ForbiddenError(f"同步锁文件是软链接，已拒绝访问：{self.lock_path}") from exc
+                raise
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                elif msvcrt is not None:  # pragma: no cover - Windows fallback
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                yield
+            finally:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:  # pragma: no cover - Windows fallback
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                finally:
+                    os.close(fd)
+
+    def _collect_managed_files(self, store_dir: Path) -> list:
+        """Return sorted list of (rel_posix, abs_path) for all managed files in store_dir."""
+        _check_not_symlink(store_dir, "文本持久化目录")
+        if not store_dir.is_dir():
+            return []
+        entries = []
+        for top_name in ("format.json", "task.md"):
+            p = store_dir / top_name
+            if p.exists() or p.is_symlink():
+                _check_not_symlink(p, f"同步文件 {top_name}")
+                if p.is_file():
+                    entries.append((top_name, p))
+        for sub_name in STORE_SUBDIRS:
+            sub_dir = store_dir / sub_name
+            if sub_dir.is_symlink():
+                raise ForbiddenError(f"同步子目录是软链接，已拒绝访问：{sub_dir}")
+            if not sub_dir.is_dir():
+                continue
+            expected_ext = ".md" if sub_name in ("nodes", "comments", "replies") else ".json"
+            for child in sorted(sub_dir.iterdir(), key=lambda x: x.name):
+                if child.name.startswith("."):
+                    continue
+                _check_not_symlink(child, f"同步文件 {sub_name}/{child.name}")
+                if child.is_file() and child.suffix == expected_ext:
+                    entries.append((f"{sub_name}/{child.name}", child))
+        entries.sort(key=lambda item: item[0])
+        return entries
+
+    @staticmethod
+    def compute_fingerprint_from_map(file_map: dict) -> str:
+        hasher = hashlib.sha256()
+        for rel in sorted(file_map):
+            raw = file_map[rel]
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(str(len(raw)).encode("ascii"))
+            hasher.update(b"\0")
+            hasher.update(raw)
+            hasher.update(b"\0")
+        return hasher.hexdigest()
+
+    def compute_store_fingerprint(self, store_dir: Path) -> str:
+        files = self._collect_managed_files(store_dir)
+        hasher = hashlib.sha256()
+        for rel, abs_path in files:
+            raw = abs_path.read_bytes()
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(str(len(raw)).encode("ascii"))
+            hasher.update(b"\0")
+            hasher.update(raw)
+            hasher.update(b"\0")
+        return hasher.hexdigest()
+
+    def render_store_files(self, conn: sqlite3.Connection) -> dict:
+        """Render complete deterministic file map {rel_posix: utf8_bytes} from a SQLite connection."""
+        backfill_missing_uids(conn)
+        task_row = conn.execute("SELECT title, goal, task_uid FROM task WHERE id=1").fetchone()
+        if not task_row:
+            raise ValidationError("任务数据库未初始化，无法导出文本持久化层")
+        task_uid = str(task_row["task_uid"])
+        file_map = {}
+        file_map["format.json"] = encode_json_document(
+            {"format_version": FORMAT_VERSION, "task_uid": task_uid}
+        ).encode("utf-8")
+        file_map["task.md"] = encode_md_document(
+            {"task_uid": task_uid, "title": task_row["title"]},
+            task_row["goal"] or "",
+        ).encode("utf-8")
+
+        node_uid_by_id = {}
+        node_rows = conn.execute(
+            "SELECT id, uid, title, body, status, deleted, kind, requirement_id, bound FROM node ORDER BY id ASC"
+        ).fetchall()
+        for r in node_rows:
+            node_uid_by_id[r["id"]] = r["uid"]
+
+        for r in node_rows:
+            req_uid = node_uid_by_id.get(r["requirement_id"]) if r["requirement_id"] is not None else None
+            meta = {
+                "bound": bool(r["bound"]),
+                "deleted": bool(r["deleted"]),
+                "id": int(r["id"]),
+                "kind": r["kind"],
+                "requirement_uid": req_uid,
+                "status": r["status"],
+                "title": r["title"],
+                "uid": r["uid"],
+            }
+            file_map[f"nodes/{r['uid']}.md"] = encode_md_document(meta, r["body"] or "").encode("utf-8")
+
+        for r in conn.execute("SELECT from_id, to_id, relation FROM node_edge ORDER BY from_id, to_id").fetchall():
+            from_uid = node_uid_by_id.get(r["from_id"])
+            to_uid = node_uid_by_id.get(r["to_id"])
+            if not from_uid or not to_uid:
+                continue
+            edge_data = {"from_uid": from_uid, "relation": r["relation"], "to_uid": to_uid}
+            file_map[f"edges/{from_uid}__{to_uid}.json"] = encode_json_document(edge_data).encode("utf-8")
+
+        comment_uid_by_id = {}
+        comment_rows = conn.execute(
+            "SELECT id, uid, node_id, body, created, edited, resolved, deleted FROM comment ORDER BY id ASC"
+        ).fetchall()
+        for r in comment_rows:
+            comment_uid_by_id[r["id"]] = r["uid"]
+            meta = {
+                "created": r["created"],
+                "deleted": bool(r["deleted"]),
+                "edited": r["edited"],
+                "id": int(r["id"]),
+                "node_uid": node_uid_by_id[r["node_id"]],
+                "resolved": bool(r["resolved"]),
+                "uid": r["uid"],
+            }
+            file_map[f"comments/{r['uid']}.md"] = encode_md_document(meta, r["body"] or "").encode("utf-8")
+
+        for r in conn.execute("SELECT id, uid, comment_id, body, created FROM reply ORDER BY id ASC").fetchall():
+            meta = {
+                "comment_uid": comment_uid_by_id[r["comment_id"]],
+                "created": r["created"],
+                "id": int(r["id"]),
+                "uid": r["uid"],
+            }
+            file_map[f"replies/{r['uid']}.md"] = encode_md_document(meta, r["body"] or "").encode("utf-8")
+
+        artifact_uid_by_id = {}
+        for r in conn.execute(
+            """SELECT id, uid, node_id, location, title, category, summary, freshness,
+                      stale_reason, updated_at, updated_by_node
+               FROM artifact ORDER BY id ASC"""
+        ).fetchall():
+            artifact_uid_by_id[r["id"]] = r["uid"]
+            data = {
+                "category": r["category"] or "",
+                "freshness": r["freshness"],
+                "id": int(r["id"]),
+                "location": r["location"],
+                "node_uid": node_uid_by_id.get(r["node_id"]) if r["node_id"] is not None else None,
+                "stale_reason": r["stale_reason"] or "",
+                "summary": r["summary"] or "",
+                "title": r["title"] or "",
+                "uid": r["uid"],
+                "updated_at": r["updated_at"],
+                "updated_by_node_uid": node_uid_by_id.get(r["updated_by_node"])
+                if r["updated_by_node"] is not None
+                else None,
+            }
+            file_map[f"artifacts/{r['uid']}.json"] = encode_json_document(data).encode("utf-8")
+
+        for r in conn.execute(
+            """SELECT id, uid, artifact_id, location, node_id, note, created, kind, version, content_sha256
+               FROM artifact_revision ORDER BY id ASC"""
+        ).fetchall():
+            data = {
+                "artifact_uid": artifact_uid_by_id[r["artifact_id"]],
+                "content_sha256": r["content_sha256"] or "",
+                "created": r["created"],
+                "id": int(r["id"]),
+                "kind": r["kind"],
+                "location": r["location"],
+                "node_uid": node_uid_by_id.get(r["node_id"]) if r["node_id"] is not None else None,
+                "note": r["note"] or "",
+                "uid": r["uid"],
+                "version": r["version"],
+            }
+            file_map[f"artifact_revisions/{r['uid']}.json"] = encode_json_document(data).encode("utf-8")
+
+        return file_map
+
+    def write_store_files(self, store_dir: Path, desired: dict) -> dict:
+        """Incrementally and atomically write changed store files and delete removed ones."""
+        _check_not_symlink(store_dir, "文本持久化目录")
+        store_dir.mkdir(parents=True, exist_ok=True)
+        for sub_name in STORE_SUBDIRS:
+            sub_dir = store_dir / sub_name
+            _check_not_symlink(sub_dir, f"同步子目录 {sub_name}")
+            sub_dir.mkdir(exist_ok=True)
+
+        existing = dict(self._collect_managed_files(store_dir))
+        written = 0
+        removed = 0
+        for rel, content in sorted(desired.items()):
+            target = store_dir / rel
+            if rel in existing:
+                try:
+                    if target.read_bytes() == content:
+                        continue
+                except OSError:
+                    pass
+            _atomic_write_bytes(target, content)
+            written += 1
+
+        for rel, abs_path in existing.items():
+            if rel not in desired:
+                abs_path.unlink()
+                removed += 1
+
+        return {"written": written, "removed": removed, "total": len(desired)}
+
+    def export_from_connection(self, conn: sqlite3.Connection, store_dir: Path) -> tuple:
+        """Export current SQLite connection state to store_dir; returns (fingerprint, stats)."""
+        desired = self.render_store_files(conn)
+        fingerprint = self.compute_fingerprint_from_map(desired)
+        stats = self.write_store_files(store_dir, desired)
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES('store_fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (fingerprint,),
+        )
+        conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES('last_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (now,),
+        )
+        return fingerprint, stats
+
+    def scan_conflicts_only(self, store_dir: Path) -> list:
+        """Quickly scan store_dir for Git merge conflict markers without full semantic import."""
+        conflicts = []
+        for rel, abs_path in self._collect_managed_files(store_dir):
+            entity_type = self._entity_type_for_rel(rel)
+            try:
+                text = abs_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                conflicts.append(
+                    SyncConflict(
+                        path=self._display_rel(abs_path),
+                        entity_type=entity_type,
+                        entity_label=abs_path.stem,
+                        reason=f"无法按 UTF-8 读取文件：{exc}",
+                    )
+                )
+                continue
+            ranges = find_conflict_marker_ranges(text)
+            if ranges:
+                conflicts.append(
+                    SyncConflict(
+                        path=self._display_rel(abs_path),
+                        entity_type=entity_type,
+                        entity_label=_best_effort_entity_label(entity_type, text, abs_path.stem),
+                        lines=tuple(ranges),
+                        reason="检测到 Git 合并冲突标记",
+                    )
+                )
+        return conflicts
+
+    @staticmethod
+    def _entity_type_for_rel(rel: str) -> str:
+        if rel == "format.json":
+            return "format"
+        if rel == "task.md":
+            return "task"
+        prefix = rel.split("/", 1)[0]
+        mapping = {
+            "nodes": "node",
+            "edges": "edge",
+            "comments": "comment",
+            "replies": "reply",
+            "artifacts": "artifact",
+            "artifact_revisions": "artifact_revision",
+        }
+        return mapping.get(prefix, "unknown")
+
+    def load_and_validate_store(self, store_dir: Path) -> dict:
+        """Load, parse, and fully validate the text store; raises SyncConflictError on any conflict."""
+        if not store_dir.is_dir():
+            raise ValidationError(f"文本持久化目录不存在：{store_dir}")
+        managed = self._collect_managed_files(store_dir)
+        by_rel = dict(managed)
+        conflicts = []
+
+        if "format.json" not in by_rel:
+            conflicts.append(
+                SyncConflict(
+                    path=self._display_rel(store_dir / "format.json"),
+                    entity_type="format",
+                    entity_label="格式清单",
+                    reason="缺少 format.json",
+                )
+            )
+        if "task.md" not in by_rel:
+            conflicts.append(
+                SyncConflict(
+                    path=self._display_rel(store_dir / "task.md"),
+                    entity_type="task",
+                    entity_label="任务信息",
+                    reason="缺少 task.md",
+                )
+            )
+
+        texts = {}
+        for rel, abs_path in managed:
+            entity_type = self._entity_type_for_rel(rel)
+            try:
+                text = abs_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                conflicts.append(
+                    SyncConflict(
+                        path=self._display_rel(abs_path),
+                        entity_type=entity_type,
+                        entity_label=abs_path.stem,
+                        reason=f"无法按 UTF-8 读取文件：{exc}",
+                    )
+                )
+                continue
+            ranges = find_conflict_marker_ranges(text)
+            if ranges:
+                conflicts.append(
+                    SyncConflict(
+                        path=self._display_rel(abs_path),
+                        entity_type=entity_type,
+                        entity_label=_best_effort_entity_label(entity_type, text, abs_path.stem),
+                        lines=tuple(ranges),
+                        reason="检测到 Git 合并冲突标记",
+                    )
+                )
+                continue
+            texts[rel] = text
+
+        parsed = {
+            "format": None,
+            "task": None,
+            "nodes": [],
+            "edges": [],
+            "comments": [],
+            "replies": [],
+            "artifacts": [],
+            "artifact_revisions": [],
+        }
+
+        for rel, text in sorted(texts.items()):
+            abs_path = by_rel[rel]
+            disp = self._display_rel(abs_path)
+            entity_type = self._entity_type_for_rel(rel)
+            stem = abs_path.stem
+            try:
+                if rel == "format.json":
+                    data = json.loads(text)
+                    if not isinstance(data, dict):
+                        raise ValueError("format.json 必须是 JSON 对象")
+                    if data.get("format_version") != FORMAT_VERSION:
+                        raise ValueError(f"不支持的格式版本：{data.get('format_version')}")
+                    t_uid = data.get("task_uid")
+                    if not isinstance(t_uid, str) or not t_uid.strip():
+                        raise ValueError("缺少有效的 task_uid")
+                    parsed["format"] = {"format_version": FORMAT_VERSION, "task_uid": t_uid.strip()}
+                elif rel == "task.md":
+                    meta, goal = decode_md_document(text)
+                    title = meta.get("title")
+                    t_uid = meta.get("task_uid")
+                    if not isinstance(title, str) or not title.strip():
+                        raise ValueError("task.md 缺少有效的 title")
+                    if not isinstance(t_uid, str) or not t_uid.strip():
+                        raise ValueError("task.md 缺少有效的 task_uid")
+                    parsed["task"] = {"task_uid": t_uid.strip(), "title": title.strip(), "goal": goal}
+                elif entity_type == "node":
+                    meta, body = decode_md_document(text)
+                    rec = self._validate_node_record(meta, body, stem)
+                    rec["_path"] = disp
+                    parsed["nodes"].append(rec)
+                elif entity_type == "edge":
+                    data = json.loads(text)
+                    rec = self._validate_edge_record(data, stem)
+                    rec["_path"] = disp
+                    parsed["edges"].append(rec)
+                elif entity_type == "comment":
+                    meta, body = decode_md_document(text)
+                    rec = self._validate_comment_record(meta, body, stem)
+                    rec["_path"] = disp
+                    parsed["comments"].append(rec)
+                elif entity_type == "reply":
+                    meta, body = decode_md_document(text)
+                    rec = self._validate_reply_record(meta, body, stem)
+                    rec["_path"] = disp
+                    parsed["replies"].append(rec)
+                elif entity_type == "artifact":
+                    data = json.loads(text)
+                    rec = self._validate_artifact_record(data, stem)
+                    rec["_path"] = disp
+                    parsed["artifacts"].append(rec)
+                elif entity_type == "artifact_revision":
+                    data = json.loads(text)
+                    rec = self._validate_artifact_revision_record(data, stem)
+                    rec["_path"] = disp
+                    parsed["artifact_revisions"].append(rec)
+            except (ValueError, KeyError, TypeError) as exc:
+                conflicts.append(
+                    SyncConflict(
+                        path=disp,
+                        entity_type=entity_type,
+                        entity_label=_best_effort_entity_label(entity_type, text, stem),
+                        reason=f"文件解析或字段校验失败：{exc}",
+                    )
+                )
+
+        if conflicts:
+            raise SyncConflictError(conflicts)
+
+        if parsed["format"]["task_uid"] != parsed["task"]["task_uid"]:
+            conflicts.append(
+                SyncConflict(
+                    path=self._display_rel(store_dir / "task.md"),
+                    entity_type="task",
+                    entity_label="任务信息",
+                    reason="task.md 与 format.json 的 task_uid 不一致",
+                )
+            )
+
+        # Cross-entity semantic validation
+        nodes_by_uid = {}
+        for rec in parsed["nodes"]:
+            if rec["uid"] in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="node",
+                        entity_label=f"节点 {rec['uid']}",
+                        reason="节点 UID 重复",
+                    )
+                )
+            nodes_by_uid[rec["uid"]] = rec
+
+        for rec in parsed["nodes"]:
+            if rec["requirement_uid"] is not None and rec["requirement_uid"] not in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="node",
+                        entity_label=f"节点 {rec['title']}",
+                        reason=f"引用的所属需求节点不存在：{rec['requirement_uid']}",
+                    )
+                )
+
+        edge_pairs = {}
+        for rec in parsed["edges"]:
+            pair = (rec["from_uid"], rec["to_uid"])
+            if rec["from_uid"] not in nodes_by_uid or rec["to_uid"] not in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="edge",
+                        entity_label=f"依赖边 {rec['from_uid']} -> {rec['to_uid']}",
+                        reason="依赖边引用了不存在的节点",
+                    )
+                )
+            elif pair in edge_pairs:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="edge",
+                        entity_label=f"依赖边 {rec['from_uid']} -> {rec['to_uid']}",
+                        reason=f"与 {edge_pairs[pair]['_path']} 重复定义了同一条边",
+                    )
+                )
+            else:
+                edge_pairs[pair] = rec
+
+        # DAG acyclicity check on live (non-deleted) nodes
+        if not conflicts:
+            cycle_edges = self._find_live_dag_cycle_edges(nodes_by_uid, parsed["edges"])
+            for edge_rec in cycle_edges:
+                conflicts.append(
+                    SyncConflict(
+                        path=edge_rec["_path"],
+                        entity_type="edge",
+                        entity_label=f"依赖边 {edge_rec['from_uid']} -> {edge_rec['to_uid']}",
+                        reason="并发合并引入了 DAG 循环依赖，请删除其中一条冲突边文件后重试",
+                    )
+                )
+
+        comments_by_uid = {}
+        for rec in parsed["comments"]:
+            if rec["node_uid"] not in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="comment",
+                        entity_label=f"评论 {rec['uid']}",
+                        reason=f"评论引用的节点不存在：{rec['node_uid']}",
+                    )
+                )
+            comments_by_uid[rec["uid"]] = rec
+
+        for rec in parsed["replies"]:
+            if rec["comment_uid"] not in comments_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="reply",
+                        entity_label=f"回复 {rec['uid']}",
+                        reason=f"回复引用的评论不存在：{rec['comment_uid']}",
+                    )
+                )
+
+        artifacts_by_uid = {}
+        artifact_targets = {}
+        for rec in parsed["artifacts"]:
+            if rec["node_uid"] is not None and rec["node_uid"] not in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="artifact",
+                        entity_label=f"产物 {rec['location']}",
+                        reason=f"产物引用的节点不存在：{rec['node_uid']}",
+                    )
+                )
+            if rec["updated_by_node_uid"] is not None and rec["updated_by_node_uid"] not in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="artifact",
+                        entity_label=f"产物 {rec['location']}",
+                        reason=f"产物同步来源节点不存在：{rec['updated_by_node_uid']}",
+                    )
+                )
+            target_key = (rec["node_uid"] or "", rec["location"])
+            if target_key in artifact_targets:
+                other = artifact_targets[target_key]
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="artifact",
+                        entity_label=f"产物 {rec['location']}",
+                        reason=f"与 {other['_path']} 重复关联了同一路径（{rec['location']}），请合并或删除重复条目",
+                    )
+                )
+            else:
+                artifact_targets[target_key] = rec
+            artifacts_by_uid[rec["uid"]] = rec
+
+        for rec in parsed["artifact_revisions"]:
+            if rec["artifact_uid"] not in artifacts_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="artifact_revision",
+                        entity_label=f"产物版本 {rec['uid']}",
+                        reason=f"演进记录引用的全局产物不存在：{rec['artifact_uid']}",
+                    )
+                )
+            if rec["node_uid"] is not None and rec["node_uid"] not in nodes_by_uid:
+                conflicts.append(
+                    SyncConflict(
+                        path=rec["_path"],
+                        entity_type="artifact_revision",
+                        entity_label=f"产物版本 {rec['uid']}",
+                        reason=f"演进记录引用的节点不存在：{rec['node_uid']}",
+                    )
+                )
+
+        if conflicts:
+            raise SyncConflictError(conflicts)
+
+        return parsed
+
+    @staticmethod
+    def _find_live_dag_cycle_edges(nodes_by_uid: dict, edges: list) -> list:
+        live_nodes = {uid for uid, rec in nodes_by_uid.items() if not rec["deleted"]}
+        live_edges = [e for e in edges if e["from_uid"] in live_nodes and e["to_uid"] in live_nodes]
+        indeg = {uid: 0 for uid in live_nodes}
+        adj = {uid: [] for uid in live_nodes}
+        for e in live_edges:
+            adj[e["from_uid"]].append(e["to_uid"])
+            indeg[e["to_uid"]] += 1
+        queue = deque(uid for uid, deg in indeg.items() if deg == 0)
+        visited = 0
+        while queue:
+            cur = queue.popleft()
+            visited += 1
+            for nxt in adj[cur]:
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    queue.append(nxt)
+        if visited == len(live_nodes):
+            return []
+        cyclic_nodes = {uid for uid, deg in indeg.items() if deg > 0}
+        return [e for e in live_edges if e["from_uid"] in cyclic_nodes and e["to_uid"] in cyclic_nodes]
+
+    @staticmethod
+    def _validate_uid(value, stem: str) -> str:
+        if not isinstance(value, str) or not UID_RE.match(value):
+            raise ValueError(f"无效的 uid：{value!r}")
+        if value != stem:
+            raise ValueError(f"文件名 {stem} 与 uid {value} 不一致")
+        return value
+
+    @staticmethod
+    def _validate_local_id(value) -> int:
+        if type(value) is not int or value < 1:
+            raise ValueError(f"无效的 id：{value!r}")
+        return value
+
+    def _validate_node_record(self, meta: dict, body: str, stem: str) -> dict:
+        uid = self._validate_uid(meta.get("uid"), stem)
+        local_id = self._validate_local_id(meta.get("id"))
+        title = meta.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("节点 title 不能为空")
+        status = NodeStatus.parse(meta.get("status")).value
+        kind = meta.get("kind")
+        if kind not in tuple(item.value for item in NodeKind):
+            raise ValueError(f"无效的节点类型：{kind!r}")
+        req_uid = meta.get("requirement_uid")
+        if req_uid is not None and (not isinstance(req_uid, str) or not UID_RE.match(req_uid)):
+            raise ValueError(f"无效的 requirement_uid：{req_uid!r}")
+        bound = meta.get("bound")
+        deleted = meta.get("deleted")
+        if type(bound) is not bool or type(deleted) is not bool:
+            raise ValueError("bound 与 deleted 必须是布尔值")
+        return {
+            "uid": uid,
+            "local_id": local_id,
+            "title": title.strip(),
+            "body": body,
+            "status": status,
+            "kind": kind,
+            "requirement_uid": req_uid,
+            "bound": bound,
+            "deleted": deleted,
+        }
+
+    def _validate_edge_record(self, data: dict, stem: str) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("边文件必须是 JSON 对象")
+        from_uid = data.get("from_uid")
+        to_uid = data.get("to_uid")
+        if not isinstance(from_uid, str) or not UID_RE.match(from_uid):
+            raise ValueError(f"无效的 from_uid：{from_uid!r}")
+        if not isinstance(to_uid, str) or not UID_RE.match(to_uid):
+            raise ValueError(f"无效的 to_uid：{to_uid!r}")
+        if from_uid == to_uid:
+            raise ValueError("不能将节点连接到自身")
+        expected_stem = f"{from_uid}__{to_uid}"
+        if stem != expected_stem:
+            raise ValueError(f"边文件名 {stem} 与端点 {expected_stem} 不一致")
+        relation = EdgeRelation.parse(data.get("relation")).value
+        return {"from_uid": from_uid, "to_uid": to_uid, "relation": relation}
+
+    def _validate_comment_record(self, meta: dict, body: str, stem: str) -> dict:
+        uid = self._validate_uid(meta.get("uid"), stem)
+        local_id = self._validate_local_id(meta.get("id"))
+        node_uid = meta.get("node_uid")
+        if not isinstance(node_uid, str) or not UID_RE.match(node_uid):
+            raise ValueError(f"无效的 node_uid：{node_uid!r}")
+        created = meta.get("created")
+        if not isinstance(created, str) or not created.strip():
+            raise ValueError("评论缺少 created 时间戳")
+        edited = meta.get("edited")
+        if edited is not None and not isinstance(edited, str):
+            raise ValueError("评论 edited 字段无效")
+        resolved = meta.get("resolved")
+        deleted = meta.get("deleted")
+        if type(resolved) is not bool or type(deleted) is not bool:
+            raise ValueError("resolved 与 deleted 必须是布尔值")
+        return {
+            "uid": uid,
+            "local_id": local_id,
+            "node_uid": node_uid,
+            "body": body,
+            "created": created,
+            "edited": edited,
+            "resolved": resolved,
+            "deleted": deleted,
+        }
+
+    def _validate_reply_record(self, meta: dict, body: str, stem: str) -> dict:
+        uid = self._validate_uid(meta.get("uid"), stem)
+        local_id = self._validate_local_id(meta.get("id"))
+        comment_uid = meta.get("comment_uid")
+        if not isinstance(comment_uid, str) or not UID_RE.match(comment_uid):
+            raise ValueError(f"无效的 comment_uid：{comment_uid!r}")
+        created = meta.get("created")
+        if not isinstance(created, str) or not created.strip():
+            raise ValueError("回复缺少 created 时间戳")
+        return {
+            "uid": uid,
+            "local_id": local_id,
+            "comment_uid": comment_uid,
+            "body": body,
+            "created": created,
+        }
+
+    def _validate_artifact_record(self, data: dict, stem: str) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("产物文件必须是 JSON 对象")
+        uid = self._validate_uid(data.get("uid"), stem)
+        local_id = self._validate_local_id(data.get("id"))
+        node_uid = data.get("node_uid")
+        if node_uid is not None and (not isinstance(node_uid, str) or not UID_RE.match(node_uid)):
+            raise ValueError(f"无效的 node_uid：{node_uid!r}")
+        location = data.get("location")
+        if not isinstance(location, str) or not location.strip():
+            raise ValueError("产物缺少 location")
+        freshness = ArtifactFreshness.parse(data.get("freshness", "current")).value
+        updated_by_node_uid = data.get("updated_by_node_uid")
+        if updated_by_node_uid is not None and (
+            not isinstance(updated_by_node_uid, str) or not UID_RE.match(updated_by_node_uid)
+        ):
+            raise ValueError(f"无效的 updated_by_node_uid：{updated_by_node_uid!r}")
+        updated_at = data.get("updated_at")
+        if updated_at is not None and not isinstance(updated_at, str):
+            raise ValueError("updated_at 必须是字符串或 null")
+        for key in ("title", "category", "summary", "stale_reason"):
+            val = data.get(key, "")
+            if not isinstance(val, str):
+                raise ValueError(f"产物 {key} 必须是字符串")
+        return {
+            "uid": uid,
+            "local_id": local_id,
+            "node_uid": node_uid,
+            "location": location,
+            "title": data.get("title", ""),
+            "category": data.get("category", ""),
+            "summary": data.get("summary", ""),
+            "freshness": freshness,
+            "stale_reason": data.get("stale_reason", ""),
+            "updated_at": updated_at,
+            "updated_by_node_uid": updated_by_node_uid,
+        }
+
+    def _validate_artifact_revision_record(self, data: dict, stem: str) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("产物版本文件必须是 JSON 对象")
+        uid = self._validate_uid(data.get("uid"), stem)
+        local_id = self._validate_local_id(data.get("id"))
+        artifact_uid = data.get("artifact_uid")
+        if not isinstance(artifact_uid, str) or not UID_RE.match(artifact_uid):
+            raise ValueError(f"无效的 artifact_uid：{artifact_uid!r}")
+        node_uid = data.get("node_uid")
+        if node_uid is not None and (not isinstance(node_uid, str) or not UID_RE.match(node_uid)):
+            raise ValueError(f"无效的 node_uid：{node_uid!r}")
+        location = data.get("location")
+        if not isinstance(location, str) or not location.strip():
+            raise ValueError("产物版本缺少 location")
+        kind = data.get("kind", "version")
+        if kind not in ("version", "check"):
+            raise ValueError(f"无效的版本类型：{kind!r}")
+        version = data.get("version")
+        if version is not None and type(version) is not int:
+            raise ValueError("version 必须是整数或 null")
+        created = data.get("created", "")
+        if not isinstance(created, str):
+            raise ValueError("created 必须是字符串")
+        note = data.get("note", "")
+        sha256 = data.get("content_sha256", "")
+        if not isinstance(note, str) or not isinstance(sha256, str):
+            raise ValueError("note 与 content_sha256 必须是字符串")
+        return {
+            "uid": uid,
+            "local_id": local_id,
+            "artifact_uid": artifact_uid,
+            "location": location,
+            "node_uid": node_uid,
+            "note": note,
+            "created": created,
+            "kind": kind,
+            "version": version,
+            "content_sha256": sha256,
+        }
+
+    def import_into_connection(self, conn: sqlite3.Connection, parsed: dict, fingerprint: str) -> dict:
+        """Replace SQLite content atomically from validated store data, preserving local instance_id & revisions."""
+        prev_task = conn.execute("SELECT task_uid, instance_id FROM task WHERE id=1").fetchone()
+        prev_task_uid = str(prev_task["task_uid"] or "") if prev_task else ""
+        prev_instance_id = str(prev_task["instance_id"] or "") if prev_task else ""
+
+        # Snapshot previous local content + revision by UID so open Web UI sessions detect pulled changes.
+        prev_nodes = {}
+        prev_node_uids = {}
+        for r in conn.execute("SELECT * FROM node").fetchall():
+            prev_node_uids[r["id"]] = r["uid"]
+        prev_incoming_edges = {}
+        for r in conn.execute("SELECT from_id, to_id, relation FROM node_edge").fetchall():
+            src_u = prev_node_uids.get(r["from_id"])
+            dst_u = prev_node_uids.get(r["to_id"])
+            if src_u and dst_u:
+                prev_incoming_edges.setdefault(dst_u, []).append((src_u, r["relation"]))
+        for r in conn.execute("SELECT * FROM node").fetchall():
+            if r["uid"]:
+                prev_nodes[r["uid"]] = (
+                    (
+                        r["title"],
+                        r["body"],
+                        r["status"],
+                        bool(r["deleted"]),
+                        r["kind"],
+                        prev_node_uids.get(r["requirement_id"]) if r["requirement_id"] is not None else None,
+                        bool(r["bound"]),
+                        tuple(sorted(prev_incoming_edges.get(r["uid"], ()))),
+                    ),
+                    int(r["revision"]),
+                )
+
+        prev_comment_uids = {}
+        for r in conn.execute("SELECT id, uid FROM comment").fetchall():
+            prev_comment_uids[r["id"]] = r["uid"]
+        prev_replies_by_comment = {}
+        for r in conn.execute("SELECT comment_id, uid, body, created FROM reply").fetchall():
+            cu = prev_comment_uids.get(r["comment_id"])
+            if cu:
+                prev_replies_by_comment.setdefault(cu, []).append((r["uid"], r["body"], r["created"]))
+        prev_comments = {}
+        for r in conn.execute("SELECT * FROM comment").fetchall():
+            if r["uid"]:
+                prev_comments[r["uid"]] = (
+                    (
+                        prev_node_uids.get(r["node_id"]),
+                        r["body"],
+                        r["created"],
+                        r["edited"],
+                        bool(r["resolved"]),
+                        bool(r["deleted"]),
+                        tuple(sorted(prev_replies_by_comment.get(r["uid"], ()))),
+                    ),
+                    int(r["revision"]),
+                )
+
+        prev_art_uids = {}
+        for r in conn.execute("SELECT id, uid FROM artifact").fetchall():
+            prev_art_uids[r["id"]] = r["uid"]
+        prev_art_revs = {}
+        for r in conn.execute("SELECT * FROM artifact_revision").fetchall():
+            au = prev_art_uids.get(r["artifact_id"])
+            if au:
+                prev_art_revs.setdefault(au, []).append(
+                    (
+                        r["uid"],
+                        r["location"],
+                        prev_node_uids.get(r["node_id"]) if r["node_id"] is not None else None,
+                        r["note"],
+                        r["created"],
+                        r["kind"],
+                        r["version"],
+                        r["content_sha256"],
+                    )
+                )
+        prev_artifacts = {}
+        for r in conn.execute("SELECT * FROM artifact").fetchall():
+            if r["uid"]:
+                prev_artifacts[r["uid"]] = (
+                    (
+                        prev_node_uids.get(r["node_id"]) if r["node_id"] is not None else None,
+                        r["location"],
+                        r["title"],
+                        r["category"],
+                        r["summary"],
+                        r["freshness"],
+                        r["stale_reason"],
+                        r["updated_at"],
+                        prev_node_uids.get(r["updated_by_node"]) if r["updated_by_node"] is not None else None,
+                        tuple(sorted(prev_art_revs.get(r["uid"], ()))),
+                    ),
+                    int(r["revision"]),
+                )
+
+        node_ids = _assign_stable_ids(parsed["nodes"])
+        comment_ids = _assign_stable_ids(parsed["comments"])
+        reply_ids = _assign_stable_ids(parsed["replies"])
+        artifact_ids = _assign_stable_ids(parsed["artifacts"])
+        rev_ids = _assign_stable_ids(parsed["artifact_revisions"])
+
+        new_incoming_edges = {}
+        for e in parsed["edges"]:
+            new_incoming_edges.setdefault(e["to_uid"], []).append((e["from_uid"], e["relation"]))
+        new_replies_by_comment = {}
+        for r in parsed["replies"]:
+            new_replies_by_comment.setdefault(r["comment_uid"], []).append((r["uid"], r["body"], r["created"]))
+        new_art_revs = {}
+        for r in parsed["artifact_revisions"]:
+            new_art_revs.setdefault(r["artifact_uid"], []).append(
+                (
+                    r["uid"],
+                    r["location"],
+                    r["node_uid"],
+                    r["note"],
+                    r["created"],
+                    r["kind"],
+                    r["version"],
+                    r["content_sha256"],
+                )
+            )
+
+        task_data = parsed["task"]
+        if prev_task_uid and prev_task_uid == task_data["task_uid"] and prev_instance_id:
+            instance_id = prev_instance_id
+        else:
+            instance_id = secrets.token_hex(16)
+
+        conn.execute("DELETE FROM artifact_revision")
+        conn.execute("DELETE FROM artifact")
+        conn.execute("DELETE FROM reply")
+        conn.execute("DELETE FROM comment")
+        conn.execute("DELETE FROM node_edge")
+        conn.execute("UPDATE node SET requirement_id=NULL")
+        conn.execute("DELETE FROM node")
+        conn.execute("DELETE FROM task")
+
+        conn.execute(
+            "INSERT INTO task(id, title, goal, instance_id, task_uid) VALUES(1, ?, ?, ?, ?)",
+            (task_data["title"], task_data["goal"], instance_id, task_data["task_uid"]),
+        )
+
+        # Insert nodes in two steps (requirement_id=NULL first, then update) to satisfy self-FK regardless of order.
+        for rec in sorted(parsed["nodes"], key=lambda it: node_ids[it["uid"]]):
+            nid = node_ids[rec["uid"]]
+            sig = (
+                rec["title"],
+                rec["body"],
+                rec["status"],
+                rec["deleted"],
+                rec["kind"],
+                rec["requirement_uid"],
+                rec["bound"],
+                tuple(sorted(new_incoming_edges.get(rec["uid"], ()))),
+            )
+            prev = prev_nodes.get(rec["uid"])
+            rev = 0 if prev is None else (prev[1] if prev[0] == sig else prev[1] + 1)
+            conn.execute(
+                """INSERT INTO node(id, uid, title, body, status, revision, deleted, kind, requirement_id, bound)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                (
+                    nid,
+                    rec["uid"],
+                    rec["title"],
+                    rec["body"],
+                    rec["status"],
+                    rev,
+                    1 if rec["deleted"] else 0,
+                    rec["kind"],
+                    1 if rec["bound"] else 0,
+                ),
+            )
+        for rec in parsed["nodes"]:
+            if rec["requirement_uid"] is not None:
+                conn.execute(
+                    "UPDATE node SET requirement_id=? WHERE id=?",
+                    (node_ids[rec["requirement_uid"]], node_ids[rec["uid"]]),
+                )
+
+        for e in sorted(parsed["edges"], key=lambda it: (node_ids[it["from_uid"]], node_ids[it["to_uid"]])):
+            conn.execute(
+                "INSERT INTO node_edge(from_id, to_id, relation) VALUES(?, ?, ?)",
+                (node_ids[e["from_uid"]], node_ids[e["to_uid"]], e["relation"]),
+            )
+
+        for rec in sorted(parsed["comments"], key=lambda it: comment_ids[it["uid"]]):
+            cid = comment_ids[rec["uid"]]
+            sig = (
+                rec["node_uid"],
+                rec["body"],
+                rec["created"],
+                rec["edited"],
+                rec["resolved"],
+                rec["deleted"],
+                tuple(sorted(new_replies_by_comment.get(rec["uid"], ()))),
+            )
+            prev = prev_comments.get(rec["uid"])
+            rev = 0 if prev is None else (prev[1] if prev[0] == sig else prev[1] + 1)
+            conn.execute(
+                """INSERT INTO comment(id, uid, node_id, body, created, edited, resolved, deleted, revision)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    cid,
+                    rec["uid"],
+                    node_ids[rec["node_uid"]],
+                    rec["body"],
+                    rec["created"],
+                    rec["edited"],
+                    1 if rec["resolved"] else 0,
+                    1 if rec["deleted"] else 0,
+                    rev,
+                ),
+            )
+
+        for rec in sorted(parsed["replies"], key=lambda it: reply_ids[it["uid"]]):
+            conn.execute(
+                "INSERT INTO reply(id, uid, comment_id, body, created) VALUES(?, ?, ?, ?, ?)",
+                (
+                    reply_ids[rec["uid"]],
+                    rec["uid"],
+                    comment_ids[rec["comment_uid"]],
+                    rec["body"],
+                    rec["created"],
+                ),
+            )
+
+        for rec in sorted(parsed["artifacts"], key=lambda it: artifact_ids[it["uid"]]):
+            aid = artifact_ids[rec["uid"]]
+            sig = (
+                rec["node_uid"],
+                rec["location"],
+                rec["title"],
+                rec["category"],
+                rec["summary"],
+                rec["freshness"],
+                rec["stale_reason"],
+                rec["updated_at"],
+                rec["updated_by_node_uid"],
+                tuple(sorted(new_art_revs.get(rec["uid"], ()))),
+            )
+            prev = prev_artifacts.get(rec["uid"])
+            rev = 0 if prev is None else (prev[1] if prev[0] == sig else prev[1] + 1)
+            conn.execute(
+                """INSERT INTO artifact(id, uid, node_id, location, title, category, summary, freshness,
+                                        stale_reason, updated_at, updated_by_node, revision)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    aid,
+                    rec["uid"],
+                    node_ids[rec["node_uid"]] if rec["node_uid"] is not None else None,
+                    rec["location"],
+                    rec["title"],
+                    rec["category"],
+                    rec["summary"],
+                    rec["freshness"],
+                    rec["stale_reason"],
+                    rec["updated_at"],
+                    node_ids[rec["updated_by_node_uid"]] if rec["updated_by_node_uid"] is not None else None,
+                    rev,
+                ),
+            )
+
+        for rec in sorted(parsed["artifact_revisions"], key=lambda it: rev_ids[it["uid"]]):
+            conn.execute(
+                """INSERT INTO artifact_revision(id, uid, artifact_id, location, node_id, note, created,
+                                                 kind, version, content_sha256)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    rev_ids[rec["uid"]],
+                    rec["uid"],
+                    artifact_ids[rec["artifact_uid"]],
+                    rec["location"],
+                    node_ids[rec["node_uid"]] if rec["node_uid"] is not None else None,
+                    rec["note"],
+                    rec["created"],
+                    rec["kind"],
+                    rec["version"],
+                    rec["content_sha256"],
+                ),
+            )
+
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES('store_fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (fingerprint,),
+        )
+        conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES('last_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (now,),
+        )
+        fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_errors:
+            raise ValidationError("重建本地 SQLite 索引时检测到外键约束异常")
+        return {
+            "nodes": len(parsed["nodes"]),
+            "edges": len(parsed["edges"]),
+            "comments": len(parsed["comments"]),
+            "replies": len(parsed["replies"]),
+            "artifacts": len(parsed["artifacts"]),
+            "artifact_revisions": len(parsed["artifact_revisions"]),
+            "fingerprint": fingerprint,
+        }
+
+    def ensure_inkloop_gitignore(self) -> None:
+        _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
+        self.inkloop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_not_symlink(self.gitignore_path, ".inkloop/.gitignore")
+        desired = INKLOOP_GITIGNORE_CONTENT.encode("utf-8")
+        if self.gitignore_path.is_file():
+            try:
+                if self.gitignore_path.read_bytes() == desired:
+                    return
+            except OSError:
+                pass
+        _atomic_write_bytes(self.gitignore_path, desired)
+
+    def check_root_gitignore_warning(self, cfg: SyncConfig) -> str:
+        """Warn if root .gitignore ignores .inkloop/ when using default .inkloop/store."""
+        if not cfg.enabled or cfg.mode != "repo" or cfg.store_dir is None:
+            return ""
+        rel_store = self._display_rel(cfg.store_dir)
+        if not (rel_store == ".inkloop" or rel_store.startswith(".inkloop/")):
+            return ""
+        root_gi = self.project_root / ".gitignore"
+        if not root_gi.is_file() or root_gi.is_symlink():
+            return ""
+        try:
+            lines = [line.strip() for line in root_gi.read_text(encoding="utf-8").splitlines()]
+        except OSError:
+            return ""
+        ignores_inkloop = any(line in (".inkloop", ".inkloop/", "/.inkloop", "/.inkloop/") for line in lines)
+        unignores = any(line.startswith("!.inkloop") for line in lines)
+        if ignores_inkloop and not unignores:
+            return (
+                "项目根 .gitignore 忽略了 .inkloop/；如需将文本持久化层提交到 Git，请将根 .gitignore 中的 "
+                ".inkloop/ 替换为由 .inkloop/.gitignore 精细忽略 task.db，或改用 --dir 指定其他目录。"
+            )
+        return ""
+
+    def enable(
+        self,
+        db,
+        *,
+        store_dir: Optional[str] = None,
+        external_dir: Optional[Path] = None,
+    ) -> dict:
+        """Enable Git text persistence for this project and perform initial export or rebuild."""
+        if store_dir is not None and external_dir is not None:
+            raise ValidationError("--dir 和 --external-dir 不能同时使用")
+        _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
+        self.inkloop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.sync_lock():
+            if external_dir is not None:
+                ext_path = Path(external_dir).expanduser()
+                if not ext_path.is_absolute():
+                    ext_path = (self.project_root / ext_path).resolve()
+                else:
+                    ext_path = ext_path.resolve()
+                _check_not_symlink(ext_path, "外部同步目录")
+                target_dir = ext_path
+                mode = "external"
+                cfg_payload = {
+                    "enabled": True,
+                    "format_version": FORMAT_VERSION,
+                    "external_store_dir": str(ext_path),
+                }
+                cfg_path = self.local_config_path
+            else:
+                rel_str = store_dir if store_dir is not None else DEFAULT_STORE_REL
+                target_dir = _validate_safe_rel_store_dir(rel_str, self.project_root)
+                rel_norm = self._display_rel(target_dir)
+                mode = "repo"
+                cfg_payload = {
+                    "enabled": True,
+                    "format_version": FORMAT_VERSION,
+                    "store_dir": rel_norm,
+                }
+                cfg_path = self.repo_config_path
+
+            store_has_data = target_dir.is_dir() and (
+                (target_dir / "format.json").exists() or (target_dir / "task.md").exists()
+            )
+            db_exists = db.exists()
+            if not db_exists and not store_has_data:
+                raise ValidationError("当前目录既没有任务数据库也没有现有文本持久化目录，请先运行 inkloop init 任务名称")
+
+            action = "exported"
+            stats = {}
+            if db_exists and not store_has_data:
+                # Export existing SQLite DB to text store
+                conn = db.connect()
+                try:
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        fingerprint, stats = self.export_from_connection(conn, target_dir)
+                finally:
+                    conn.close()
+                action = "exported"
+            elif store_has_data and not db_exists:
+                # Rebuild local SQLite DB from existing text store
+                parsed = self.load_and_validate_store(target_dir)
+                fingerprint = self.compute_store_fingerprint(target_dir)
+                stats = db._rebuild_from_parsed(parsed, fingerprint)
+                action = "rebuilt"
+            else:
+                # Both exist: check if already identical; refuse silent overwrite if diverged
+                parsed = self.load_and_validate_store(target_dir)
+                store_fp = self.compute_store_fingerprint(target_dir)
+                prev_cfg = self.load_config()
+                already_same_target = (
+                    prev_cfg.enabled
+                    and prev_cfg.store_dir is not None
+                    and prev_cfg.store_dir.resolve() == target_dir.resolve()
+                )
+                conn = db.connect()
+                try:
+                    row = conn.execute("SELECT value FROM sync_meta WHERE key='store_fingerprint'").fetchone()
+                    db_fp = row["value"] if row else ""
+                    rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn))
+                finally:
+                    conn.close()
+                if rendered_fp == store_fp or (already_same_target and db_fp == store_fp):
+                    if db_fp != store_fp:
+                        conn = db.connect()
+                        try:
+                            with conn:
+                                conn.execute("BEGIN IMMEDIATE")
+                                conn.execute(
+                                    "INSERT INTO sync_meta(key, value) VALUES('store_fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                    (store_fp,),
+                                )
+                        finally:
+                            conn.close()
+                    fingerprint = store_fp
+                    action = "unchanged"
+                    stats = {"nodes": len(parsed["nodes"]), "comments": len(parsed["comments"])}
+                else:
+                    raise ValidationError(
+                        f"本地数据库与现有文本持久化目录（{target_dir}）内容不一致，已拒绝静默覆盖。"
+                        "如需以文本层为准请运行 inkloop sync rebuild，如需以本地数据库为准请运行 inkloop sync export。"
+                    )
+
+            self.ensure_inkloop_gitignore()
+            _atomic_write_bytes(cfg_path, encode_json_document(cfg_payload).encode("utf-8"))
+            if mode == "repo" and self.local_config_path.exists() and not self.local_config_path.is_symlink():
+                self.local_config_path.unlink()
+
+            cfg = self.load_config()
+            return {
+                "enabled": True,
+                "mode": cfg.mode,
+                "action": action,
+                "store_dir": cfg.store_dir_label,
+                "config_path": self._display_rel(cfg_path),
+                "fingerprint": fingerprint,
+                "stats": stats,
+                "gitignore_warning": self.check_root_gitignore_warning(cfg),
+            }
+
+    def disable(self, db=None, *, remove_store: bool = False) -> dict:
+        """Disable text persistence and return to pure-local SQLite mode."""
+        with self.sync_lock():
+            cfg = self.load_config()
+            removed_store = False
+            store_dir = cfg.store_dir
+            if self.local_config_path.exists():
+                _check_not_symlink(self.local_config_path, SYNC_LOCAL_CONFIG_NAME)
+                self.local_config_path.unlink()
+            if self.repo_config_path.exists():
+                _check_not_symlink(self.repo_config_path, SYNC_CONFIG_NAME)
+                self.repo_config_path.unlink()
+            if db is not None and db.exists():
+                conn = db.connect()
+                try:
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute("DELETE FROM sync_meta WHERE key='store_fingerprint'")
+                finally:
+                    conn.close()
+            if remove_store and store_dir is not None and store_dir.is_dir():
+                _check_not_symlink(store_dir, "文本持久化目录")
+                if not (store_dir / "format.json").is_file():
+                    raise ValidationError(f"目标目录缺少 format.json，拒绝删除非 Inkloop 同步目录：{store_dir}")
+                shutil.rmtree(store_dir)
+                removed_store = True
+            return {
+                "enabled": False,
+                "removed_store": removed_store,
+                "store_dir": cfg.store_dir_label,
+            }
+
+    def status(self, db) -> dict:
+        """Inspect sync configuration, conflicts, and DB/store alignment without mutating data."""
+        try:
+            cfg = self.load_config()
+        except SyncConflictError as exc:
+            return {
+                "enabled": True,
+                "mode": "conflict",
+                "store_dir": "",
+                "db_exists": db.exists(),
+                "store_exists": False,
+                "in_sync": False,
+                "conflicts": [c.to_dict() for c in exc.conflicts],
+                "error": str(exc),
+            }
+
+        if not cfg.enabled or cfg.store_dir is None:
+            return {
+                "enabled": False,
+                "mode": "disabled",
+                "store_dir": "",
+                "db_exists": db.exists(),
+                "store_exists": False,
+                "in_sync": False,
+                "conflicts": [],
+            }
+
+        store_exists = cfg.store_dir.is_dir() and (
+            (cfg.store_dir / "format.json").exists() or (cfg.store_dir / "task.md").exists()
+        )
+        db_exists = db.exists()
+        conflicts = []
+        counts = {}
+        store_fp = ""
+        db_fp = ""
+
+        if store_exists:
+            try:
+                parsed = self.load_and_validate_store(cfg.store_dir)
+                store_fp = self.compute_store_fingerprint(cfg.store_dir)
+                counts = {
+                    "nodes": len(parsed["nodes"]),
+                    "edges": len(parsed["edges"]),
+                    "comments": len(parsed["comments"]),
+                    "replies": len(parsed["replies"]),
+                    "artifacts": len(parsed["artifacts"]),
+                    "artifact_revisions": len(parsed["artifact_revisions"]),
+                }
+            except SyncConflictError as exc:
+                conflicts = [c.to_dict() for c in exc.conflicts]
+
+        if db_exists:
+            try:
+                conn = db.connect()
+                try:
+                    row = conn.execute("SELECT value FROM sync_meta WHERE key='store_fingerprint'").fetchone()
+                    db_fp = row["value"] if row else ""
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                db_fp = ""
+
+        return {
+            "enabled": True,
+            "mode": cfg.mode,
+            "store_dir": cfg.store_dir_label,
+            "db_exists": db_exists,
+            "store_exists": store_exists,
+            "in_sync": bool(store_fp and db_fp and store_fp == db_fp and not conflicts),
+            "store_fingerprint": store_fp,
+            "db_fingerprint": db_fp,
+            "counts": counts,
+            "conflicts": conflicts,
+            "gitignore_warning": self.check_root_gitignore_warning(cfg),
+        }
+
+    def rebuild(self, db) -> dict:
+        """Validate text store and rebuild local SQLite index."""
+        with self.sync_lock():
+            cfg = self.load_config()
+            if not cfg.enabled or cfg.store_dir is None:
+                raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
+            parsed = self.load_and_validate_store(cfg.store_dir)
+            fingerprint = self.compute_store_fingerprint(cfg.store_dir)
+            counts = db._rebuild_from_parsed(parsed, fingerprint)
+            return {
+                "action": "rebuilt",
+                "store_dir": cfg.store_dir_label,
+                **counts,
+            }
+
+    def export(self, db) -> dict:
+        """Export current SQLite database into the configured text store (refusing to overwrite conflicts)."""
+        with self.sync_lock():
+            cfg = self.load_config()
+            if not cfg.enabled or cfg.store_dir is None:
+                raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
+            if not db.exists():
+                raise ValidationError("本地任务数据库不存在，请先运行 inkloop init 或 inkloop sync rebuild")
+            if cfg.store_dir.is_dir():
+                conflicts = self.scan_conflicts_only(cfg.store_dir)
+                if conflicts:
+                    raise SyncConflictError(conflicts)
+            conn = db.connect()
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    fingerprint, stats = self.export_from_connection(conn, cfg.store_dir)
+            finally:
+                conn.close()
+            self.ensure_inkloop_gitignore()
+            return {
+                "action": "exported",
+                "store_dir": cfg.store_dir_label,
+                "fingerprint": fingerprint,
+                **stats,
+            }

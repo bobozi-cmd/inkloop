@@ -22,6 +22,11 @@ class MigrationTests(InkloopTestCase):
               id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES node(id),
               body TEXT NOT NULL, created TEXT NOT NULL
           );
+          DROP TABLE reply;
+          CREATE TABLE reply (
+              id INTEGER PRIMARY KEY, comment_id INTEGER NOT NULL REFERENCES comment(id),
+              body TEXT NOT NULL, created TEXT NOT NULL
+          );
           PRAGMA user_version=0;
           INSERT INTO comment VALUES (1,1,'原评论','2026-01-01');
           INSERT INTO reply VALUES (1,1,'原回复','2026-01-02');
@@ -70,7 +75,7 @@ class MigrationTests(InkloopTestCase):
         self.assertEqual(ref, "A-01")
         view = json.loads(self.cli("show", "--json"))
         self.assertEqual(view["nodes"][0]["artifacts"], [{"id": "A-01", "location": "docs/spec.md"}])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
 
     def test_v3_and_v6_migration_seeds_global_artifact_revisions(self):
         for old_version in (3, 6):
@@ -90,7 +95,7 @@ class MigrationTests(InkloopTestCase):
                   PRAGMA user_version={old_version};
                 """)
                 view = json.loads(self.cli("show", "--json"))
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -148,7 +153,7 @@ class MigrationTests(InkloopTestCase):
           PRAGMA user_version=7;
         """)
         view = json.loads(self.cli("show", "--json"))
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
         art = view["artifacts"][0]
         self.assertEqual(art["revision"], 0)
         self.assertEqual(art["title"], "架构图")
@@ -177,7 +182,7 @@ class MigrationTests(InkloopTestCase):
           PRAGMA user_version=9;
         """)
         view = json.loads(self.cli("show", "--json"))
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertEqual(
             db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='node_stage_active'").fetchall(),
             [],
@@ -211,10 +216,83 @@ class MigrationTests(InkloopTestCase):
           PRAGMA foreign_keys=ON;
         """)
         self.cli("show", "--json")
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
         first_id = db.execute("SELECT instance_id FROM task WHERE id=1").fetchone()[0]
         self.assertEqual(len(first_id), 32)
         # Re-opening preserves the exact same persistent instance_id.
         self.cli("show", "--json")
         second_id = db.execute("SELECT instance_id FROM task WHERE id=1").fetchone()[0]
         self.assertEqual(first_id, second_id)
+
+    def test_v11_to_v12_migration_backfills_stable_uids_and_sync_meta(self):
+        self.cli("comment", "N-01", "待迁移评论")
+        self.cli("reply", "C-01", "待迁移回复")
+        db = sqlite3.connect(self.project / ".inkloop/task.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+          PRAGMA foreign_keys=OFF;
+          DROP TABLE IF EXISTS sync_meta;
+          ALTER TABLE task RENAME TO task_v11;
+          CREATE TABLE task (
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              title TEXT NOT NULL,
+              goal TEXT NOT NULL,
+              instance_id TEXT NOT NULL DEFAULT ''
+          );
+          INSERT INTO task(id, title, goal, instance_id) SELECT id, title, goal, instance_id FROM task_v11;
+          DROP TABLE task_v11;
+          DROP INDEX IF EXISTS node_uid_uq;
+          ALTER TABLE node RENAME TO node_v11;
+          CREATE TABLE node (
+              id INTEGER PRIMARY KEY,
+              title TEXT NOT NULL,
+              body TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN ('todo','active','done','blocked','rejected')),
+              revision INTEGER NOT NULL DEFAULT 0,
+              deleted INTEGER NOT NULL DEFAULT 0,
+              kind TEXT NOT NULL DEFAULT 'node' CHECK(kind IN ('node','request','design','implementation')),
+              requirement_id INTEGER REFERENCES node(id),
+              bound INTEGER NOT NULL DEFAULT 1
+          );
+          INSERT INTO node SELECT id, title, body, status, revision, deleted, kind, requirement_id, bound FROM node_v11;
+          DROP TABLE node_v11;
+          DROP INDEX IF EXISTS comment_uid_uq;
+          ALTER TABLE comment RENAME TO comment_v11;
+          CREATE TABLE comment (
+              id INTEGER PRIMARY KEY,
+              node_id INTEGER NOT NULL REFERENCES node(id),
+              body TEXT NOT NULL,
+              created TEXT NOT NULL,
+              edited TEXT,
+              resolved INTEGER NOT NULL DEFAULT 0,
+              deleted INTEGER NOT NULL DEFAULT 0,
+              revision INTEGER NOT NULL DEFAULT 0
+          );
+          INSERT INTO comment SELECT id, node_id, body, created, edited, resolved, deleted, revision FROM comment_v11;
+          DROP TABLE comment_v11;
+          DROP INDEX IF EXISTS reply_uid_uq;
+          ALTER TABLE reply RENAME TO reply_v11;
+          CREATE TABLE reply (
+              id INTEGER PRIMARY KEY,
+              comment_id INTEGER NOT NULL REFERENCES comment(id),
+              body TEXT NOT NULL,
+              created TEXT NOT NULL
+          );
+          INSERT INTO reply SELECT id, comment_id, body, created FROM reply_v11;
+          DROP TABLE reply_v11;
+          PRAGMA user_version=11;
+          PRAGMA foreign_keys=ON;
+        """)
+        view = json.loads(self.cli("show", "--json"))
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
+        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        task_uid = db.execute("SELECT task_uid FROM task WHERE id=1").fetchone()[0]
+        self.assertEqual(len(task_uid), 32)
+        node_uids = [r[0] for r in db.execute("SELECT uid FROM node ORDER BY id").fetchall()]
+        self.assertEqual(len(node_uids), 2)
+        self.assertEqual(len(set(node_uids)), 2)
+        self.assertTrue(all(u.startswith("n_") for u in node_uids))
+        self.assertTrue(db.execute("SELECT uid FROM comment WHERE id=1").fetchone()[0].startswith("c_"))
+        self.assertTrue(db.execute("SELECT uid FROM reply WHERE id=1").fetchone()[0].startswith("r_"))
+        self.assertEqual(view["nodes"][0]["comments"][0]["replies"][0]["body"], "待迁移回复")

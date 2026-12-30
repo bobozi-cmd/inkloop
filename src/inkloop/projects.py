@@ -24,9 +24,10 @@ except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 
 from .db import Database
-from .domain import ForbiddenError, NotFoundError, ServiceUnavailableError, ValidationError
+from .domain import ForbiddenError, InkloopError, NotFoundError, ServiceUnavailableError, SyncConflictError, ValidationError
 from .files import ArtifactFileService
 from .models import TaskService
+from .sync import SyncManager
 
 REGISTRY_ENV = "INKLOOP_REGISTRY"
 DEFAULT_REGISTRY_REL = Path(".inkloop") / "projects.json"
@@ -332,7 +333,7 @@ class ProjectRegistry:
         if not root.is_dir():
             raise ValidationError(f"项目目录不存在：{root}")
         db_file = root / ".inkloop" / "task.db"
-        if not db_file.is_file():
+        if not Database(db_file).is_initialized():
             raise ValidationError(f"目标目录尚未初始化 Inkloop 任务（缺少 {db_file}），请先运行 inkloop --project {root} init 任务名称")
         cleaned_alias = clean_alias(alias) if alias is not None else None
         with self._file_lock():
@@ -399,7 +400,7 @@ class ProjectRegistry:
             kept = []
             removed = []
             for entry in entries:
-                if entry.path.is_dir() and entry.db_path.is_file():
+                if entry.path.is_dir() and Database(entry.db_path).is_initialized():
                     kept.append(entry)
                 else:
                     removed.append(entry)
@@ -425,7 +426,7 @@ class ProjectContext:
     def check_available(self) -> tuple:
         if not self.entry.path.is_dir():
             return False, "项目目录不存在"
-        if not self.entry.db_path.is_file():
+        if not self.db.is_initialized():
             rel = ".inkloop/task.db" if self.entry.db_file is None else self.entry.db_path.name
             return False, f"缺少 {rel}"
         return True, ""
@@ -474,7 +475,7 @@ def _check_entry_files(entry: ProjectEntry) -> tuple:
     if not entry.path.is_dir():
         return False, "项目目录不存在"
     db_file = entry.db_path
-    if not db_file.is_file():
+    if not db_file.is_file() and not SyncManager(db_file).has_initialized_source():
         rel = ".inkloop/task.db" if entry.db_file is None else db_file.name
         return False, f"缺少 {rel}"
     return True, ""
@@ -545,8 +546,8 @@ class ProjectManager:
                 status, _, _ = precomputed_probes[entry.id]
             else:
                 status, _, _ = self._probe_project(entry)
-            if status in ("ok", "busy"):
-                # Pin and do not skip past a temporarily locked first project to silently route writes elsewhere.
+            if status in ("ok", "busy", "conflict"):
+                # Pin and do not skip past a temporarily locked or conflicted first project to silently route writes elsewhere.
                 chosen_id = entry.id
                 break
 
@@ -645,6 +646,8 @@ class ProjectManager:
         if not ok_fs:
             return ("unavailable", "", reason_fs), None, entry.db_path
         db_file = entry.db_path
+        if SyncManager(db_file).has_initialized_source():
+            return None, None, db_file
         try:
             st = db_file.stat()
             sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
@@ -657,8 +660,25 @@ class ProjectManager:
             return ("ok", cached[1], ""), sig, db_file
         return None, sig, db_file
 
-    def _probe_sqlite(self, db_file: Path, sig: tuple) -> tuple:
+    def _probe_sqlite(self, db_file: Path, sig: Optional[tuple]) -> tuple:
         """Open a short-lived read-only SQLite probe OUTSIDE self._lock."""
+        if sig is None:
+            try:
+                Database(db_file, connect_timeout=self._probe_timeout).ensure_synced()
+            except SyncConflictError as exc:
+                first_summary = exc.conflicts[0].format_summary() if exc.conflicts else str(exc)
+                return "conflict", "", f"同步冲突：{first_summary}"
+            except InkloopError as exc:
+                return "unavailable", "", str(exc)
+            except sqlite3.Error as exc:
+                if is_sqlite_busy(exc):
+                    return "busy", "", "数据库正忙，请稍后重试"
+                return "unavailable", "", "无法读取任务数据库"
+            try:
+                st = db_file.stat()
+                sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            except OSError:
+                return "unavailable", "", "无法访问任务数据库"
         try:
             db_uri = db_file.resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(db_uri, uri=True, timeout=self._probe_timeout)) as conn:
@@ -732,6 +752,7 @@ class ProjectManager:
                 {
                     "available": status == "ok",
                     "busy": status == "busy",
+                    "conflict": status == "conflict",
                     "task_title": task_title,
                     "error": error,
                 }
@@ -809,6 +830,9 @@ class ProjectManager:
             return cached_ctx, meta
 
         status, _, reason = self._probe_project(entry)
+        if status == "conflict":
+            # Re-run ensure_synced to propagate full SyncConflictError with structured conflict locations.
+            Database(entry.db_path, connect_timeout=self._probe_timeout).ensure_synced()
         if status == "busy":
             raise ServiceUnavailableError(reason, code="project_busy")
         if status != "ok":

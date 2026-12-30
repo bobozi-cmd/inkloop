@@ -244,16 +244,116 @@ def _assign_stable_ids(items: list) -> dict:
 
 
 def _any_id_reassigned(prev_id_to_uid: dict, new_uid_to_id: dict) -> bool:
-    """Return True if any existing integer ID changed its UID mapping or moved to a new ID."""
-    new_id_to_uid = {nid: uid for uid, nid in new_uid_to_id.items()}
+    """Return True if any existing (id -> uid) disappeared or changed, preventing ID reuse across stale sessions."""
     for old_id, old_uid in prev_id_to_uid.items():
         if not old_uid:
             continue
-        if old_id in new_id_to_uid and new_id_to_uid[old_id] != old_uid:
-            return True
-        if old_uid in new_uid_to_id and new_uid_to_id[old_uid] != old_id:
+        if new_uid_to_id.get(old_uid) != old_id:
             return True
     return False
+
+
+def compute_db_content_digest(conn: sqlite3.Connection) -> str:
+    """Compute a read-only deterministic SHA-256 digest of all 7 business tables (detects old-CLI/external writes)."""
+    task_row = conn.execute("SELECT title, goal, task_uid FROM task WHERE id=1").fetchone()
+    payload = {
+        "task": [task_row["title"], task_row["goal"], task_row["task_uid"]] if task_row else None,
+        "nodes": [
+            [
+                r["id"],
+                r["uid"],
+                r["title"],
+                r["body"],
+                r["status"],
+                r["deleted"],
+                r["kind"],
+                r["requirement_id"],
+                r["bound"],
+            ]
+            for r in conn.execute(
+                "SELECT id, uid, title, body, status, deleted, kind, requirement_id, bound FROM node ORDER BY id ASC"
+            ).fetchall()
+        ],
+        "edges": [
+            [r["from_id"], r["to_id"], r["relation"]]
+            for r in conn.execute("SELECT from_id, to_id, relation FROM node_edge ORDER BY from_id ASC, to_id ASC").fetchall()
+        ],
+        "comments": [
+            [r["id"], r["uid"], r["node_id"], r["body"], r["created"], r["edited"], r["resolved"], r["deleted"]]
+            for r in conn.execute(
+                "SELECT id, uid, node_id, body, created, edited, resolved, deleted FROM comment ORDER BY id ASC"
+            ).fetchall()
+        ],
+        "replies": [
+            [r["id"], r["uid"], r["comment_id"], r["body"], r["created"]]
+            for r in conn.execute("SELECT id, uid, comment_id, body, created FROM reply ORDER BY id ASC").fetchall()
+        ],
+        "artifacts": [
+            [
+                r["id"],
+                r["uid"],
+                r["node_id"],
+                r["location"],
+                r["title"],
+                r["category"],
+                r["summary"],
+                r["freshness"],
+                r["stale_reason"],
+                r["updated_at"],
+                r["updated_by_node"],
+            ]
+            for r in conn.execute(
+                """SELECT id, uid, node_id, location, title, category, summary, freshness,
+                          stale_reason, updated_at, updated_by_node
+                   FROM artifact ORDER BY id ASC"""
+            ).fetchall()
+        ],
+        "artifact_revisions": [
+            [
+                r["id"],
+                r["uid"],
+                r["artifact_id"],
+                r["location"],
+                r["node_id"],
+                r["note"],
+                r["created"],
+                r["kind"],
+                r["version"],
+                r["content_sha256"],
+            ]
+            for r in conn.execute(
+                """SELECT id, uid, artifact_id, location, node_id, note, created, kind, version, content_sha256
+                   FROM artifact_revision ORDER BY id ASC"""
+            ).fetchall()
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+class StoreWriteTransaction:
+    """Holds rollback journal for multi-file store writes until SQLite commit succeeds."""
+
+    def __init__(self, applied: list, backups: dict, stats: dict, fingerprint: str):
+        self._applied = list(applied)
+        self._backups = dict(backups)
+        self.stats = dict(stats)
+        self.fingerprint = fingerprint
+        self._rolled_back = False
+
+    def rollback(self) -> None:
+        if self._rolled_back:
+            return
+        self._rolled_back = True
+        for target in reversed(self._applied):
+            old_bytes = self._backups.get(target)
+            try:
+                if old_bytes is None:
+                    target.unlink()
+                else:
+                    _atomic_write_bytes(target, old_bytes)
+            except OSError:
+                pass
 
 
 def _validate_safe_rel_store_dir(raw: str, project_root: Path) -> Path:
@@ -616,13 +716,17 @@ class SyncManager:
             raise ValidationError(f"同步配置格式无效：{path}")
         return data
 
-    def is_enabled(self) -> bool:
-        if not (
+    def has_sync_config(self) -> bool:
+        """Fast check for presence of local or repo sync config file."""
+        return (
             self.local_config_path.exists()
             or self.local_config_path.is_symlink()
             or self.repo_config_path.exists()
             or self.repo_config_path.is_symlink()
-        ):
+        )
+
+    def is_enabled(self) -> bool:
+        if not self.has_sync_config():
             return False
         return self.load_config().enabled
 
@@ -739,9 +843,10 @@ class SyncManager:
             hasher.update(b"\0")
         return hasher.hexdigest()
 
-    def render_store_files(self, conn: sqlite3.Connection) -> dict:
+    def render_store_files(self, conn: sqlite3.Connection, *, backfill: bool = True) -> dict:
         """Render complete deterministic file map {rel_posix: utf8_bytes} from a SQLite connection."""
-        backfill_missing_uids(conn)
+        if backfill:
+            backfill_missing_uids(conn)
         task_row = conn.execute("SELECT title, goal, task_uid FROM task WHERE id=1").fetchone()
         if not task_row:
             raise ValidationError("任务数据库未初始化，无法导出文本持久化层")
@@ -854,8 +959,12 @@ class SyncManager:
 
         return file_map
 
-    def write_store_files(self, store_dir: Path, desired: dict) -> dict:
-        """Incrementally, atomically, and recoverably apply multi-file store updates with rollback on error."""
+    def write_store_files(self, store_dir: Path, desired: dict) -> StoreWriteTransaction:
+        """Incrementally, atomically, and recoverably apply multi-file store updates.
+
+        Returns a ``StoreWriteTransaction`` so callers can roll back disk files if a subsequent
+        SQLite ``commit()`` fails (e.g. due to a concurrent read lock timeout).
+        """
         _check_not_symlink(store_dir, "文本持久化目录")
         store_dir.mkdir(parents=True, exist_ok=True)
         for sub_name in STORE_SUBDIRS:
@@ -876,12 +985,26 @@ class SyncManager:
             to_write.append((rel, target, content))
 
         to_delete = []
+        blocking_unknown = []
         for rel, abs_path in sorted(existing.items()):
-            if rel not in desired and _file_looks_like_inkloop_entity(rel, abs_path):
-                to_delete.append((rel, abs_path))
+            if rel not in desired:
+                if _file_looks_like_inkloop_entity(rel, abs_path):
+                    to_delete.append((rel, abs_path))
+                else:
+                    blocking_unknown.append(
+                        SyncConflict(
+                            path=self._display_rel(abs_path),
+                            entity_type=self._entity_type_for_rel(rel),
+                            entity_label=abs_path.stem,
+                            reason="文件名符合 Inkloop UID 规则但格式损坏或无法确认归属，已保留原文件未删除；请先手工移走或修复后重试",
+                        )
+                    )
+        if blocking_unknown:
+            raise SyncConflictError(blocking_unknown)
 
+        fingerprint = self.compute_fingerprint_from_map(desired)
         if not to_write and not to_delete:
-            return {"written": 0, "removed": 0, "total": len(desired)}
+            return StoreWriteTransaction([], {}, {"written": 0, "removed": 0, "total": len(desired)}, fingerprint)
 
         # Phase 1: Stage all temp files and snapshot previous bytes before touching any live file.
         staged = []
@@ -918,25 +1041,23 @@ class SyncManager:
                     tmp_path.unlink()
                 except OSError:
                     pass
-            for target in reversed(applied):
-                old_bytes = backups.get(target)
-                try:
-                    if old_bytes is None:
-                        target.unlink()
-                    else:
-                        _atomic_write_bytes(target, old_bytes)
-                except OSError:
-                    pass
+            StoreWriteTransaction(applied, backups, {}, fingerprint).rollback()
             raise
 
-        return {"written": len(to_write), "removed": len(to_delete), "total": len(desired)}
+        return StoreWriteTransaction(
+            applied,
+            backups,
+            {"written": len(to_write), "removed": len(to_delete), "total": len(desired)},
+            fingerprint,
+        )
 
     @staticmethod
-    def _write_sync_baseline(conn: sqlite3.Connection, fingerprint: str, task_uid: str) -> None:
+    def _write_sync_baseline(conn: sqlite3.Connection, fingerprint: str, task_uid: str, db_digest: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
         for key, value in (
             ("store_fingerprint", fingerprint),
             ("synced_task_uid", task_uid),
+            ("synced_db_digest", db_digest),
             ("local_dirty", "0"),
             ("last_synced_at", now),
         ):
@@ -954,18 +1075,26 @@ class SyncManager:
             "instance_id": str(task_row["instance_id"] or "") if task_row else "",
             "store_fingerprint": meta.get("store_fingerprint", ""),
             "synced_task_uid": meta.get("synced_task_uid", ""),
+            "synced_db_digest": meta.get("synced_db_digest", ""),
             "local_dirty": meta.get("local_dirty", "0") == "1",
         }
 
-    def export_from_connection(self, conn: sqlite3.Connection, store_dir: Path) -> tuple:
-        """Export current SQLite connection state to store_dir; returns (fingerprint, stats)."""
+    def export_from_connection(self, conn: sqlite3.Connection, store_dir: Path) -> StoreWriteTransaction:
+        """Export current SQLite connection state to store_dir and return a rollbackable StoreWriteTransaction."""
         desired = self.render_store_files(conn)
         task_row = conn.execute("SELECT task_uid FROM task WHERE id=1").fetchone()
         task_uid = str(task_row["task_uid"])
-        fingerprint = self.compute_fingerprint_from_map(desired)
-        stats = self.write_store_files(store_dir, desired)
-        self._write_sync_baseline(conn, fingerprint, task_uid)
-        return fingerprint, stats
+        db_digest = compute_db_content_digest(conn)
+        tx = self.write_store_files(store_dir, desired)
+        try:
+            actual_fp = self.compute_store_fingerprint(store_dir)
+            if actual_fp != tx.fingerprint:
+                raise ValidationError("导出后检测到文本持久化目录仍包含未清理文件，请检查同步目录后重试")
+            self._write_sync_baseline(conn, tx.fingerprint, task_uid, db_digest)
+        except BaseException:
+            tx.rollback()
+            raise
+        return tx
 
     def scan_conflicts_only(self, store_dir: Path) -> list:
         """Quickly scan store_dir for Git conflict markers and Git unmerged index entries."""
@@ -1564,17 +1693,33 @@ class SyncManager:
         }
 
     def check_auto_sync_plan(self, db, cfg: SyncConfig) -> tuple:
-        """Unified safety check for both read and write paths.
+        """Unified safety check for both read, write, and normal export paths.
 
         Returns ``(action, parsed, store_fp)`` where ``action`` is one of:
         ``"noop"`` | ``"rebuild"`` | ``"adopt_baseline"``.
-        Raises ``SyncConflictError`` without mutating ``task.db`` whenever Git conflicts,
-        local pure-branch edits, missing sync baseline, or task_uid mismatch exist.
+        Raises ``SyncConflictError`` without mutating ``task.db`` whenever store files are missing,
+        Git conflicts exist, local DB diverged (including old-CLI writes), sync baseline is missing,
+        or ``task_uid`` does not match.
         """
         assert cfg.store_dir is not None
         git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
         if git_conflicts:
             raise SyncConflictError(git_conflicts)
+
+        if not self.has_store_files(cfg):
+            raise SyncConflictError(
+                [
+                    SyncConflict(
+                        path=cfg.store_dir_label or self._display_rel(cfg.store_dir),
+                        entity_type="format",
+                        entity_label="同步目录缺失",
+                        reason=(
+                            "已启用文本持久化层，但同步目录缺少有效任务文件（format.json / task.md），已暂停自动同步并保留本地库原样；"
+                            "请恢复缺失的文本文件，或显式运行 inkloop sync export --force 以本地库初始化文本层，或运行 inkloop sync disable 关闭同步"
+                        ),
+                    )
+                ]
+            )
 
         store_fp = self.compute_store_fingerprint(cfg.store_dir)
         if not db.exists():
@@ -1587,7 +1732,7 @@ class SyncManager:
             has_baseline = bool(state["store_fingerprint"] and state["synced_task_uid"])
             if not has_baseline:
                 parsed = self.load_and_validate_store(cfg.store_dir)
-                rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn))
+                rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
                 if rendered_fp == store_fp and state["task_uid"] == parsed["task"]["task_uid"]:
                     return "adopt_baseline", parsed, store_fp
                 raise SyncConflictError(
@@ -1604,7 +1749,13 @@ class SyncManager:
                     ]
                 )
 
-            if state["local_dirty"]:
+            current_db_digest = compute_db_content_digest(conn)
+            local_modified = (
+                state["local_dirty"]
+                or not state["synced_db_digest"]
+                or current_db_digest != state["synced_db_digest"]
+            )
+            if local_modified:
                 raise SyncConflictError(
                     [
                         SyncConflict(
@@ -1612,7 +1763,7 @@ class SyncManager:
                             entity_type="task",
                             entity_label="本地任务库分歧",
                             reason=(
-                                "本地任务库在未启用同步期间或纯本地分支上有未同步修改，已暂停自动同步以防覆盖或泄漏私有数据；"
+                                "本地任务库在未启用同步期间、纯本地分支或旧版本 CLI 下发生了未同步修改，已暂停自动同步以防覆盖或泄漏私有数据；"
                                 "请运行 inkloop sync rebuild 以共享文本层为准，或运行 inkloop sync export --force 以当前本地库覆盖文本层，或运行 inkloop sync disable 关闭同步"
                             ),
                         )
@@ -1940,7 +2091,8 @@ class SyncManager:
                 ),
             )
 
-        self._write_sync_baseline(conn, fingerprint, task_data["task_uid"])
+        db_digest = compute_db_content_digest(conn)
+        self._write_sync_baseline(conn, fingerprint, task_data["task_uid"], db_digest)
         fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_errors:
             raise ValidationError("重建本地 SQLite 索引时检测到外键约束异常")
@@ -2077,10 +2229,21 @@ class SyncManager:
                     if conflicts:
                         raise SyncConflictError(conflicts)
                 conn = db.connect()
+                store_tx = None
                 try:
-                    with conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        fingerprint, stats = self.export_from_connection(conn, target_dir)
+                    conn.execute("BEGIN IMMEDIATE")
+                    store_tx = self.export_from_connection(conn, target_dir)
+                    conn.commit()
+                    fingerprint = store_tx.fingerprint
+                    stats = store_tx.stats
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if store_tx is not None:
+                        store_tx.rollback()
+                    raise
                 finally:
                     conn.close()
                 action = "exported"
@@ -2102,9 +2265,15 @@ class SyncManager:
                 conn = db.connect()
                 try:
                     state = self._read_db_sync_state(conn)
-                    rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn))
+                    current_db_digest = compute_db_content_digest(conn)
+                    rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
                 finally:
                     conn.close()
+                local_unmodified = (
+                    not state["local_dirty"]
+                    and bool(state["synced_db_digest"])
+                    and current_db_digest == state["synced_db_digest"]
+                )
                 same_content = (
                     rendered_fp == store_fp
                     and state["task_uid"] == parsed["task"]["task_uid"]
@@ -2112,17 +2281,26 @@ class SyncManager:
                 )
                 same_clean_baseline = (
                     already_same_target
-                    and not state["local_dirty"]
+                    and local_unmodified
                     and state["store_fingerprint"] == store_fp
                     and state["synced_task_uid"] == parsed["task"]["task_uid"]
                 )
                 if same_content or same_clean_baseline:
-                    if state["store_fingerprint"] != store_fp or state["synced_task_uid"] != parsed["task"]["task_uid"]:
+                    if (
+                        state["store_fingerprint"] != store_fp
+                        or state["synced_task_uid"] != parsed["task"]["task_uid"]
+                        or state["synced_db_digest"] != current_db_digest
+                    ):
                         conn = db.connect()
                         try:
                             with conn:
                                 conn.execute("BEGIN IMMEDIATE")
-                                self._write_sync_baseline(conn, store_fp, parsed["task"]["task_uid"])
+                                self._write_sync_baseline(
+                                    conn,
+                                    store_fp,
+                                    parsed["task"]["task_uid"],
+                                    compute_db_content_digest(conn),
+                                )
                         finally:
                             conn.close()
                     fingerprint = store_fp
@@ -2223,7 +2401,7 @@ class SyncManager:
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
                         conn.execute(
-                            "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'local_dirty')"
+                            "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'synced_db_digest', 'local_dirty')"
                         )
                 finally:
                     conn.close()
@@ -2302,13 +2480,20 @@ class SyncManager:
                 try:
                     state = self._read_db_sync_state(conn)
                     db_fp = state["store_fingerprint"]
-                    local_dirty = state["local_dirty"]
+                    current_db_digest = compute_db_content_digest(conn)
+                    local_dirty = (
+                        state["local_dirty"]
+                        or (
+                            bool(state["store_fingerprint"] and state["synced_task_uid"])
+                            and (not state["synced_db_digest"] or current_db_digest != state["synced_db_digest"])
+                        )
+                    )
                 finally:
                     conn.close()
             except sqlite3.Error:
                 db_fp = ""
 
-        if store_exists and db_exists and not conflicts:
+        if db_exists and not conflicts:
             try:
                 self.check_auto_sync_plan(db, cfg)
             except SyncConflictError as exc:
@@ -2349,9 +2534,10 @@ class SyncManager:
     def export(self, db, *, force: bool = False) -> dict:
         """Export current SQLite database into the configured text store.
 
-        Normal export runs full semantic validation of the existing store first;
-        ``force=True`` allows overriding a diverged or semantically broken store from local DB
-        while still refusing active Git merge conflicts.
+        Normal export verifies baseline, task identity, local divergence, and ensures no
+        un-imported remote store updates will be overwritten. ``force=True`` explicitly overrides
+        a diverged/missing/broken store from local DB while still refusing active Git merge
+        conflicts, non-empty unmanaged directories, and blocking unknown UID-named files.
         """
         with self.sync_lock():
             cfg = self.load_config()
@@ -2359,29 +2545,50 @@ class SyncManager:
                 raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
             if not db.exists():
                 raise ValidationError("本地任务数据库不存在，请先运行 inkloop init 或 inkloop sync rebuild")
-            if cfg.store_dir.is_dir():
-                if force:
+
+            if force:
+                self._ensure_safe_target_dir_for_enable(cfg.store_dir)
+                if cfg.store_dir.is_dir():
                     conflicts = self.scan_conflicts_only(cfg.store_dir)
                     if conflicts:
                         raise SyncConflictError(conflicts)
-                elif self.has_store_files(cfg):
-                    # Full semantic validation before overwriting an existing store.
-                    self.load_and_validate_store(cfg.store_dir)
-                else:
-                    git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
-                    if git_conflicts:
-                        raise SyncConflictError(git_conflicts)
+            else:
+                action, _, _ = self.check_auto_sync_plan(db, cfg)
+                if action == "rebuild":
+                    raise SyncConflictError(
+                        [
+                            SyncConflict(
+                                path=cfg.store_dir_label or self._display_rel(cfg.store_dir),
+                                entity_type="task",
+                                entity_label="待导入远端更新",
+                                reason=(
+                                    "文本持久化层包含尚未导入本地库的远端更新，普通导出已拒绝覆盖；"
+                                    "请先运行 inkloop show 或 inkloop sync rebuild 导入远端更新，或确认以本地库覆盖时运行 inkloop sync export --force"
+                                ),
+                            )
+                        ]
+                    )
+
             conn = db.connect()
+            store_tx = None
             try:
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    fingerprint, stats = self.export_from_connection(conn, cfg.store_dir)
+                conn.execute("BEGIN IMMEDIATE")
+                store_tx = self.export_from_connection(conn, cfg.store_dir)
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                if store_tx is not None:
+                    store_tx.rollback()
+                raise
             finally:
                 conn.close()
             self.ensure_inkloop_gitignore()
             return {
                 "action": "exported",
                 "store_dir": cfg.store_dir_label,
-                "fingerprint": fingerprint,
-                **stats,
+                "fingerprint": store_tx.fingerprint,
+                **store_tx.stats,
             }

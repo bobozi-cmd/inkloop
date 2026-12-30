@@ -938,6 +938,262 @@ class GitTextPersistenceTests(unittest.TestCase):
         snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
         self.assertEqual([n["title"] for n in snap_b["nodes"]], ["节点一"])
 
+    def test_r2_p0_sync_json_without_store_blocks_ordinary_writes_without_creating_files(self):
+        proj = self.base / "missing-store-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "原有私密任务")
+        _run_cli(proj, "add", "已有私有节点")
+
+        # Only sync.json is pulled (store directory is missing)
+        (proj / ".inkloop" / "sync.json").write_text(
+            json.dumps({"enabled": True, "format_version": 1, "store_dir": ".inkloop/store"}) + "\n",
+            encoding="utf-8",
+        )
+        store_dir = proj / ".inkloop" / "store"
+        self.assertFalse(store_dir.exists())
+
+        # Ordinary add and show MUST fail and create ZERO shared files
+        err_add = _run_cli(proj, "add", "试图新增的节点", fail=True)
+        self.assertIn("缺少有效任务文件", err_add)
+        self.assertFalse(store_dir.exists())
+
+        err_show = _run_cli(proj, "show", fail=True)
+        self.assertIn("缺少有效任务文件", err_show)
+        self.assertFalse(store_dir.exists())
+
+        # Local DB remained intact (only original private node)
+        with sqlite3.connect(proj / ".inkloop" / "task.db") as conn:
+            titles = [r[0] for r in conn.execute("SELECT title FROM node ORDER BY id").fetchall()]
+        self.assertEqual(titles, ["已有私有节点"])
+
+        # Explicit `sync export --force` initializes store intentionally
+        res = json.loads(_run_cli(proj, "sync", "export", "--force", "--json"))
+        self.assertEqual(res["action"], "exported")
+        self.assertTrue((store_dir / "format.json").is_file())
+
+    def test_r2_p0_old_cli_edits_and_inserts_detected_via_db_content_digest(self):
+        repo = self.base / "old-cli-mix-repo"
+        repo.mkdir()
+        _run_git(repo, "init")
+        _run_git(repo, "checkout", "-b", "legacy")
+        (repo / "README.md").write_text("# base\n", encoding="utf-8")
+        _run_git(repo, "add", "README.md")
+        _run_git(repo, "commit", "-m", "base")
+
+        _run_git(repo, "checkout", "-b", "main")
+        _run_cli(repo, "init", "共享任务", "--sync")
+        _run_cli(repo, "add", "既有共享节点", "--body", "原始正文")
+        _run_git(repo, "add", ".inkloop")
+        _run_git(repo, "commit", "-m", "enable sync on main")
+
+        db_path = repo / ".inkloop" / "task.db"
+        store_nodes = repo / ".inkloop" / "store" / "nodes"
+
+        # Subcase 1: Simulate old CLI (1a4c916) editing an EXISTING node (UID already non-empty, local_dirty still '0')
+        _run_git(repo, "checkout", "legacy")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE node SET body='旧版本CLI私自编辑的正文', revision=revision+1 WHERE id=1")
+            conn.commit()
+        _run_git(repo, "checkout", "main")
+
+        st_edit = json.loads(_run_cli(repo, "sync", "status", "--json"))
+        self.assertTrue(st_edit["local_dirty"])
+        self.assertFalse(st_edit["in_sync"])
+        self.assertEqual(len(st_edit["conflicts"]), 1)
+        _run_cli(repo, "add", "不应泄漏的写入", fail=True)
+        store_text = "\n".join(p.read_text(encoding="utf-8") for p in store_nodes.glob("*.md"))
+        self.assertNotIn("旧版本CLI私自编辑的正文", store_text)
+
+        # Recover back to main store cleanly
+        _run_cli(repo, "sync", "rebuild")
+
+        # Subcase 2: Simulate old CLI (1a4c916) inserting a NEW private node (empty uid, local_dirty still '0')
+        _run_git(repo, "checkout", "legacy")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("INSERT INTO node(title, body, status) VALUES('旧版本CLI私有节点', '私有内容', 'todo')")
+            conn.commit()
+        _run_git(repo, "checkout", "main")
+
+        st_ins = json.loads(_run_cli(repo, "sync", "status", "--json"))
+        self.assertTrue(st_ins["local_dirty"])
+        self.assertFalse(st_ins["in_sync"])
+        _run_cli(repo, "add", "再次试图新增", fail=True)
+        store_text2 = "\n".join(p.read_text(encoding="utf-8") for p in store_nodes.glob("*.md"))
+        self.assertNotIn("旧版本CLI私有节点", store_text2)
+
+    def test_r2_p0_branch_switch_id_disappear_then_reuse_blocks_stale_http_write(self):
+        repo = self.base / "id-reuse-repo"
+        repo.mkdir()
+        _run_git(repo, "init")
+        _run_git(repo, "checkout", "-b", "main")
+        _run_cli(repo, "init", "分支编号复用测试", "--sync")
+        _run_cli(repo, "add", "主干节点一", "--body", "N-01")
+        _run_git(repo, "add", ".inkloop")
+        _run_git(repo, "commit", "-m", "main with N-01")
+
+        # Switch to topic and add N-02
+        _run_git(repo, "checkout", "-b", "topic")
+        self.assertEqual(_run_cli(repo, "add", "topic 节点二", "--body", "topic 正文"), "N-02")
+        _run_git(repo, "add", ".inkloop")
+        _run_git(repo, "commit", "-m", "topic adds N-02")
+
+        app = InkloopServer(repo / ".inkloop" / "task.db", port=0)
+        httpd = app.build_http_server()
+        port = httpd.server_port
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+
+        # Record topic's db_id and N-02 (revision 0)
+        st_topic, snap_topic = _http_json(f"http://127.0.0.1:{port}/api/task")
+        self.assertEqual(st_topic, 200)
+        topic_db_id = snap_topic["project"]["db_id"]
+        token = snap_topic["token"]
+        self.assertEqual([n["id"] for n in snap_topic["nodes"]], ["N-01", "N-02"])
+
+        # Switch back to main -> GET /api/task confirms N-02 disappeared and db_id rotated!
+        _run_git(repo, "checkout", "main")
+        st_main1, snap_main1 = _http_json(f"http://127.0.0.1:{port}/api/task")
+        self.assertEqual(st_main1, 200)
+        self.assertEqual([n["id"] for n in snap_main1["nodes"]], ["N-01"])
+        self.assertNotEqual(snap_main1["project"]["db_id"], topic_db_id)
+
+        # Add a new node on main reusing N-02 (revision 0)
+        self.assertEqual(_run_cli(repo, "add", "main 新节点二", "--body", "main 原始正文"), "N-02")
+
+        # Replay topic's stale POST /api/nodes/update targeting N-02 with topic_db_id & revision=0 -> MUST return 409!
+        code, resp = _http_json(
+            f"http://127.0.0.1:{port}/api/nodes/update",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Inkloop": token,
+                "X-Inkloop-Db": topic_db_id,
+            },
+            body={"id": "N-02", "revision": 0, "body": "来自 topic 旧页的误写草稿"},
+        )
+        self.assertEqual(code, 409)
+        self.assertEqual(resp["code"], "project_db_changed")
+
+        # Verify main's new N-02 body was NOT overwritten
+        st_main2, snap_main2 = _http_json(f"http://127.0.0.1:{port}/api/task")
+        self.assertEqual(st_main2, 200)
+        self.assertEqual(snap_main2["nodes"][1]["body"], "main 原始正文")
+
+    def test_r2_p1_normal_export_refuses_unimported_remote_updates_and_diverged_task_uid(self):
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+        _run_cli(dev_b, "show", "--json")
+
+        # Device A adds N-04 and pushes; Device B pulls WITHOUT running show
+        self.assertEqual(_run_cli(dev_a, "add", "远端新增节点四"), "N-04")
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "A adds N-04")
+        _run_git(dev_a, "push")
+
+        _run_git(dev_b, "pull", "--ff-only", "origin", "main")
+
+        # Normal `sync export` MUST refuse overwriting un-imported remote node!
+        err_exp = _run_cli(dev_b, "sync", "export", fail=True)
+        self.assertIn("尚未导入", err_exp)
+
+        # Remote node is still intact and visible on subsequent show
+        snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual([n["id"] for n in snap_b["nodes"]], ["N-01", "N-02", "N-03", "N-04"])
+        self.assertEqual(snap_b["nodes"][3]["title"], "远端新增节点四")
+
+        # Mismatched task_uid: normal `sync export` MUST refuse; `--force` succeeds
+        other = self.base / "other-task-uid"
+        other.mkdir()
+        _run_cli(other, "init", "另一个任务", "--sync")
+        _run_cli(other, "add", "其他节点")
+        import shutil
+
+        shutil.rmtree(dev_b / ".inkloop" / "store")
+        shutil.copytree(other / ".inkloop" / "store", dev_b / ".inkloop" / "store")
+        err_uid = _run_cli(dev_b, "sync", "export", fail=True)
+        self.assertIn("task_uid", err_uid)
+        res_force = json.loads(_run_cli(dev_b, "sync", "export", "--force", "--json"))
+        self.assertEqual(res_force["action"], "exported")
+
+    def test_r2_p1_sqlite_commit_lock_timeout_rolls_back_store_files(self):
+        proj = self.base / "lock-timeout-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "提交锁超时回滚测试", "--sync")
+        _run_cli(proj, "add", "原始节点一")
+
+        db_path = proj / ".inkloop" / "task.db"
+        store_nodes = proj / ".inkloop" / "store" / "nodes"
+        before_files = sorted(p.name for p in store_nodes.glob("*.md"))
+        self.assertEqual(len(before_files), 1)
+
+        # Hold an open SQLite SHARED read lock so writer's COMMIT times out with "database is locked"
+        reader = sqlite3.connect(db_path, isolation_level=None)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM node").fetchall()
+
+        writer_db = Database(db_path, connect_timeout=0.1)
+        writer_svc = TaskService(writer_db)
+        with self.assertRaises(sqlite3.OperationalError):
+            writer_svc.add_node("提交超时节点")
+
+        reader.execute("ROLLBACK")
+        reader.close()
+
+        # Both SQLite AND store MUST have ONLY the original node — failed write must NEVER resurrect!
+        after_files = sorted(p.name for p in store_nodes.glob("*.md"))
+        self.assertEqual(after_files, before_files)
+        snap = json.loads(_run_cli(proj, "show", "--json"))
+        self.assertEqual([n["title"] for n in snap["nodes"]], ["原始节点一"])
+
+    def test_r2_p2_force_export_refuses_corrupt_uid_named_blocking_file(self):
+        proj = self.base / "corrupt-uid-file-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "损坏UID文件测试", "--sync")
+        _run_cli(proj, "add", "健康节点")
+
+        bad_file = proj / ".inkloop" / "store" / "nodes" / "n_1798643370487_1234abcd.md"
+        bad_file.write_text("这是一份缺少 Frontmatter 的损坏文件\n", encoding="utf-8")
+
+        # `sync export --force` MUST NOT falsely report success while leaving bad_file blocking future reads
+        err_force = _run_cli(proj, "sync", "export", "--force", fail=True)
+        self.assertIn("n_1798643370487_1234abcd.md", err_force)
+        self.assertTrue(bad_file.is_file())  # preserved untouched for user inspection
+
+        # Once user removes the blocking file, force export succeeds and status is clean
+        bad_file.unlink()
+        res = json.loads(_run_cli(proj, "sync", "export", "--force", "--json"))
+        self.assertEqual(res["action"], "exported")
+        st = json.loads(_run_cli(proj, "sync", "status", "--json"))
+        self.assertTrue(st["in_sync"])
+        self.assertEqual(st["conflicts"], [])
+
+    def test_r2_p2_external_git_worktree_subdir_succeeds_while_root_refused(self):
+        sync_repo = self.base / "sync-branch-repo"
+        sync_repo.mkdir()
+        _run_git(sync_repo, "init")
+        _run_git(sync_repo, "checkout", "-b", "main")
+        (sync_repo / "README.md").write_text("# sync repo\n", encoding="utf-8")
+        _run_git(sync_repo, "add", "README.md")
+        _run_git(sync_repo, "commit", "-m", "init sync repo")
+
+        worktree = self.base / "inkloop-sync-worktree"
+        _run_git(sync_repo, "worktree", "add", "-b", "inkloop-sync", str(worktree))
+
+        proj = self.base / "app-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "业务项目")
+        _run_cli(proj, "add", "业务节点一")
+
+        # Worktree root contains .git -> refused cleanly
+        err_root = _run_cli(proj, "sync", "enable", "--external-dir", str(worktree), fail=True)
+        self.assertIn("非空", err_root)
+
+        # Dedicated subdirectory inside worktree -> succeeds cleanly!
+        res = json.loads(_run_cli(proj, "sync", "enable", "--external-dir", str(worktree / "store"), "--json"))
+        self.assertEqual(res["mode"], "external")
+        self.assertTrue((worktree / "store" / "format.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

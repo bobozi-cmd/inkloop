@@ -646,7 +646,7 @@ class ProjectManager:
         if not ok_fs:
             return ("unavailable", "", reason_fs), None, entry.db_path
         db_file = entry.db_path
-        if SyncManager(db_file).has_initialized_source():
+        if SyncManager(db_file).has_sync_config():
             return None, None, db_file
         try:
             st = db_file.stat()

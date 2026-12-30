@@ -9,7 +9,7 @@ import tempfile
 from typing import Optional
 
 from .domain import ConflictError, ValidationError, clean_text
-from .sync import SyncManager, backfill_missing_uids
+from .sync import SyncManager, backfill_missing_uids, compute_db_content_digest
 
 _EXPECTED_INSTANCE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "inkloop_expected_instance_id", default=None
@@ -345,7 +345,8 @@ class Database:
         try:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                self.sync._write_sync_baseline(conn, fingerprint, task_uid)
+                db_digest = compute_db_content_digest(conn)
+                self.sync._write_sync_baseline(conn, fingerprint, task_uid, db_digest)
         finally:
             conn.close()
 
@@ -356,22 +357,13 @@ class Database:
         cfg = self.sync.load_config()
         if not cfg.enabled or cfg.store_dir is None:
             return False
-        if not self.sync.has_store_files(cfg):
-            git_conflicts = self.sync.find_git_unmerged_conflicts(cfg.store_dir)
-            if git_conflicts:
-                from .domain import SyncConflictError
-
-                raise SyncConflictError(git_conflicts)
-            if self.exists():
-                return False
-            raise ValidationError(f"已启用文本持久化层，但同步目录缺少任务数据：{cfg.store_dir_label}")
 
         action, _, _ = self.sync.check_auto_sync_plan(self, cfg)
         if action == "noop":
             return False
         with self.sync.sync_lock():
             cfg = self.sync.load_config()
-            if not cfg.enabled or cfg.store_dir is None or not self.sync.has_store_files(cfg):
+            if not cfg.enabled or cfg.store_dir is None:
                 return False
             action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
             if action == "noop":
@@ -426,32 +418,34 @@ class Database:
         with self.sync.sync_lock():
             cfg = self.sync.load_config()
             if cfg.enabled and cfg.store_dir is not None:
-                if self.sync.has_store_files(cfg):
-                    action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
-                    if action == "rebuild" and parsed is not None:
-                        self._rebuild_from_parsed(parsed, store_fp)
-                    elif action == "adopt_baseline" and parsed is not None:
-                        self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
-                else:
-                    git_conflicts = self.sync.find_git_unmerged_conflicts(cfg.store_dir)
-                    if git_conflicts:
-                        from .domain import SyncConflictError
-
-                        raise SyncConflictError(git_conflicts)
+                action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
+                if action == "rebuild" and parsed is not None:
+                    self._rebuild_from_parsed(parsed, store_fp)
+                elif action == "adopt_baseline" and parsed is not None:
+                    self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
             conn = self.connect()
+            store_tx = None
             try:
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-                    self._check_expected_instance(conn)
-                    yield conn
-                    if cfg.enabled and cfg.store_dir is not None:
-                        self.sync.export_from_connection(conn, cfg.store_dir)
-                    else:
-                        backfill_missing_uids(conn)
-                        conn.execute(
-                            "INSERT INTO sync_meta(key, value) VALUES('local_dirty', '1') "
-                            "ON CONFLICT(key) DO UPDATE SET value='1'"
-                        )
+                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                self._check_expected_instance(conn)
+                yield conn
+                if cfg.enabled and cfg.store_dir is not None:
+                    store_tx = self.sync.export_from_connection(conn, cfg.store_dir)
+                else:
+                    backfill_missing_uids(conn)
+                    conn.execute(
+                        "INSERT INTO sync_meta(key, value) VALUES('local_dirty', '1') "
+                        "ON CONFLICT(key) DO UPDATE SET value='1'"
+                    )
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                if store_tx is not None:
+                    store_tx.rollback()
+                raise
             finally:
                 conn.close()
 

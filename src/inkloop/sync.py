@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from .domain import (
     ArtifactFreshness,
+    ConflictError,
     EdgeRelation,
     EntityRef,
     ForbiddenError,
@@ -132,12 +133,28 @@ def encode_json_document(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
 
+_MARKER_LINE_RE = re.compile(r"^\\*(?:<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)(?:$| )")
+_ESCAPED_MARKER_LINE_RE = re.compile(r"^\\+(?:<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)(?:$| )")
+_BODY_ENCODING_ESCAPED_MARKERS = "escaped-markers"
+
+
 def encode_md_document(meta: dict, body: str) -> str:
-    """Encode metadata as sorted JSON frontmatter followed by raw multiline Markdown body."""
-    front = json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True)
-    if body == "":
+    """Encode metadata as sorted JSON frontmatter followed by raw multiline Markdown body.
+
+    If ``body`` itself contains literal Git conflict marker blocks (e.g. inside a Markdown
+    example), reversibly escape only those marker lines so real Git merge conflicts remain
+    unambiguously detectable while user content round-trips losslessly.
+    """
+    out_meta = {k: v for k, v in meta.items() if k != "body_encoding"}
+    encoded_body = body
+    if body and find_conflict_marker_ranges(body):
+        out_meta["body_encoding"] = _BODY_ENCODING_ESCAPED_MARKERS
+        lines = body.replace("\r\n", "\n").split("\n")
+        encoded_body = "\n".join(("\\" + line if _MARKER_LINE_RE.match(line) else line) for line in lines)
+    front = json.dumps(out_meta, ensure_ascii=False, indent=2, sort_keys=True)
+    if encoded_body == "":
         return f"---\n{front}\n---\n"
-    return f"---\n{front}\n---\n{body}\n"
+    return f"---\n{front}\n---\n{encoded_body}\n"
 
 
 def decode_md_document(text: str) -> tuple:
@@ -160,6 +177,13 @@ def decode_md_document(text: str) -> tuple:
     rest = "\n".join(lines[end_idx + 1 :])
     if rest.endswith("\n"):
         rest = rest[:-1]
+    encoding = meta.get("body_encoding")
+    if encoding == _BODY_ENCODING_ESCAPED_MARKERS and rest:
+        rest = "\n".join(
+            (line[1:] if _ESCAPED_MARKER_LINE_RE.match(line) else line) for line in rest.split("\n")
+        )
+    elif encoding is not None and encoding != _BODY_ENCODING_ESCAPED_MARKERS:
+        raise ValueError(f"不支持的正文编码：{encoding!r}")
     return meta, rest
 
 
@@ -398,7 +422,7 @@ def _stage_temp_bytes(target: Path, content: bytes) -> Path:
             handle.flush()
             os.fsync(handle.fileno())
         return tmp_path
-    except Exception:
+    except BaseException:
         try:
             tmp_path.unlink()
         except OSError:
@@ -410,7 +434,7 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
     tmp_path = _stage_temp_bytes(target, content)
     try:
         os.replace(tmp_path, target)
-    except Exception:
+    except BaseException:
         try:
             tmp_path.unlink()
         except OSError:
@@ -758,19 +782,18 @@ class SyncManager:
         )
 
     @contextmanager
-    def sync_lock(self):
-        """Acquire cross-thread and cross-process exclusive lock for store <-> DB sync."""
-        _check_not_symlink(self.inkloop_dir, ".inkloop 目录")
-        self.inkloop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _check_not_symlink(self.lock_path, "同步锁文件")
-        tlock = _thread_lock_for(self.lock_path)
+    def _exclusive_file_lock(self, lock_path: Path, label: str):
+        _check_not_symlink(lock_path.parent, f"{label}目录")
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_not_symlink(lock_path, label)
+        tlock = _thread_lock_for(lock_path)
         with tlock:
             flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
             try:
-                fd = os.open(str(self.lock_path), flags, 0o600)
+                fd = os.open(str(lock_path), flags, 0o600)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
-                    raise ForbiddenError(f"同步锁文件是软链接，已拒绝访问：{self.lock_path}") from exc
+                    raise ForbiddenError(f"{label}是软链接，已拒绝访问：{lock_path}") from exc
                 raise
             try:
                 if fcntl is not None:
@@ -788,6 +811,24 @@ class SyncManager:
                         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 finally:
                     os.close(fd)
+
+    @contextmanager
+    def sync_lock(self):
+        """Acquire cross-thread and cross-process exclusive lock for this project's sync operations."""
+        with self._exclusive_file_lock(self.lock_path, "同步锁文件"):
+            yield
+
+    @contextmanager
+    def store_lock(self, store_dir: Optional[Path]):
+        """Acquire cross-project exclusive lock keyed by canonical store_dir path without polluting Git."""
+        if store_dir is None:
+            yield
+            return
+        digest = hashlib.sha256(str(store_dir.resolve()).encode("utf-8")).hexdigest()[:32]
+        uid_part = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+        lock_dir = Path(tempfile.gettempdir()) / f"inkloop-store-locks{uid_part}"
+        with self._exclusive_file_lock(lock_dir / f"{digest}.lock", "共享目录同步锁"):
+            yield
 
     def _collect_managed_files(self, store_dir: Path) -> list:
         """Return sorted list of (rel_posix, abs_path) ONLY for Inkloop-owned store files."""
@@ -1016,7 +1057,7 @@ class SyncManager:
                 staged.append((target, tmp_path))
             for rel, target in to_delete:
                 backups[target] = target.read_bytes()
-        except Exception:
+        except BaseException:
             for _, tmp_path in staged:
                 try:
                     tmp_path.unlink()
@@ -1024,7 +1065,7 @@ class SyncManager:
                     pass
             raise
 
-        # Phase 2: Commit swaps & deletions; roll back every applied file if any step fails.
+        # Phase 2: Commit swaps & deletions; roll back every applied file on ANY error or interrupt.
         applied = []
         pending_temps = {target: tmp_path for target, tmp_path in staged}
         try:
@@ -1035,7 +1076,7 @@ class SyncManager:
             for _, target in to_delete:
                 target.unlink()
                 applied.append(target)
-        except Exception:
+        except BaseException:
             for tmp_path in pending_temps.values():
                 try:
                     tmp_path.unlink()
@@ -1079,8 +1120,24 @@ class SyncManager:
             "local_dirty": meta.get("local_dirty", "0") == "1",
         }
 
-    def export_from_connection(self, conn: sqlite3.Connection, store_dir: Path) -> StoreWriteTransaction:
-        """Export current SQLite connection state to store_dir and return a rollbackable StoreWriteTransaction."""
+    def export_from_connection(
+        self,
+        conn: sqlite3.Connection,
+        store_dir: Path,
+        *,
+        expected_store_fp: Optional[str] = None,
+    ) -> StoreWriteTransaction:
+        """Export current SQLite connection state to store_dir with CAS check and rollbackable journal."""
+        if expected_store_fp is not None:
+            git_conflicts = self.find_git_unmerged_conflicts(store_dir)
+            if git_conflicts:
+                raise SyncConflictError(git_conflicts)
+            live_fp = self.compute_store_fingerprint(store_dir) if store_dir.is_dir() else ""
+            if live_fp != expected_store_fp:
+                raise ConflictError(
+                    "导出前检测到文本持久化目录已被其他写入者或 Git 操作更新，已中止本次写入以防覆盖新变更，请重试",
+                    code="sync_store_changed",
+                )
         desired = self.render_store_files(conn)
         task_row = conn.execute("SELECT task_uid FROM task WHERE id=1").fetchone()
         task_uid = str(task_row["task_uid"])
@@ -1893,7 +1950,10 @@ class SyncManager:
 
         node_ids = _assign_stable_ids(parsed["nodes"])
         comment_ids = _assign_stable_ids(parsed["comments"])
-        reply_ids = _assign_stable_ids(parsed["replies"])
+        # Assign reply IDs strictly in chronological (created, uid) order so merged concurrent replies
+        # never invert chronological order or falsely re-open pending status.
+        ordered_replies = sorted(parsed["replies"], key=lambda it: (it["created"], it["uid"]))
+        reply_ids = {rec["uid"]: idx for idx, rec in enumerate(ordered_replies, start=1)}
         artifact_ids = _assign_stable_ids(parsed["artifacts"])
         rev_ids = _assign_stable_ids(parsed["artifact_revisions"])
 
@@ -2212,114 +2272,129 @@ class SyncManager:
                 }
                 cfg_path = self.repo_config_path
 
-            store_has_data = self._ensure_safe_target_dir_for_enable(target_dir)
-            db_exists = db.exists()
-            if not db_exists and not store_has_data:
-                raise ValidationError("当前目录既没有任务数据库也没有现有文本持久化目录，请先运行 inkloop init 任务名称")
-            if source == "store" and not store_has_data:
-                raise ValidationError(f"指定了 --source store，但目标目录缺少有效文本持久化数据：{target_dir}")
-            if source == "db" and not db_exists:
-                raise ValidationError("指定了 --source db，但本地任务数据库不存在")
+            prev_cfg = self.load_config()
+            if (
+                prev_cfg.enabled
+                and prev_cfg.store_dir is not None
+                and prev_cfg.store_dir.resolve() != target_dir.resolve()
+                and source != "db"
+                and db.exists()
+            ):
+                # Before switching away from an active sync source, validate & sync any un-imported remote updates
+                # so stale SQLite cache is never exported as if it were up to date.
+                with self.store_lock(prev_cfg.store_dir):
+                    prev_action, prev_parsed, prev_fp = self.check_auto_sync_plan(db, prev_cfg)
+                    if prev_action == "rebuild" and prev_parsed is not None:
+                        db._rebuild_from_parsed(prev_parsed, prev_fp)
 
-            action = "exported"
-            stats = {}
-            if source == "db" or (db_exists and not store_has_data):
-                if store_has_data:
-                    conflicts = self.scan_conflicts_only(target_dir)
-                    if conflicts:
-                        raise SyncConflictError(conflicts)
-                conn = db.connect()
-                store_tx = None
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    store_tx = self.export_from_connection(conn, target_dir)
-                    conn.commit()
-                    fingerprint = store_tx.fingerprint
-                    stats = store_tx.stats
-                except BaseException:
-                    try:
-                        conn.rollback()
-                    except sqlite3.Error:
-                        pass
-                    if store_tx is not None:
-                        store_tx.rollback()
-                    raise
-                finally:
-                    conn.close()
+            with self.store_lock(target_dir):
+                store_has_data = self._ensure_safe_target_dir_for_enable(target_dir)
+                db_exists = db.exists()
+                if not db_exists and not store_has_data:
+                    raise ValidationError("当前目录既没有任务数据库也没有现有文本持久化目录，请先运行 inkloop init 任务名称")
+                if source == "store" and not store_has_data:
+                    raise ValidationError(f"指定了 --source store，但目标目录缺少有效文本持久化数据：{target_dir}")
+                if source == "db" and not db_exists:
+                    raise ValidationError("指定了 --source db，但本地任务数据库不存在")
+
                 action = "exported"
-            elif source == "store" or (store_has_data and not db_exists):
-                parsed = self.load_and_validate_store(target_dir)
-                fingerprint = self.compute_store_fingerprint(target_dir)
-                stats = db._rebuild_from_parsed(parsed, fingerprint)
-                action = "rebuilt"
-            else:
-                # Both exist and no explicit --source given: check if identical; refuse silent overwrite if diverged.
-                parsed = self.load_and_validate_store(target_dir)
-                store_fp = self.compute_store_fingerprint(target_dir)
-                prev_cfg = self.load_config()
-                already_same_target = (
-                    prev_cfg.enabled
-                    and prev_cfg.store_dir is not None
-                    and prev_cfg.store_dir.resolve() == target_dir.resolve()
-                )
-                conn = db.connect()
-                try:
-                    state = self._read_db_sync_state(conn)
-                    current_db_digest = compute_db_content_digest(conn)
-                    rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
-                finally:
-                    conn.close()
-                local_unmodified = (
-                    not state["local_dirty"]
-                    and bool(state["synced_db_digest"])
-                    and current_db_digest == state["synced_db_digest"]
-                )
-                same_content = (
-                    rendered_fp == store_fp
-                    and state["task_uid"] == parsed["task"]["task_uid"]
-                    and not state["local_dirty"]
-                )
-                same_clean_baseline = (
-                    already_same_target
-                    and local_unmodified
-                    and state["store_fingerprint"] == store_fp
-                    and state["synced_task_uid"] == parsed["task"]["task_uid"]
-                )
-                if same_content or same_clean_baseline:
-                    if (
-                        state["store_fingerprint"] != store_fp
-                        or state["synced_task_uid"] != parsed["task"]["task_uid"]
-                        or state["synced_db_digest"] != current_db_digest
-                    ):
-                        conn = db.connect()
+                stats = {}
+                if source == "db" or (db_exists and not store_has_data):
+                    if store_has_data:
+                        conflicts = self.scan_conflicts_only(target_dir)
+                        if conflicts:
+                            raise SyncConflictError(conflicts)
+                    conn = db.connect()
+                    store_tx = None
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        store_tx = self.export_from_connection(conn, target_dir)
+                        conn.commit()
+                        fingerprint = store_tx.fingerprint
+                        stats = store_tx.stats
+                    except BaseException:
                         try:
-                            with conn:
-                                conn.execute("BEGIN IMMEDIATE")
-                                self._write_sync_baseline(
-                                    conn,
-                                    store_fp,
-                                    parsed["task"]["task_uid"],
-                                    compute_db_content_digest(conn),
-                                )
-                        finally:
-                            conn.close()
-                    fingerprint = store_fp
-                    action = "unchanged"
-                    stats = {"nodes": len(parsed["nodes"]), "comments": len(parsed["comments"])}
+                            conn.rollback()
+                        except sqlite3.Error:
+                            pass
+                        if store_tx is not None:
+                            store_tx.rollback()
+                        raise
+                    finally:
+                        conn.close()
+                    action = "exported"
+                elif source == "store" or (store_has_data and not db_exists):
+                    parsed = self.load_and_validate_store(target_dir)
+                    fingerprint = self.compute_store_fingerprint(target_dir)
+                    stats = db._rebuild_from_parsed(parsed, fingerprint)
+                    action = "rebuilt"
                 else:
-                    dir_flag = f" --external-dir {target_dir}" if mode == "external" else (
-                        f" --dir {self._display_rel(target_dir)}" if store_dir is not None else ""
+                    # Both exist and no explicit --source given: check if identical; refuse silent overwrite if diverged.
+                    parsed = self.load_and_validate_store(target_dir)
+                    store_fp = self.compute_store_fingerprint(target_dir)
+                    already_same_target = (
+                        prev_cfg.enabled
+                        and prev_cfg.store_dir is not None
+                        and prev_cfg.store_dir.resolve() == target_dir.resolve()
                     )
-                    raise ValidationError(
-                        f"本地数据库与现有文本持久化目录（{target_dir}）内容不一致，已拒绝静默覆盖。"
-                        f"如需以文本层为准请运行 inkloop sync enable{dir_flag} --source store，"
-                        f"如需以本地数据库为准请运行 inkloop sync enable{dir_flag} --source db。"
+                    conn = db.connect()
+                    try:
+                        state = self._read_db_sync_state(conn)
+                        current_db_digest = compute_db_content_digest(conn)
+                        rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
+                    finally:
+                        conn.close()
+                    local_unmodified = (
+                        not state["local_dirty"]
+                        and bool(state["synced_db_digest"])
+                        and current_db_digest == state["synced_db_digest"]
                     )
+                    same_content = (
+                        rendered_fp == store_fp
+                        and state["task_uid"] == parsed["task"]["task_uid"]
+                        and not state["local_dirty"]
+                    )
+                    same_clean_baseline = (
+                        already_same_target
+                        and local_unmodified
+                        and state["store_fingerprint"] == store_fp
+                        and state["synced_task_uid"] == parsed["task"]["task_uid"]
+                    )
+                    if same_content or same_clean_baseline:
+                        if (
+                            state["store_fingerprint"] != store_fp
+                            or state["synced_task_uid"] != parsed["task"]["task_uid"]
+                            or state["synced_db_digest"] != current_db_digest
+                        ):
+                            conn = db.connect()
+                            try:
+                                with conn:
+                                    conn.execute("BEGIN IMMEDIATE")
+                                    self._write_sync_baseline(
+                                        conn,
+                                        store_fp,
+                                        parsed["task"]["task_uid"],
+                                        compute_db_content_digest(conn),
+                                    )
+                            finally:
+                                conn.close()
+                        fingerprint = store_fp
+                        action = "unchanged"
+                        stats = {"nodes": len(parsed["nodes"]), "comments": len(parsed["comments"])}
+                    else:
+                        dir_flag = f" --external-dir {target_dir}" if mode == "external" else (
+                            f" --dir {self._display_rel(target_dir)}" if store_dir is not None else ""
+                        )
+                        raise ValidationError(
+                            f"本地数据库与现有文本持久化目录（{target_dir}）内容不一致，已拒绝静默覆盖。"
+                            f"如需以文本层为准请运行 inkloop sync enable{dir_flag} --source store，"
+                            f"如需以本地数据库为准请运行 inkloop sync enable{dir_flag} --source db。"
+                        )
 
-            self.ensure_inkloop_gitignore()
-            _atomic_write_bytes(cfg_path, encode_json_document(cfg_payload).encode("utf-8"))
-            if mode == "repo" and self.local_config_path.exists() and not self.local_config_path.is_symlink():
-                self.local_config_path.unlink()
+                self.ensure_inkloop_gitignore()
+                _atomic_write_bytes(cfg_path, encode_json_document(cfg_payload).encode("utf-8"))
+                if mode == "repo" and self.local_config_path.exists() and not self.local_config_path.is_symlink():
+                    self.local_config_path.unlink()
 
             cfg = self.load_config()
             return {
@@ -2367,47 +2442,48 @@ class SyncManager:
             materialized = False
             store_dir = cfg.store_dir
 
-            if cfg.enabled and store_dir is not None and self.has_store_files(cfg):
-                if db is None:
-                    raise ValidationError("停用同步时缺少数据库上下文")
-                if not db.exists():
-                    # Cold clone: must validate & rebuild local task.db BEFORE disabling/removing store!
-                    parsed = self.load_and_validate_store(store_dir)
-                    store_fp = self.compute_store_fingerprint(store_dir)
-                    db._rebuild_from_parsed(parsed, store_fp)
-                    materialized = True
-                else:
-                    try:
-                        action, parsed, store_fp = self.check_auto_sync_plan(db, cfg)
-                    except SyncConflictError:
-                        if remove_store:
-                            raise
-                        # Without --remove-store, allow detaching from conflicted/diverged store while preserving both.
-                        action, parsed, store_fp = "noop", None, ""
-                    if action == "rebuild" and parsed is not None:
+            with self.store_lock(store_dir if cfg.enabled else None):
+                if cfg.enabled and store_dir is not None and self.has_store_files(cfg):
+                    if db is None:
+                        raise ValidationError("停用同步时缺少数据库上下文")
+                    if not db.exists():
+                        # Cold clone: must validate & rebuild local task.db BEFORE disabling/removing store!
+                        parsed = self.load_and_validate_store(store_dir)
+                        store_fp = self.compute_store_fingerprint(store_dir)
                         db._rebuild_from_parsed(parsed, store_fp)
                         materialized = True
+                    else:
+                        try:
+                            action, parsed, store_fp = self.check_auto_sync_plan(db, cfg)
+                        except SyncConflictError:
+                            if remove_store:
+                                raise
+                            # Without --remove-store, allow detaching from conflicted/diverged store while preserving both.
+                            action, parsed, store_fp = "noop", None, ""
+                        if action == "rebuild" and parsed is not None:
+                            db._rebuild_from_parsed(parsed, store_fp)
+                            materialized = True
 
-            if self.local_config_path.exists():
-                _check_not_symlink(self.local_config_path, SYNC_LOCAL_CONFIG_NAME)
-                self.local_config_path.unlink()
-            if self.repo_config_path.exists():
-                _check_not_symlink(self.repo_config_path, SYNC_CONFIG_NAME)
-                self.repo_config_path.unlink()
+                if self.local_config_path.exists():
+                    _check_not_symlink(self.local_config_path, SYNC_LOCAL_CONFIG_NAME)
+                    self.local_config_path.unlink()
+                if self.repo_config_path.exists():
+                    _check_not_symlink(self.repo_config_path, SYNC_CONFIG_NAME)
+                    self.repo_config_path.unlink()
 
-            if db is not None and db.exists():
-                conn = db.connect()
-                try:
-                    with conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        conn.execute(
-                            "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'synced_db_digest', 'local_dirty')"
-                        )
-                finally:
-                    conn.close()
+                if db is not None and db.exists():
+                    conn = db.connect()
+                    try:
+                        with conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            conn.execute(
+                                "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'synced_db_digest', 'local_dirty')"
+                            )
+                    finally:
+                        conn.close()
 
-            if remove_store and store_dir is not None and store_dir.is_dir():
-                removed_files, removed_store = self._safe_remove_managed_store(store_dir)
+                if remove_store and store_dir is not None and store_dir.is_dir():
+                    removed_files, removed_store = self._safe_remove_managed_store(store_dir)
 
             return {
                 "enabled": False,
@@ -2522,9 +2598,10 @@ class SyncManager:
             cfg = self.load_config()
             if not cfg.enabled or cfg.store_dir is None:
                 raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
-            parsed = self.load_and_validate_store(cfg.store_dir)
-            fingerprint = self.compute_store_fingerprint(cfg.store_dir)
-            counts = db._rebuild_from_parsed(parsed, fingerprint)
+            with self.store_lock(cfg.store_dir):
+                parsed = self.load_and_validate_store(cfg.store_dir)
+                fingerprint = self.compute_store_fingerprint(cfg.store_dir)
+                counts = db._rebuild_from_parsed(parsed, fingerprint)
             return {
                 "action": "rebuilt",
                 "store_dir": cfg.store_dir_label,
@@ -2546,49 +2623,52 @@ class SyncManager:
             if not db.exists():
                 raise ValidationError("本地任务数据库不存在，请先运行 inkloop init 或 inkloop sync rebuild")
 
-            if force:
-                self._ensure_safe_target_dir_for_enable(cfg.store_dir)
-                if cfg.store_dir.is_dir():
-                    conflicts = self.scan_conflicts_only(cfg.store_dir)
-                    if conflicts:
-                        raise SyncConflictError(conflicts)
-            else:
-                action, _, _ = self.check_auto_sync_plan(db, cfg)
-                if action == "rebuild":
-                    raise SyncConflictError(
-                        [
-                            SyncConflict(
-                                path=cfg.store_dir_label or self._display_rel(cfg.store_dir),
-                                entity_type="task",
-                                entity_label="待导入远端更新",
-                                reason=(
-                                    "文本持久化层包含尚未导入本地库的远端更新，普通导出已拒绝覆盖；"
-                                    "请先运行 inkloop show 或 inkloop sync rebuild 导入远端更新，或确认以本地库覆盖时运行 inkloop sync export --force"
-                                ),
-                            )
-                        ]
-                    )
+            with self.store_lock(cfg.store_dir):
+                expected_fp = None
+                if force:
+                    self._ensure_safe_target_dir_for_enable(cfg.store_dir)
+                    if cfg.store_dir.is_dir():
+                        conflicts = self.scan_conflicts_only(cfg.store_dir)
+                        if conflicts:
+                            raise SyncConflictError(conflicts)
+                else:
+                    action, _, store_fp = self.check_auto_sync_plan(db, cfg)
+                    if action == "rebuild":
+                        raise SyncConflictError(
+                            [
+                                SyncConflict(
+                                    path=cfg.store_dir_label or self._display_rel(cfg.store_dir),
+                                    entity_type="task",
+                                    entity_label="待导入远端更新",
+                                    reason=(
+                                        "文本持久化层包含尚未导入本地库的远端更新，普通导出已拒绝覆盖；"
+                                        "请先运行 inkloop show 或 inkloop sync rebuild 导入远端更新，或确认以本地库覆盖时运行 inkloop sync export --force"
+                                    ),
+                                )
+                            ]
+                        )
+                    expected_fp = store_fp
 
-            conn = db.connect()
-            store_tx = None
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                store_tx = self.export_from_connection(conn, cfg.store_dir)
-                conn.commit()
-            except BaseException:
+                conn = db.connect()
+                store_tx = None
                 try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-                if store_tx is not None:
-                    store_tx.rollback()
-                raise
-            finally:
-                conn.close()
-            self.ensure_inkloop_gitignore()
-            return {
-                "action": "exported",
-                "store_dir": cfg.store_dir_label,
-                "fingerprint": store_tx.fingerprint,
-                **store_tx.stats,
-            }
+                    conn.execute("BEGIN IMMEDIATE")
+                    store_tx = self.export_from_connection(conn, cfg.store_dir, expected_store_fp=expected_fp)
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if store_tx is not None:
+                        store_tx.rollback()
+                    raise
+                finally:
+                    conn.close()
+                self.ensure_inkloop_gitignore()
+                return {
+                    "action": "exported",
+                    "store_dir": cfg.store_dir_label,
+                    "fingerprint": store_tx.fingerprint,
+                    **store_tx.stats,
+                }

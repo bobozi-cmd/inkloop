@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 from helpers import ROOT
 
 from inkloop.db import Database
+from inkloop.domain import ConflictError
 from inkloop.models import TaskService
 from inkloop.projects import ProjectManager, ProjectRegistry
 from inkloop.server import InkloopServer
@@ -1193,6 +1194,259 @@ class GitTextPersistenceTests(unittest.TestCase):
         res = json.loads(_run_cli(proj, "sync", "enable", "--external-dir", str(worktree / "store"), "--json"))
         self.assertEqual(res["mode"], "external")
         self.assertTrue((worktree / "store" / "format.json").is_file())
+
+    def test_r3_p0_concurrent_external_writers_and_mid_tx_git_pull_never_delete_new_nodes(self):
+        # Subcase 1: Project A and Project B share the same --external-dir; concurrent writes serialize cleanly
+        shared_store = self.base / "shared-external-store"
+        proj_a = self.base / "ext-proj-a"
+        proj_b = self.base / "ext-proj-b"
+        proj_a.mkdir()
+        proj_b.mkdir()
+
+        _run_cli(proj_a, "init", "共享外部目录任务")
+        _run_cli(proj_a, "add", "初始节点一", "--body", "初始内容")
+        _run_cli(proj_a, "sync", "enable", "--external-dir", str(shared_store))
+        _run_cli(proj_b, "sync", "enable", "--external-dir", str(shared_store))
+        self.assertEqual(len(json.loads(_run_cli(proj_b, "show", "--json"))["nodes"]), 1)
+
+        # Pause A inside its transaction right before export while B starts a real CLI write in parallel.
+        # Because store_lock serializes both projects on the shared store, B waits cleanly until A commits,
+        # then imports A's update and adds B's node without losing either!
+        entered_a = threading.Event()
+        release_a = threading.Event()
+        real_export = SyncManager.export_from_connection
+
+        def paused_export_for_a(self_mgr, conn, store_dir, *, expected_store_fp=None):
+            if self_mgr.project_root == proj_a.resolve():
+                entered_a.set()
+                release_a.wait(timeout=5)
+            return real_export(self_mgr, conn, store_dir, expected_store_fp=expected_store_fp)
+
+        a_errors = []
+
+        def run_a():
+            try:
+                svc_a = TaskService(Database(proj_a / ".inkloop" / "task.db"))
+                svc_a.update_node("N-01", {"body": "A 更新后的内容"})
+            except BaseException as exc:
+                a_errors.append(exc)
+
+        b_done = threading.Event()
+        b_out = []
+
+        def run_b():
+            b_out.append(_run_cli(proj_b, "add", "B 并发新增节点二"))
+            b_done.set()
+
+        with mock.patch.object(SyncManager, "export_from_connection", autospec=True, side_effect=paused_export_for_a):
+            t_a = threading.Thread(target=run_a)
+            t_a.start()
+            self.assertTrue(entered_a.wait(timeout=5))
+            t_b = threading.Thread(target=run_b)
+            t_b.start()
+            # B must be blocked on store_lock while A is in flight (cannot race past A)
+            self.assertFalse(b_done.wait(timeout=0.3))
+            release_a.set()
+            t_a.join(timeout=5)
+            t_b.join(timeout=5)
+
+        self.assertEqual(a_errors, [])
+        self.assertEqual(b_out, ["N-02"])
+        snap_a = json.loads(_run_cli(proj_a, "show", "--json"))
+        snap_b = json.loads(_run_cli(proj_b, "show", "--json"))
+        self.assertEqual([n["title"] for n in snap_a["nodes"]], ["初始节点一", "B 并发新增节点二"])
+        self.assertEqual(snap_a["nodes"][0]["body"], "A 更新后的内容")
+        self.assertEqual([n["title"] for n in snap_b["nodes"]], ["初始节点一", "B 并发新增节点二"])
+
+        # Subcase 2: Out-of-band `git pull --ff-only` runs mid-transaction (bypasses Inkloop locks) -> CAS aborts!
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+        _run_cli(dev_b, "show", "--json")
+        self.assertEqual(_run_cli(dev_a, "add", "远端刚拉取的节点四"), "N-04")
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "remote adds N-04")
+        _run_git(dev_a, "push")
+
+        pulled_once = {"done": False}
+
+        def pull_before_export(self_mgr, conn, store_dir, *, expected_store_fp=None):
+            if not pulled_once["done"] and self_mgr.project_root == dev_b.resolve():
+                pulled_once["done"] = True
+                _run_git(dev_b, "pull", "--ff-only", "origin", "main")
+            return real_export(self_mgr, conn, store_dir, expected_store_fp=expected_store_fp)
+
+        svc_b = TaskService(Database(dev_b / ".inkloop" / "task.db"))
+        with mock.patch.object(SyncManager, "export_from_connection", autospec=True, side_effect=pull_before_export):
+            with self.assertRaises(ConflictError) as ctx:
+                svc_b.update_node("N-02", {"body": "B 本地修改"})
+        self.assertEqual(ctx.exception.code, "sync_store_changed")
+        # Git working tree must stay clean — newly pulled N-04 MUST NOT be marked deleted!
+        self.assertEqual(_run_git(dev_b, "status", "--porcelain").stdout.strip(), "")
+        # Retry succeeds and preserves BOTH pulled N-04 and B's update to N-02!
+        svc_b.update_node("N-02", {"body": "B 本地修改"})
+        snap_final = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual([n["id"] for n in snap_final["nodes"]], ["N-01", "N-02", "N-03", "N-04"])
+        self.assertEqual(snap_final["nodes"][1]["body"], "B 本地修改")
+        self.assertEqual(snap_final["nodes"][3]["title"], "远端刚拉取的节点四")
+
+    def test_r3_p1_keyboard_interrupt_during_file_replace_rolls_back_without_orphan_edges(self):
+        proj = self.base / "sigint-proj"
+        proj.mkdir()
+        _run_cli(proj, "init", "中断回滚测试", "--sync")
+        _run_cli(proj, "requirement", "需求一")
+
+        db = Database(proj / ".inkloop" / "task.db")
+        service = TaskService(db)
+        store = proj / ".inkloop" / "store"
+
+        def snapshot_dir(root: Path) -> dict:
+            return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+        before_contents = snapshot_dir(store)
+        real_replace = SyncManager._replace_file
+        call_count = {"n": 0}
+
+        def interrupt_on_second(src, dst):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                raise KeyboardInterrupt("simulated Ctrl+C during second file replace")
+            return real_replace(src, dst)
+
+        with mock.patch.object(SyncManager, "_replace_file", side_effect=interrupt_on_second):
+            with self.assertRaises(KeyboardInterrupt):
+                service.requirements.add_stage("N-01", "design", title="被 Ctrl+C 中断的设计", body="不应残留孤儿边")
+
+        # Exact byte-for-byte store equality (no orphan edge, no stray temp files), and clean status/show!
+        self.assertEqual(snapshot_dir(store), before_contents)
+        st = json.loads(_run_cli(proj, "sync", "status", "--json"))
+        self.assertTrue(st["in_sync"])
+        self.assertEqual(st["conflicts"], [])
+        snap = json.loads(_run_cli(proj, "show", "--json"))
+        self.assertEqual([n["id"] for n in snap["nodes"]], ["N-01"])
+        self.assertEqual(snap["edges"], [])
+
+    def test_r3_p1_switching_sync_dir_after_pull_syncs_pending_remote_updates_first(self):
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+        _run_cli(dev_b, "show", "--json")
+
+        # A adds N-04 and pushes; B pulls WITHOUT running `show`, then switches to an empty external dir
+        self.assertEqual(_run_cli(dev_a, "add", "拉取后待切换同步的新节点"), "N-04")
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "A adds N-04")
+        _run_git(dev_a, "push")
+
+        _run_git(dev_b, "pull", "--ff-only", "origin", "main")
+        new_ext = self.base / "new-empty-external-store"
+        res = json.loads(_run_cli(dev_b, "sync", "enable", "--external-dir", str(new_ext), "--json"))
+        self.assertEqual(res["mode"], "external")
+
+        # Both the new external store AND B's task view MUST include the newly pulled N-04!
+        snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual([n["id"] for n in snap_b["nodes"]], ["N-01", "N-02", "N-03", "N-04"])
+        self.assertEqual(snap_b["nodes"][3]["title"], "拉取后待切换同步的新节点")
+        self.assertEqual(len(list((new_ext / "nodes").glob("*.md"))), 4)
+
+    def test_r3_p1_concurrent_replies_keep_chronological_order_and_pending_status(self):
+        import time
+
+        _, dev_a, dev_b = self._setup_synced_git_pair()
+        self.assertEqual(_run_cli(dev_a, "comment", "N-01", "原始评论"), "C-01")
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "add shared C-01")
+        _run_git(dev_a, "push")
+        _run_git(dev_b, "pull", "--ff-only", "origin", "main")
+        _run_cli(dev_b, "show", "--json")
+
+        # Strictly ordered timestamps: T1 A reply -> T2 B reply -> T3 A edit C-01 -> T4 A reply
+        _run_cli(dev_a, "reply", "C-01", "A 旧回复")
+        time.sleep(0.02)
+        _run_cli(dev_b, "reply", "C-01", "B 旧回复")
+        time.sleep(0.02)
+        _run_cli(dev_a, "edit", "C-01", "A 编辑后的评论")
+        time.sleep(0.02)
+        _run_cli(dev_a, "reply", "C-01", "A 编辑后的回复")
+
+        # On A, comment is already replied after edit -> pending must be empty
+        self.assertEqual(json.loads(_run_cli(dev_a, "show", "--json"))["pending"], [])
+
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "A replies, edits, replies")
+        _run_git(dev_a, "push")
+
+        _run_git(dev_b, "add", ".inkloop")
+        _run_git(dev_b, "commit", "-m", "B replies concurrently")
+        _run_git(dev_b, "pull", "--no-rebase", "origin", "main")
+        _run_git(dev_b, "push", "origin", "main")
+
+        # Verify on existing merged DB (Device B)
+        snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual(snap_b["pending"], [])
+        c_b = snap_b["nodes"][0]["comments"][0]
+        self.assertFalse(c_b["pending"])
+        self.assertEqual([r["body"] for r in c_b["replies"]], ["A 旧回复", "B 旧回复", "A 编辑后的回复"])
+
+        # Verify on a fresh cold clone (rebuild from scratch)
+        dev_c = self.base / "device-c-replies"
+        _run_git(self.base, "clone", str(self.base / "remote.git"), str(dev_c))
+        snap_c = json.loads(_run_cli(dev_c, "show", "--json"))
+        self.assertEqual(snap_c["pending"], [])
+        c_c = snap_c["nodes"][0]["comments"][0]
+        self.assertFalse(c_c["pending"])
+        self.assertEqual([r["body"] for r in c_c["replies"]], ["A 旧回复", "B 旧回复", "A 编辑后的回复"])
+
+    def test_r3_p2_literal_git_conflict_example_in_body_round_trips_and_detects_real_conflict(self):
+        remote = self.base / "conflict-doc-remote.git"
+        _run_git(self.base, "init", "--bare", str(remote))
+        dev_a = self.base / "conflict-doc-a"
+        _run_git(self.base, "clone", str(remote), str(dev_a))
+        _run_git(dev_a, "checkout", "-b", "main")
+
+        example_body = (
+            "冲突解决示例：\n\n"
+            "```text\n"
+            "<<<<<<< HEAD\n"
+            "本地内容\n"
+            "=======\n"
+            "远端内容\n"
+            ">>>>>>> origin/main\n"
+            "```\n\n"
+            "字面反斜杠示例：\n"
+            "\\<<<<<<< literal\n"
+        )
+        _run_cli(dev_a, "init", "文档含冲突示例", "--sync")
+        _run_cli(dev_a, "add", "冲突示例节点", "--body", example_body)
+
+        # Original repo `sync status` reports clean & in_sync (no false conflict)
+        st_a = json.loads(_run_cli(dev_a, "sync", "status", "--json"))
+        self.assertTrue(st_a["in_sync"])
+        self.assertEqual(st_a["conflicts"], [])
+
+        _run_git(dev_a, "add", ".")
+        _run_git(dev_a, "commit", "-m", "add node containing conflict marker example")
+        _run_git(dev_a, "push", "-u", "origin", "main")
+
+        # Fresh clone rebuilds cleanly and restores the EXACT original body byte-for-byte!
+        dev_b = self.base / "conflict-doc-b"
+        _run_git(self.base, "clone", str(remote), str(dev_b))
+        snap_b = json.loads(_run_cli(dev_b, "show", "--json"))
+        self.assertEqual(snap_b["nodes"][0]["body"], example_body.strip())
+        _run_cli(dev_b, "sync", "rebuild")
+
+        # Real Git merge conflict on that SAME node file is STILL detected accurately!
+        _run_cli(dev_a, "update", "N-01", "--body", example_body + "\nA 追加行")
+        _run_git(dev_a, "add", ".inkloop")
+        _run_git(dev_a, "commit", "-m", "A appends line")
+        _run_git(dev_a, "push")
+
+        _run_cli(dev_b, "update", "N-01", "--body", example_body + "\nB 追加行")
+        _run_git(dev_b, "add", ".inkloop")
+        _run_git(dev_b, "commit", "-m", "B appends conflicting line")
+        merge_proc = _run_git(dev_b, "pull", "--no-rebase", "origin", "main", check=False)
+        self.assertNotEqual(merge_proc.returncode, 0)
+
+        st_conflict = json.loads(_run_cli(dev_b, "sync", "status", "--json"))
+        self.assertEqual(len(st_conflict["conflicts"]), 1)
+        self.assertEqual(st_conflict["conflicts"][0]["reason"], "检测到 Git 合并冲突标记")
+        self.assertTrue(len(st_conflict["conflicts"][0]["lines"]) >= 1)
 
 
 if __name__ == "__main__":

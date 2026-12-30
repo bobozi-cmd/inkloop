@@ -365,14 +365,15 @@ class Database:
             cfg = self.sync.load_config()
             if not cfg.enabled or cfg.store_dir is None:
                 return False
-            action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
-            if action == "noop":
-                return False
-            if action == "adopt_baseline" and parsed is not None:
-                self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
-                return False
-            self._rebuild_from_parsed(parsed, store_fp)
-            return True
+            with self.sync.store_lock(cfg.store_dir):
+                action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
+                if action == "noop":
+                    return False
+                if action == "adopt_baseline" and parsed is not None:
+                    self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
+                    return False
+                self._rebuild_from_parsed(parsed, store_fp)
+                return True
 
     @contextmanager
     def expect_instance(self, expected_instance_id: Optional[str]):
@@ -417,37 +418,44 @@ class Database:
 
         with self.sync.sync_lock():
             cfg = self.sync.load_config()
-            if cfg.enabled and cfg.store_dir is not None:
-                action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
-                if action == "rebuild" and parsed is not None:
-                    self._rebuild_from_parsed(parsed, store_fp)
-                elif action == "adopt_baseline" and parsed is not None:
-                    self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
-            conn = self.connect()
-            store_tx = None
-            try:
-                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-                self._check_expected_instance(conn)
-                yield conn
+            with self.sync.store_lock(cfg.store_dir if cfg.enabled else None):
+                pre_write_fp = None
                 if cfg.enabled and cfg.store_dir is not None:
-                    store_tx = self.sync.export_from_connection(conn, cfg.store_dir)
-                else:
-                    backfill_missing_uids(conn)
-                    conn.execute(
-                        "INSERT INTO sync_meta(key, value) VALUES('local_dirty', '1') "
-                        "ON CONFLICT(key) DO UPDATE SET value='1'"
-                    )
-                conn.commit()
-            except BaseException:
+                    action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
+                    if action == "rebuild" and parsed is not None:
+                        self._rebuild_from_parsed(parsed, store_fp)
+                    elif action == "adopt_baseline" and parsed is not None:
+                        self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
+                    pre_write_fp = store_fp
+                conn = self.connect()
+                store_tx = None
                 try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-                if store_tx is not None:
-                    store_tx.rollback()
-                raise
-            finally:
-                conn.close()
+                    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                    self._check_expected_instance(conn)
+                    yield conn
+                    if cfg.enabled and cfg.store_dir is not None:
+                        store_tx = self.sync.export_from_connection(
+                            conn,
+                            cfg.store_dir,
+                            expected_store_fp=pre_write_fp,
+                        )
+                    else:
+                        backfill_missing_uids(conn)
+                        conn.execute(
+                            "INSERT INTO sync_meta(key, value) VALUES('local_dirty', '1') "
+                            "ON CONFLICT(key) DO UPDATE SET value='1'"
+                        )
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if store_tx is not None:
+                        store_tx.rollback()
+                    raise
+                finally:
+                    conn.close()
 
     @contextmanager
     def read_only(self):

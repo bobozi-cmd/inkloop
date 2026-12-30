@@ -419,7 +419,12 @@ class Comment:
 
     @property
     def is_pending(self) -> bool:
-        return not self.resolved and (not self.replies or (self.edited or "") > self.replies[-1].created)
+        if self.resolved:
+            return False
+        if not self.replies:
+            return True
+        latest_reply = max(reply.created for reply in self.replies)
+        return (self.edited or "") > latest_reply
 
     @property
     def state_label(self) -> str:

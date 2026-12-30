@@ -1098,7 +1098,7 @@ class TaskService:
             for row in conn.execute(
                 """SELECT r.* FROM reply r JOIN comment c ON c.id=r.comment_id
                    JOIN node n ON n.id=c.node_id
-                   WHERE c.deleted=0 AND n.deleted=0 ORDER BY r.id"""
+                   WHERE c.deleted=0 AND n.deleted=0 ORDER BY r.created ASC, r.id ASC"""
             ):
                 comments[row["comment_id"]].replies.append(Reply(body=row["body"], created=row["created"]))
 

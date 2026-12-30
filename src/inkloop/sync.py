@@ -1099,7 +1099,6 @@ class SyncManager:
             ("store_fingerprint", fingerprint),
             ("synced_task_uid", task_uid),
             ("synced_db_digest", db_digest),
-            ("local_dirty", "0"),
             ("last_synced_at", now),
         ):
             conn.execute(
@@ -1117,7 +1116,6 @@ class SyncManager:
             "store_fingerprint": meta.get("store_fingerprint", ""),
             "synced_task_uid": meta.get("synced_task_uid", ""),
             "synced_db_digest": meta.get("synced_db_digest", ""),
-            "local_dirty": meta.get("local_dirty", "0") == "1",
         }
 
     def export_from_connection(
@@ -1749,104 +1747,178 @@ class SyncManager:
             "content_sha256": sha256,
         }
 
-    def check_auto_sync_plan(self, db, cfg: SyncConfig) -> tuple:
-        """Unified safety check for both read, write, and normal export paths.
+    def check_sync_state(self, db, cfg: SyncConfig) -> dict:
+        """Pure read-only inspection of local DB vs text store against the recorded sync baseline.
 
-        Returns ``(action, parsed, store_fp)`` where ``action`` is one of:
-        ``"noop"`` | ``"rebuild"`` | ``"adopt_baseline"``.
-        Raises ``SyncConflictError`` without mutating ``task.db`` whenever store files are missing,
-        Git conflicts exist, local DB diverged (including old-CLI writes), sync baseline is missing,
-        or ``task_uid`` does not match.
+        Returns a dict with ``state`` in:
+        ``"in_sync"`` | ``"cold_clone"`` | ``"local_ahead"`` | ``"store_ahead"`` |
+        ``"diverged"`` | ``"store_missing"`` | ``"conflict"``.
         """
         assert cfg.store_dir is not None
         git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
         if git_conflicts:
-            raise SyncConflictError(git_conflicts)
+            return {
+                "state": "conflict",
+                "store_fp": "",
+                "db_fp": "",
+                "parsed": None,
+                "conflicts": git_conflicts,
+                "needs_baseline": False,
+                "reason": git_conflicts[0].reason,
+            }
 
         if not self.has_store_files(cfg):
-            raise SyncConflictError(
-                [
-                    SyncConflict(
-                        path=cfg.store_dir_label or self._display_rel(cfg.store_dir),
-                        entity_type="format",
-                        entity_label="同步目录缺失",
-                        reason=(
-                            "已启用文本持久化层，但同步目录缺少有效任务文件（format.json / task.md），已暂停自动同步并保留本地库原样；"
-                            "请恢复缺失的文本文件，或显式运行 inkloop sync export --force 以本地库初始化文本层，或运行 inkloop sync disable 关闭同步"
-                        ),
-                    )
-                ]
+            conflict = SyncConflict(
+                path=cfg.store_dir_label or self._display_rel(cfg.store_dir),
+                entity_type="format",
+                entity_label="同步目录缺失",
+                reason=(
+                    "已启用文本持久化层，但同步目录缺少有效任务文件（format.json / task.md）；"
+                    "请恢复缺失的文本文件，或显式运行 inkloop sync export --force 以本地库初始化文本层，或运行 inkloop sync disable 关闭同步"
+                ),
             )
+            return {
+                "state": "store_missing",
+                "store_fp": "",
+                "db_fp": "",
+                "parsed": None,
+                "conflicts": [conflict],
+                "needs_baseline": False,
+                "reason": conflict.reason,
+            }
+
+        try:
+            parsed = self.load_and_validate_store(cfg.store_dir)
+        except SyncConflictError as exc:
+            return {
+                "state": "conflict",
+                "store_fp": "",
+                "db_fp": "",
+                "parsed": None,
+                "conflicts": list(exc.conflicts),
+                "needs_baseline": False,
+                "reason": str(exc),
+            }
 
         store_fp = self.compute_store_fingerprint(cfg.store_dir)
         if not db.exists():
-            parsed = self.load_and_validate_store(cfg.store_dir)
-            return "rebuild", parsed, store_fp
+            return {
+                "state": "cold_clone",
+                "store_fp": store_fp,
+                "db_fp": "",
+                "parsed": parsed,
+                "conflicts": [],
+                "needs_baseline": False,
+                "reason": "尚未生成本地 .inkloop/task.db，可运行 inkloop sync 或 inkloop sync import 重建",
+            }
 
         conn = db.connect()
         try:
-            state = self._read_db_sync_state(conn)
-            has_baseline = bool(state["store_fingerprint"] and state["synced_task_uid"])
-            if not has_baseline:
-                parsed = self.load_and_validate_store(cfg.store_dir)
-                rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
-                if rendered_fp == store_fp and state["task_uid"] == parsed["task"]["task_uid"]:
-                    return "adopt_baseline", parsed, store_fp
-                raise SyncConflictError(
-                    [
-                        SyncConflict(
-                            path=self._display_rel(self.db_path),
-                            entity_type="task",
-                            entity_label="本地任务库分歧",
-                            reason=(
-                                "当前目录已有独立的本地任务库且缺少同步基线，与文本持久化层内容不一致，已保留本地库原样；"
-                                "请显式选择数据来源：运行 inkloop sync rebuild 以文本层为准，运行 inkloop sync export --force 以本地库覆盖文本层，或运行 inkloop sync disable 关闭同步"
-                            ),
-                        )
-                    ]
-                )
-
+            meta = self._read_db_sync_state(conn)
             current_db_digest = compute_db_content_digest(conn)
-            local_modified = (
-                state["local_dirty"]
-                or not state["synced_db_digest"]
-                or current_db_digest != state["synced_db_digest"]
-            )
-            if local_modified:
-                raise SyncConflictError(
-                    [
-                        SyncConflict(
-                            path=self._display_rel(self.db_path),
-                            entity_type="task",
-                            entity_label="本地任务库分歧",
-                            reason=(
-                                "本地任务库在未启用同步期间、纯本地分支或旧版本 CLI 下发生了未同步修改，已暂停自动同步以防覆盖或泄漏私有数据；"
-                                "请运行 inkloop sync rebuild 以共享文本层为准，或运行 inkloop sync export --force 以当前本地库覆盖文本层，或运行 inkloop sync disable 关闭同步"
-                            ),
-                        )
-                    ]
+            has_baseline = bool(meta["store_fingerprint"] and meta["synced_task_uid"] and meta["synced_db_digest"])
+            if not has_baseline:
+                rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
+                if rendered_fp == store_fp and meta["task_uid"] == parsed["task"]["task_uid"]:
+                    return {
+                        "state": "in_sync",
+                        "store_fp": store_fp,
+                        "db_fp": meta["store_fingerprint"],
+                        "parsed": parsed,
+                        "conflicts": [],
+                        "needs_baseline": True,
+                        "reason": "",
+                    }
+                conflict = SyncConflict(
+                    path=self._display_rel(self.db_path),
+                    entity_type="task",
+                    entity_label="本地任务库分歧",
+                    reason=(
+                        "当前目录已有独立的本地任务库且缺少同步基线，与文本持久化层内容不一致，已保留本地库原样；"
+                        "请显式选择：运行 inkloop sync import --force（以文本层覆盖本地库）或 inkloop sync export --force（以本地库覆盖文本层）"
+                    ),
                 )
+                return {
+                    "state": "diverged",
+                    "store_fp": store_fp,
+                    "db_fp": meta["store_fingerprint"],
+                    "parsed": parsed,
+                    "conflicts": [conflict],
+                    "needs_baseline": False,
+                    "reason": conflict.reason,
+                }
 
-            if state["store_fingerprint"] == store_fp and state["synced_task_uid"] == state["task_uid"]:
-                return "noop", None, store_fp
-
-            parsed = self.load_and_validate_store(cfg.store_dir)
             store_task_uid = parsed["task"]["task_uid"]
-            if state["task_uid"] != store_task_uid or state["synced_task_uid"] != store_task_uid:
-                raise SyncConflictError(
-                    [
-                        SyncConflict(
-                            path=self._display_rel(self.db_path),
-                            entity_type="task",
-                            entity_label="任务标识不匹配",
-                            reason=(
-                                "文本持久化层的 task_uid 与本地任务库不一致，已保留本地库原样；"
-                                "请显式运行 inkloop sync rebuild（改用文本层任务）或 inkloop sync export --force（以本地库覆盖文本层）"
-                            ),
-                        )
-                    ]
+            if meta["task_uid"] != store_task_uid or meta["synced_task_uid"] != store_task_uid:
+                conflict = SyncConflict(
+                    path=self._display_rel(self.db_path),
+                    entity_type="task",
+                    entity_label="任务标识不匹配",
+                    reason=(
+                        "文本持久化层的 task_uid 与本地任务库不一致，已保留本地库原样；"
+                        "请显式运行 inkloop sync import --force（改用文本层任务）或 inkloop sync export --force（以本地库覆盖文本层）"
+                    ),
                 )
-            return "rebuild", parsed, store_fp
+                return {
+                    "state": "diverged",
+                    "store_fp": store_fp,
+                    "db_fp": meta["store_fingerprint"],
+                    "parsed": parsed,
+                    "conflicts": [conflict],
+                    "needs_baseline": False,
+                    "reason": conflict.reason,
+                }
+
+            db_changed = current_db_digest != meta["synced_db_digest"]
+            store_changed = store_fp != meta["store_fingerprint"]
+            if not db_changed and not store_changed:
+                return {
+                    "state": "in_sync",
+                    "store_fp": store_fp,
+                    "db_fp": meta["store_fingerprint"],
+                    "parsed": parsed,
+                    "conflicts": [],
+                    "needs_baseline": False,
+                    "reason": "",
+                }
+            if db_changed and not store_changed:
+                return {
+                    "state": "local_ahead",
+                    "store_fp": store_fp,
+                    "db_fp": meta["store_fingerprint"],
+                    "parsed": parsed,
+                    "conflicts": [],
+                    "needs_baseline": False,
+                    "reason": "本地任务库有未导出的修改，可运行 inkloop sync 或 inkloop sync export 写入文本层",
+                }
+            if not db_changed and store_changed:
+                return {
+                    "state": "store_ahead",
+                    "store_fp": store_fp,
+                    "db_fp": meta["store_fingerprint"],
+                    "parsed": parsed,
+                    "conflicts": [],
+                    "needs_baseline": False,
+                    "reason": "文本持久化层有未导入的远端更新，可运行 inkloop sync 或 inkloop sync import 更新本地库",
+                }
+            conflict = SyncConflict(
+                path=self._display_rel(self.db_path),
+                entity_type="task",
+                entity_label="本地与文本层双边修改",
+                reason=(
+                    "本地任务库与文本持久化层自上次同步后均发生了变更，已拒绝静默覆盖；"
+                    "请显式选择：运行 inkloop sync import --force（以文本层为准）或 inkloop sync export --force（以本地库为准）"
+                ),
+            )
+            return {
+                "state": "diverged",
+                "store_fp": store_fp,
+                "db_fp": meta["store_fingerprint"],
+                "parsed": parsed,
+                "conflicts": [conflict],
+                "needs_baseline": False,
+                "reason": conflict.reason,
+            }
         finally:
             conn.close()
 
@@ -2283,9 +2355,11 @@ class SyncManager:
                 # Before switching away from an active sync source, validate & sync any un-imported remote updates
                 # so stale SQLite cache is never exported as if it were up to date.
                 with self.store_lock(prev_cfg.store_dir):
-                    prev_action, prev_parsed, prev_fp = self.check_auto_sync_plan(db, prev_cfg)
-                    if prev_action == "rebuild" and prev_parsed is not None:
-                        db._rebuild_from_parsed(prev_parsed, prev_fp)
+                    prev_info = self.check_sync_state(db, prev_cfg)
+                    if prev_info["state"] in ("conflict", "diverged", "store_missing"):
+                        raise SyncConflictError(prev_info["conflicts"])
+                    if prev_info["state"] == "store_ahead" and prev_info["parsed"] is not None:
+                        db._rebuild_from_parsed(prev_info["parsed"], prev_info["store_fp"])
 
             with self.store_lock(target_dir):
                 store_has_data = self._ensure_safe_target_dir_for_enable(target_dir)
@@ -2327,7 +2401,7 @@ class SyncManager:
                     parsed = self.load_and_validate_store(target_dir)
                     fingerprint = self.compute_store_fingerprint(target_dir)
                     stats = db._rebuild_from_parsed(parsed, fingerprint)
-                    action = "rebuilt"
+                    action = "imported"
                 else:
                     # Both exist and no explicit --source given: check if identical; refuse silent overwrite if diverged.
                     parsed = self.load_and_validate_store(target_dir)
@@ -2344,16 +2418,8 @@ class SyncManager:
                         rendered_fp = self.compute_fingerprint_from_map(self.render_store_files(conn, backfill=False))
                     finally:
                         conn.close()
-                    local_unmodified = (
-                        not state["local_dirty"]
-                        and bool(state["synced_db_digest"])
-                        and current_db_digest == state["synced_db_digest"]
-                    )
-                    same_content = (
-                        rendered_fp == store_fp
-                        and state["task_uid"] == parsed["task"]["task_uid"]
-                        and not state["local_dirty"]
-                    )
+                    local_unmodified = bool(state["synced_db_digest"]) and current_db_digest == state["synced_db_digest"]
+                    same_content = rendered_fp == store_fp and state["task_uid"] == parsed["task"]["task_uid"]
                     same_clean_baseline = (
                         already_same_target
                         and local_unmodified
@@ -2446,23 +2512,14 @@ class SyncManager:
                 if cfg.enabled and store_dir is not None and self.has_store_files(cfg):
                     if db is None:
                         raise ValidationError("停用同步时缺少数据库上下文")
-                    if not db.exists():
-                        # Cold clone: must validate & rebuild local task.db BEFORE disabling/removing store!
-                        parsed = self.load_and_validate_store(store_dir)
-                        store_fp = self.compute_store_fingerprint(store_dir)
-                        db._rebuild_from_parsed(parsed, store_fp)
+                    info = self.check_sync_state(db, cfg)
+                    if info["state"] in ("cold_clone", "store_ahead") and info["parsed"] is not None:
+                        db._rebuild_from_parsed(info["parsed"], info["store_fp"])
                         materialized = True
-                    else:
-                        try:
-                            action, parsed, store_fp = self.check_auto_sync_plan(db, cfg)
-                        except SyncConflictError:
-                            if remove_store:
-                                raise
-                            # Without --remove-store, allow detaching from conflicted/diverged store while preserving both.
-                            action, parsed, store_fp = "noop", None, ""
-                        if action == "rebuild" and parsed is not None:
-                            db._rebuild_from_parsed(parsed, store_fp)
-                            materialized = True
+                    elif info["state"] in ("conflict", "diverged"):
+                        if remove_store:
+                            raise SyncConflictError(info["conflicts"])
+                        # Without --remove-store, allow detaching while preserving both local DB and store.
 
                 if self.local_config_path.exists():
                     _check_not_symlink(self.local_config_path, SYNC_LOCAL_CONFIG_NAME)
@@ -2477,7 +2534,7 @@ class SyncManager:
                         with conn:
                             conn.execute("BEGIN IMMEDIATE")
                             conn.execute(
-                                "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'synced_db_digest', 'local_dirty')"
+                                "DELETE FROM sync_meta WHERE key IN ('store_fingerprint', 'synced_task_uid', 'synced_db_digest')"
                             )
                     finally:
                         conn.close()
@@ -2494,13 +2551,14 @@ class SyncManager:
             }
 
     def status(self, db) -> dict:
-        """Inspect sync configuration, conflicts, and DB/store alignment without mutating data."""
+        """Inspect sync configuration, direction state, conflicts, and entity counts without mutating data."""
         try:
             cfg = self.load_config()
         except SyncConflictError as exc:
             return {
                 "enabled": True,
                 "mode": "conflict",
+                "state": "conflict",
                 "store_dir": "",
                 "db_exists": db.exists(),
                 "store_exists": False,
@@ -2513,6 +2571,7 @@ class SyncManager:
             return {
                 "enabled": False,
                 "mode": "disabled",
+                "state": "disabled",
                 "store_dir": "",
                 "db_exists": db.exists(),
                 "store_exists": False,
@@ -2520,108 +2579,166 @@ class SyncManager:
                 "conflicts": [],
             }
 
-        store_exists = cfg.store_dir.is_dir() and (
-            (cfg.store_dir / "format.json").exists() or (cfg.store_dir / "task.md").exists()
-        )
-        db_exists = db.exists()
-        conflicts = []
+        info = self.check_sync_state(db, cfg)
+        parsed = info["parsed"]
         counts = {}
-        store_fp = ""
-        db_fp = ""
-        local_dirty = False
-        diverged = False
-
-        if store_exists:
-            try:
-                parsed = self.load_and_validate_store(cfg.store_dir)
-                store_fp = self.compute_store_fingerprint(cfg.store_dir)
-                counts = {
-                    "nodes": len(parsed["nodes"]),
-                    "edges": len(parsed["edges"]),
-                    "comments": len(parsed["comments"]),
-                    "replies": len(parsed["replies"]),
-                    "artifacts": len(parsed["artifacts"]),
-                    "artifact_revisions": len(parsed["artifact_revisions"]),
-                }
-            except SyncConflictError as exc:
-                conflicts = [c.to_dict() for c in exc.conflicts]
-        else:
-            git_conflicts = self.find_git_unmerged_conflicts(cfg.store_dir)
-            if git_conflicts:
-                conflicts = [c.to_dict() for c in git_conflicts]
-
-        if db_exists:
-            try:
-                conn = db.connect()
-                try:
-                    state = self._read_db_sync_state(conn)
-                    db_fp = state["store_fingerprint"]
-                    current_db_digest = compute_db_content_digest(conn)
-                    local_dirty = (
-                        state["local_dirty"]
-                        or (
-                            bool(state["store_fingerprint"] and state["synced_task_uid"])
-                            and (not state["synced_db_digest"] or current_db_digest != state["synced_db_digest"])
-                        )
-                    )
-                finally:
-                    conn.close()
-            except sqlite3.Error:
-                db_fp = ""
-
-        if db_exists and not conflicts:
-            try:
-                self.check_auto_sync_plan(db, cfg)
-            except SyncConflictError as exc:
-                diverged = True
-                conflicts = [c.to_dict() for c in exc.conflicts]
+        if parsed is not None:
+            counts = {
+                "nodes": len(parsed["nodes"]),
+                "edges": len(parsed["edges"]),
+                "comments": len(parsed["comments"]),
+                "replies": len(parsed["replies"]),
+                "artifacts": len(parsed["artifacts"]),
+                "artifact_revisions": len(parsed["artifact_revisions"]),
+            }
 
         return {
             "enabled": True,
             "mode": cfg.mode,
+            "state": info["state"],
             "store_dir": cfg.store_dir_label,
-            "db_exists": db_exists,
-            "store_exists": store_exists,
-            "local_dirty": local_dirty,
-            "diverged": diverged,
-            "in_sync": bool(store_fp and db_fp and store_fp == db_fp and not local_dirty and not conflicts),
-            "store_fingerprint": store_fp,
-            "db_fingerprint": db_fp,
+            "db_exists": db.exists(),
+            "store_exists": self.has_store_files(cfg),
+            "in_sync": info["state"] == "in_sync",
+            "local_ahead": info["state"] == "local_ahead",
+            "store_ahead": info["state"] in ("store_ahead", "cold_clone"),
+            "diverged": info["state"] == "diverged",
+            "store_fingerprint": info["store_fp"],
+            "db_fingerprint": info["db_fp"],
             "counts": counts,
-            "conflicts": conflicts,
+            "conflicts": [c.to_dict() for c in info["conflicts"]],
+            "reason": info["reason"],
             "gitignore_warning": self.check_root_gitignore_warning(cfg),
         }
 
-    def rebuild(self, db) -> dict:
-        """Validate text store and rebuild local SQLite index (explicitly adopting store as source of truth)."""
+    def sync(self, db) -> dict:
+        """Smart explicit sync: auto-imports on cold_clone/store_ahead, auto-exports on local_ahead, blocks divergence."""
         with self.sync_lock():
             cfg = self.load_config()
             if not cfg.enabled or cfg.store_dir is None:
                 raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
             with self.store_lock(cfg.store_dir):
-                parsed = self.load_and_validate_store(cfg.store_dir)
-                fingerprint = self.compute_store_fingerprint(cfg.store_dir)
-                counts = db._rebuild_from_parsed(parsed, fingerprint)
-            return {
-                "action": "rebuilt",
-                "store_dir": cfg.store_dir_label,
-                **counts,
-            }
+                info = self.check_sync_state(db, cfg)
+                state = info["state"]
+                if state in ("conflict", "store_missing", "diverged"):
+                    raise SyncConflictError(info["conflicts"])
+                if state == "in_sync":
+                    if info["needs_baseline"] and info["parsed"] is not None:
+                        conn = db.connect()
+                        try:
+                            with conn:
+                                conn.execute("BEGIN IMMEDIATE")
+                                self._write_sync_baseline(
+                                    conn,
+                                    info["store_fp"],
+                                    info["parsed"]["task"]["task_uid"],
+                                    compute_db_content_digest(conn),
+                                )
+                        finally:
+                            conn.close()
+                    return {
+                        "action": "noop",
+                        "state": "in_sync",
+                        "store_dir": cfg.store_dir_label,
+                        "fingerprint": info["store_fp"],
+                    }
+                if state in ("cold_clone", "store_ahead"):
+                    counts = db._rebuild_from_parsed(info["parsed"], info["store_fp"])
+                    return {
+                        "action": "imported",
+                        "state": state,
+                        "store_dir": cfg.store_dir_label,
+                        **counts,
+                    }
+                # state == "local_ahead"
+                return self._export_locked(db, cfg, expected_fp=info["store_fp"])
+
+    def import_store(self, db, *, force: bool = False) -> dict:
+        """Explicitly import text store into local SQLite index.
+
+        Refuses to overwrite un-exported local DB edits unless ``force=True``.
+        Always validates store integrity and refuses unresolved conflicts.
+        """
+        with self.sync_lock():
+            cfg = self.load_config()
+            if not cfg.enabled or cfg.store_dir is None:
+                raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
+            with self.store_lock(cfg.store_dir):
+                info = self.check_sync_state(db, cfg)
+                state = info["state"]
+                if state in ("conflict", "store_missing"):
+                    raise SyncConflictError(info["conflicts"])
+                if not force:
+                    if state == "local_ahead":
+                        raise SyncConflictError(
+                            [
+                                SyncConflict(
+                                    path=self._display_rel(self.db_path),
+                                    entity_type="task",
+                                    entity_label="本地存在未导出修改",
+                                    reason=(
+                                        "本地任务库包含尚未导出到文本层的修改，普通导入已拒绝覆盖；"
+                                        "请先运行 inkloop sync export 导出本地改动，或确认放弃本地改动时运行 inkloop sync import --force"
+                                    ),
+                                )
+                            ]
+                        )
+                    if state == "diverged":
+                        raise SyncConflictError(info["conflicts"])
+                    if state == "in_sync" and not info["needs_baseline"]:
+                        return {
+                            "action": "noop",
+                            "state": "in_sync",
+                            "store_dir": cfg.store_dir_label,
+                            "fingerprint": info["store_fp"],
+                        }
+                counts = db._rebuild_from_parsed(info["parsed"], info["store_fp"])
+                return {
+                    "action": "imported",
+                    "state": state,
+                    "store_dir": cfg.store_dir_label,
+                    **counts,
+                }
+
+    def _export_locked(self, db, cfg: SyncConfig, *, expected_fp: Optional[str]) -> dict:
+        assert cfg.store_dir is not None
+        conn = db.connect()
+        store_tx = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            store_tx = self.export_from_connection(conn, cfg.store_dir, expected_store_fp=expected_fp)
+            conn.commit()
+        except BaseException:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            if store_tx is not None:
+                store_tx.rollback()
+            raise
+        finally:
+            conn.close()
+        self.ensure_inkloop_gitignore()
+        return {
+            "action": "exported",
+            "store_dir": cfg.store_dir_label,
+            "fingerprint": store_tx.fingerprint,
+            **store_tx.stats,
+        }
 
     def export(self, db, *, force: bool = False) -> dict:
-        """Export current SQLite database into the configured text store.
+        """Explicitly export local SQLite database into the configured text store.
 
-        Normal export verifies baseline, task identity, local divergence, and ensures no
-        un-imported remote store updates will be overwritten. ``force=True`` explicitly overrides
-        a diverged/missing/broken store from local DB while still refusing active Git merge
-        conflicts, non-empty unmanaged directories, and blocking unknown UID-named files.
+        Normal export refuses to overwrite un-imported remote updates or diverged state.
+        ``force=True`` explicitly overrides a diverged/missing/broken store from local DB while still
+        refusing active Git merge conflicts, non-empty unmanaged directories, and corrupt UID-named files.
         """
         with self.sync_lock():
             cfg = self.load_config()
             if not cfg.enabled or cfg.store_dir is None:
                 raise ValidationError("当前项目尚未启用文本持久化层，请先运行 inkloop sync enable")
             if not db.exists():
-                raise ValidationError("本地任务数据库不存在，请先运行 inkloop init 或 inkloop sync rebuild")
+                raise ValidationError("本地任务数据库不存在，请先运行 inkloop init 或 inkloop sync import")
 
             with self.store_lock(cfg.store_dir):
                 expected_fp = None
@@ -2632,8 +2749,11 @@ class SyncManager:
                         if conflicts:
                             raise SyncConflictError(conflicts)
                 else:
-                    action, _, store_fp = self.check_auto_sync_plan(db, cfg)
-                    if action == "rebuild":
+                    info = self.check_sync_state(db, cfg)
+                    state = info["state"]
+                    if state in ("conflict", "store_missing", "diverged"):
+                        raise SyncConflictError(info["conflicts"])
+                    if state == "store_ahead":
                         raise SyncConflictError(
                             [
                                 SyncConflict(
@@ -2642,33 +2762,11 @@ class SyncManager:
                                     entity_label="待导入远端更新",
                                     reason=(
                                         "文本持久化层包含尚未导入本地库的远端更新，普通导出已拒绝覆盖；"
-                                        "请先运行 inkloop show 或 inkloop sync rebuild 导入远端更新，或确认以本地库覆盖时运行 inkloop sync export --force"
+                                        "请先运行 inkloop sync import 导入远端更新，或确认以本地库覆盖时运行 inkloop sync export --force"
                                     ),
                                 )
                             ]
                         )
-                    expected_fp = store_fp
+                    expected_fp = info["store_fp"]
 
-                conn = db.connect()
-                store_tx = None
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    store_tx = self.export_from_connection(conn, cfg.store_dir, expected_store_fp=expected_fp)
-                    conn.commit()
-                except BaseException:
-                    try:
-                        conn.rollback()
-                    except sqlite3.Error:
-                        pass
-                    if store_tx is not None:
-                        store_tx.rollback()
-                    raise
-                finally:
-                    conn.close()
-                self.ensure_inkloop_gitignore()
-                return {
-                    "action": "exported",
-                    "store_dir": cfg.store_dir_label,
-                    "fingerprint": store_tx.fingerprint,
-                    **store_tx.stats,
-                }
+                return self._export_locked(db, cfg, expected_fp=expected_fp)

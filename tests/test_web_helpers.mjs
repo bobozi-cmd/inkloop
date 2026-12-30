@@ -1128,25 +1128,3 @@ test("TaskStore tracks registry_error from /api/projects without blocking projec
   });
   assert.equal(store.registryError, "");
 });
-
-test("ApiClient.fetchTask surfaces sync_conflict code and conflicts list on HTTP 409", async () => {
-  const client = new ApiClient(async () => ({
-    ok: false,
-    status: 409,
-    json: async () => ({
-      error: "检测到文本持久化层冲突",
-      code: "sync_conflict",
-      conflicts: [{ path: ".inkloop/store/nodes/n_1.md", entity_type: "node", lines: [[10, 14]] }],
-    }),
-  }));
-  await assert.rejects(
-    () => client.fetchTask({ projectId: "proj-a" }),
-    err => {
-      assert.equal(err.status, 409);
-      assert.equal(err.code, "sync_conflict");
-      assert.equal(err.conflicts.length, 1);
-      assert.equal(err.conflicts[0].path, ".inkloop/store/nodes/n_1.md");
-      return true;
-    }
-  );
-});

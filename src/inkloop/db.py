@@ -9,7 +9,7 @@ import tempfile
 from typing import Optional
 
 from .domain import ConflictError, ValidationError, clean_text
-from .sync import SyncManager, backfill_missing_uids, compute_db_content_digest
+from .sync import SyncManager, backfill_missing_uids
 
 _EXPECTED_INSTANCE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "inkloop_expected_instance_id", default=None
@@ -86,9 +86,6 @@ class Database:
 
     def exists(self) -> bool:
         return self.path.is_file()
-
-    def is_initialized(self) -> bool:
-        return self.exists() or self.sync.has_initialized_source()
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=self.connect_timeout)
@@ -287,7 +284,7 @@ class Database:
     def initialize(self, title: str, goal: str = "") -> None:
         title = clean_text(title, 160)
         if not self.exists() and self.sync.has_initialized_source():
-            raise ValidationError("当前目录已有可同步的任务持久化数据，请直接运行 inkloop show")
+            raise ValidationError("当前目录已有可同步的任务持久化数据，请先运行 inkloop sync（或 inkloop sync import）导入到本地库")
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(self.connect()) as conn, conn:
             conn.executescript(SCHEMA)
@@ -299,16 +296,6 @@ class Database:
                 (title, goal.strip(), instance_id, task_uid),
             ).rowcount:
                 raise ValidationError("当前目录已有任务，请运行 inkloop show")
-
-    def _read_sync_fingerprint(self) -> str:
-        if not self.exists():
-            return ""
-        conn = self.connect()
-        try:
-            row = conn.execute("SELECT value FROM sync_meta WHERE key='store_fingerprint'").fetchone()
-            return str(row["value"]) if row else ""
-        finally:
-            conn.close()
 
     def _rebuild_from_parsed(self, parsed: dict, fingerprint: str) -> dict:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -325,7 +312,7 @@ class Database:
                     stats = self.sync.import_into_connection(conn, parsed, fingerprint)
                 os.replace(tmp_path, self.path)
                 return stats
-            except Exception:
+            except BaseException:
                 try:
                     tmp_path.unlink()
                 except OSError:
@@ -339,41 +326,6 @@ class Database:
                 return self.sync.import_into_connection(conn, parsed, fingerprint)
         finally:
             conn.close()
-
-    def _adopt_sync_baseline(self, fingerprint: str, task_uid: str) -> None:
-        conn = self.connect()
-        try:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                db_digest = compute_db_content_digest(conn)
-                self.sync._write_sync_baseline(conn, fingerprint, task_uid, db_digest)
-        finally:
-            conn.close()
-
-    def ensure_synced(self) -> bool:
-        """Rebuild local SQLite index transparently when the Git text store has changed safely."""
-        if not self.sync.is_enabled():
-            return False
-        cfg = self.sync.load_config()
-        if not cfg.enabled or cfg.store_dir is None:
-            return False
-
-        action, _, _ = self.sync.check_auto_sync_plan(self, cfg)
-        if action == "noop":
-            return False
-        with self.sync.sync_lock():
-            cfg = self.sync.load_config()
-            if not cfg.enabled or cfg.store_dir is None:
-                return False
-            with self.sync.store_lock(cfg.store_dir):
-                action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
-                if action == "noop":
-                    return False
-                if action == "adopt_baseline" and parsed is not None:
-                    self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
-                    return False
-                self._rebuild_from_parsed(parsed, store_fp)
-                return True
 
     @contextmanager
     def expect_instance(self, expected_instance_id: Optional[str]):
@@ -400,66 +352,18 @@ class Database:
 
     @contextmanager
     def transaction(self, immediate: bool = True):
-        if not self.sync.is_enabled():
-            conn = self.connect()
-            try:
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-                    self._check_expected_instance(conn)
-                    yield conn
-                    backfill_missing_uids(conn)
-                    conn.execute(
-                        "INSERT INTO sync_meta(key, value) VALUES('local_dirty', '1') "
-                        "ON CONFLICT(key) DO UPDATE SET value='1'"
-                    )
-            finally:
-                conn.close()
-            return
-
-        with self.sync.sync_lock():
-            cfg = self.sync.load_config()
-            with self.sync.store_lock(cfg.store_dir if cfg.enabled else None):
-                pre_write_fp = None
-                if cfg.enabled and cfg.store_dir is not None:
-                    action, parsed, store_fp = self.sync.check_auto_sync_plan(self, cfg)
-                    if action == "rebuild" and parsed is not None:
-                        self._rebuild_from_parsed(parsed, store_fp)
-                    elif action == "adopt_baseline" and parsed is not None:
-                        self._adopt_sync_baseline(store_fp, parsed["task"]["task_uid"])
-                    pre_write_fp = store_fp
-                conn = self.connect()
-                store_tx = None
-                try:
-                    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-                    self._check_expected_instance(conn)
-                    yield conn
-                    if cfg.enabled and cfg.store_dir is not None:
-                        store_tx = self.sync.export_from_connection(
-                            conn,
-                            cfg.store_dir,
-                            expected_store_fp=pre_write_fp,
-                        )
-                    else:
-                        backfill_missing_uids(conn)
-                        conn.execute(
-                            "INSERT INTO sync_meta(key, value) VALUES('local_dirty', '1') "
-                            "ON CONFLICT(key) DO UPDATE SET value='1'"
-                        )
-                    conn.commit()
-                except BaseException:
-                    try:
-                        conn.rollback()
-                    except sqlite3.Error:
-                        pass
-                    if store_tx is not None:
-                        store_tx.rollback()
-                    raise
-                finally:
-                    conn.close()
+        conn = self.connect()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                self._check_expected_instance(conn)
+                yield conn
+                backfill_missing_uids(conn)
+        finally:
+            conn.close()
 
     @contextmanager
     def read_only(self):
-        self.ensure_synced()
         conn = self.connect()
         try:
             conn.execute("BEGIN")

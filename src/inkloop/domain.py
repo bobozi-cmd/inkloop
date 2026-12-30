@@ -85,7 +85,7 @@ class SyncConflictError(ConflictError):
                 lines.append(f"- {item.format_summary()}")
             if len(self.conflicts) > 10:
                 lines.append(f"- 另有 {len(self.conflicts) - 10} 处冲突，请运行 inkloop sync status 查看全部")
-            lines.append("请先解决上述文件中的冲突标记或异常内容，再重新运行 inkloop sync rebuild 或 inkloop show 恢复任务库。")
+            lines.append("请先按提示处理冲突或分歧后，再重新运行 inkloop sync。")
             message = "\n".join(lines)
         super().__init__(message, status_code=409, code="sync_conflict")
 

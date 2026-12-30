@@ -49,8 +49,6 @@ export class ApiClient {
       const data = await response.json().catch(() => ({}));
       const err = Error(data.error || "无法连接本地服务");
       err.status = response.status;
-      if (data.code) err.code = data.code;
-      if (Array.isArray(data.conflicts)) err.conflicts = data.conflicts;
       throw err;
     }
     return response.text();

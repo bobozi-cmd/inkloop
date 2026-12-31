@@ -1248,6 +1248,42 @@ class GitTextPersistenceTests(unittest.TestCase):
         _run_cli(b, "sync", "import", "--force", fail=True)
         self.assertEqual(db.read_bytes(), before)
 
+    def test_clean_git_merge_rejects_bound_request_without_live_design_or_rejected(self):
+        _, a, b = self._setup_synced_git_pair()
+        for ref, title in (("N-04", "需求 A"), ("N-06", "需求 B")):
+            self.assertEqual(_run_cli(a, "requirement", title), ref)
+            _run_cli(a, "stage", ref, "design", "--status", "done")
+        _run_cli(a, "sync")
+        _run_git(a, "add", ".inkloop")
+        _run_git(a, "commit", "-m", "unbound requirements with done designs")
+        _run_git(a, "push")
+        _run_git(b, "pull", "--ff-only", "origin", "main")
+        _run_cli(b, "sync")
+
+        # Branch A binds both requirements; Branch B rejects N-05 (N-04's only design) and rejects N-06 itself
+        _run_cli(a, "bind", "N-04")
+        _run_cli(a, "bind", "N-06")
+        _run_cli(b, "reject", "N-05", "--reason", "方案取消")
+        _run_cli(b, "reject", "N-06", "--reason", "需求取消")
+        for project in (a, b):
+            _run_cli(project, "sync")
+            _run_git(project, "add", ".inkloop")
+            _run_git(project, "commit", "-m", "concurrent bind and reject")
+        _run_git(a, "push")
+        _run_git(b, "pull", "--no-rebase", "origin", "main")
+
+        db = b / ".inkloop" / "task.db"
+        before = db.read_bytes()
+        status = json.loads(_run_cli(b, "sync", "status", "--json"))
+        self.assertEqual(status["state"], "conflict")
+        reasons = {c["entity_label"]: c["reason"] for c in status["conflicts"]}
+        self.assertEqual(reasons, {
+            "节点 需求 A": "已纳入当前任务的需求缺少有效设计",
+            "节点 需求 B": "已否决的需求仍处于纳入当前任务状态",
+        })
+        _run_cli(b, "sync", "import", "--force", fail=True)
+        self.assertEqual(db.read_bytes(), before)
+
     def test_git_merge_marker_example_and_literal_backslash_roundtrip(self):
         _, a, b = self._setup_synced_git_pair()
         middle = "\n一\n二\n三\n四\n五\n"

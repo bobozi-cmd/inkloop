@@ -1477,6 +1477,11 @@ class SyncManager:
             reason = ""
             if uid is not None and root is None:
                 reason = f"引用的所属需求节点不存在：{uid}"
+            elif node["kind"] == "request" and not node["deleted"] and node["bound"]:
+                if node["status"] == "rejected":
+                    reason = "已否决的需求仍处于纳入当前任务状态"
+                elif node["uid"] not in designs:
+                    reason = "已纳入当前任务的需求缺少有效设计"
             elif live(node) and node["kind"] in ("design", "implementation"):
                 if not root or root["kind"] not in ("node", "request") or root["requirement_uid"] != uid:
                     reason = "缺少有效的所属需求或任务根节点"
@@ -1489,7 +1494,7 @@ class SyncManager:
                 elif node["bound"] != root["bound"]:
                     reason = "阶段与所属需求的绑定状态不一致"
             if reason:
-                if root:
+                if root and root["uid"] != node["uid"]:
                     reason += f"（{root['_path']}）"
                 conflicts.append(SyncConflict(
                     path=node["_path"], entity_type="node", entity_label=f"节点 {node['title']}", reason=reason,

@@ -36,6 +36,60 @@ class ConflictError(InkloopError):
     status_code = 409
 
 
+@dataclass(frozen=True)
+class SyncConflict:
+    """Describes a Git merge conflict or semantic integrity conflict in the text store."""
+
+    path: str
+    entity_type: str
+    entity_label: str = ""
+    lines: tuple = field(default_factory=tuple)
+    reason: str = "检测到 Git 合并冲突标记"
+
+    def format_lines(self) -> str:
+        if not self.lines:
+            return ""
+        parts = []
+        for start, end in self.lines:
+            parts.append(f"第 {start} 行" if start == end else f"第 {start}-{end} 行")
+        return "、".join(parts)
+
+    def format_summary(self) -> str:
+        details = []
+        if self.entity_label:
+            details.append(self.entity_label)
+        line_text = self.format_lines()
+        if line_text:
+            details.append(line_text)
+        suffix = f"（{'，'.join(details)}）" if details else ""
+        return f"{self.path}{suffix}：{self.reason}"
+
+    def to_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "entity_type": self.entity_type,
+            "entity_label": self.entity_label,
+            "lines": [[start, end] for start, end in self.lines],
+            "reason": self.reason,
+        }
+
+
+class SyncConflictError(ConflictError):
+    """Raised when the Git text persistence store contains unresolved merge or semantic conflicts."""
+
+    def __init__(self, conflicts: list, message: Optional[str] = None):
+        self.conflicts = list(conflicts)
+        if message is None:
+            lines = ["检测到文本持久化层冲突，已暂停同步以保护本地任务库："]
+            for item in self.conflicts[:10]:
+                lines.append(f"- {item.format_summary()}")
+            if len(self.conflicts) > 10:
+                lines.append(f"- 另有 {len(self.conflicts) - 10} 处冲突，请运行 inkloop sync status 查看全部")
+            lines.append("请先按提示处理冲突或分歧后，再重新运行 inkloop sync。")
+            message = "\n".join(lines)
+        super().__init__(message, status_code=409, code="sync_conflict")
+
+
 class PayloadTooLargeError(InkloopError):
     status_code = 413
 
@@ -365,7 +419,12 @@ class Comment:
 
     @property
     def is_pending(self) -> bool:
-        return not self.resolved and (not self.replies or (self.edited or "") > self.replies[-1].created)
+        if self.resolved:
+            return False
+        if not self.replies:
+            return True
+        latest_reply = max(reply.created for reply in self.replies)
+        return (self.edited or "") > latest_reply
 
     @property
     def state_label(self) -> str:

@@ -279,6 +279,7 @@ class InkloopCLI:
         init = sub.add_parser("init", help="初始化当前任务")
         init.add_argument("title")
         init.add_argument("--goal", default="")
+        init.add_argument("--sync", action="store_true", help="同时启用手动文本备份并首次导出")
         init.add_argument("--register", action="store_true", help="初始化后顺带登记到用户级项目列表")
         init.add_argument("--alias", default="", help="配合 --register 设置项目别名")
         init.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径（默认 ~/.inkloop/projects.json）")
@@ -462,6 +463,45 @@ class InkloopCLI:
         self_uninst.add_argument("--skill-dir", dest="skill_dirs", action="append", type=Path, help="指定要卸载的 skills 根目录")
         self_uninst.add_argument("--keep-skill", action="store_true", help="卸载 CLI 时保留用户级 Skill")
         self_uninst.add_argument("--json", action="store_true")
+
+        sync_parser = sub.add_parser(
+            "sync",
+            help="手动备份或恢复任务（无子命令时根据双方改动选择方向）",
+        )
+        sync_parser.add_argument("--json", action="store_true", help="以 JSON 格式输出同步结果")
+        sync_cmd = sync_parser.add_subparsers(dest="action", required=False)
+
+        sy_en = sync_cmd.add_parser("enable", help="启用手动备份（默认目录 .inkloop/store）")
+        sy_en.add_argument("--dir", dest="store_dir", default=None, help="仓库内文本持久化相对路径（默认 .inkloop/store）")
+        sy_en.add_argument(
+            "--external-dir",
+            dest="external_dir",
+            type=Path,
+            default=None,
+            help="本地独享的外部同步目录（如独立 Git worktree，写入 gitignored 的 .inkloop/sync.local.json）",
+        )
+        sy_en.add_argument(
+            "--source",
+            choices=("store", "db"),
+            default=None,
+            help="当本地库与已有文本层内容不一致时，显式指定以哪一侧为准（store 或 db）",
+        )
+        sy_en.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+        sy_dis = sync_cmd.add_parser("disable", help="关闭文本持久化层，切回纯本地 .inkloop/task.db 模式")
+        sy_dis.add_argument("--remove-store", action="store_true", help="同时仅删除 Inkloop 托管的文本持久化文件")
+        sy_dis.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+        sy_st = sync_cmd.add_parser("status", help="查看文本持久化配置、双向同步状态与冲突列表")
+        sy_st.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+        sy_im = sync_cmd.add_parser("import", help="校验文本备份并导入本地 .inkloop/task.db")
+        sy_im.add_argument("--force", action="store_true", help="显式以文本层覆盖本地未导出修改或分歧状态（仍校验文本层完整性）")
+        sy_im.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+        sy_ex = sync_cmd.add_parser("export", help="将本地 .inkloop/task.db 导出为文本备份")
+        sy_ex.add_argument("--force", action="store_true", help="显式以本地库覆盖已分歧或缺失的文本层（仍拦截未解决的 Git 冲突）")
+        sy_ex.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return p
 
     def _cmd_show(self, service: TaskService, args) -> None:
@@ -703,6 +743,130 @@ class InkloopCLI:
                 for entry in removed:
                     print(f"  {entry.id}  {entry.path}")
 
+    @staticmethod
+    def _require_local_db(db: Database) -> None:
+        if db.exists():
+            return
+        if db.sync.has_initialized_source():
+            raise ValidationError(
+                "检测到已配置的文本持久化层但尚未生成本地任务库，请先运行 inkloop sync（或 inkloop sync import）导入"
+            )
+        raise ValidationError("请先运行 inkloop init 任务名称")
+
+    def _cmd_sync(self, db: Database, args) -> None:
+        as_json = bool(getattr(args, "json", False))
+        if args.action is None:
+            result = db.sync.sync(db)
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif result["action"] == "noop":
+                print(f"已是最新，无需同步（{result['store_dir']}）")
+            elif result["action"] == "imported":
+                print(
+                    f"已从 {result['store_dir']} 导入本地任务库（节点 {result['nodes']} · 边 {result['edges']} · "
+                    f"评论 {result['comments']} · 回复 {result['replies']} · 产物 {result['artifacts']}）"
+                )
+            else:
+                print(
+                    f"已导出到 {result['store_dir']}（写入 {result['written']} 个，清理 {result['removed']} 个，共 {result['total']} 个文件）"
+                )
+            return
+        if args.action == "enable":
+            result = db.sync.enable(
+                db,
+                store_dir=args.store_dir,
+                external_dir=args.external_dir,
+                source=args.source,
+            )
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                mode_label = "外部独立目录" if result["mode"] == "external" else "仓库文本层"
+                action_label = {
+                    "exported": "已导出文本持久化层",
+                    "imported": "已从文本层导入本地任务库",
+                    "unchanged": "已启用且与文本层一致",
+                }.get(result["action"], result["action"])
+                print(f"{action_label}（{mode_label}：{result['store_dir']}）")
+                if result.get("gitignore_warning"):
+                    print(f"提示：{result['gitignore_warning']}")
+        elif args.action == "disable":
+            result = db.sync.disable(db, remove_store=args.remove_store)
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                if result["removed_store"]:
+                    extra = "并已删除托管文本持久化目录"
+                elif result.get("removed_files"):
+                    extra = f"并已清理 {result['removed_files']} 个托管文件（保留目录中非托管内容）"
+                else:
+                    extra = "（保留已有文本文件与本地 task.db）"
+                synced_note = "已将最新文本层同步至本地 task.db，" if result.get("materialized_db") else ""
+                print(f"{synced_note}已关闭文本持久化层{extra}")
+        elif args.action == "status":
+            info = db.sync.status(db)
+            if as_json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                if not info["enabled"]:
+                    print("文本持久化层：未启用（纯本地 .inkloop/task.db 模式）")
+                    return
+                mode_label = {"repo": "仓库文本层", "external": "外部独立目录", "conflict": "配置冲突"}.get(
+                    info["mode"], info["mode"]
+                )
+                print(f"文本持久化层：已启用（{mode_label} · {info['store_dir'] or '未解析'}）")
+                state_labels = {
+                    "in_sync": "已同步",
+                    "local_ahead": "本地有未导出修改（可运行 inkloop sync 或 inkloop sync export）",
+                    "store_ahead": "文本层有未导入更新（可运行 inkloop sync 或 inkloop sync import）",
+                    "cold_clone": "尚未生成本地任务库（可运行 inkloop sync 或 inkloop sync import）",
+                    "diverged": "本地与文本已分歧，请先分别备份",
+                    "store_missing": "同步目录缺少有效文本文件",
+                    "conflict": "文本层存在冲突或校验错误（请解决后运行 inkloop sync）",
+                }
+                if info["conflicts"]:
+                    print(f"状态：{state_labels.get(info['state'], '存在异常')}（共 {len(info['conflicts'])} 项）：")
+                    for item in info["conflicts"]:
+                        loc = ""
+                        if item.get("lines"):
+                            spans = [
+                                f"第 {s} 行" if s == e else f"第 {s}-{e} 行" for s, e in item["lines"]
+                            ]
+                            loc = "，" + "、".join(spans)
+                        label = item.get("entity_label") or ""
+                        meta = f"（{label}{loc}）" if (label or loc) else ""
+                        print(f"  - {item['path']}{meta}：{item['reason']}")
+                else:
+                    print(f"状态：{state_labels.get(info['state'], info['state'])}")
+                    counts = info.get("counts") or {}
+                    if counts:
+                        print(
+                            f"实体：节点 {counts.get('nodes', 0)} · 边 {counts.get('edges', 0)} · "
+                            f"评论 {counts.get('comments', 0)} · 回复 {counts.get('replies', 0)} · "
+                            f"产物 {counts.get('artifacts', 0)}"
+                        )
+                if info.get("gitignore_warning"):
+                    print(f"提示：{info['gitignore_warning']}")
+        elif args.action == "import":
+            result = db.sync.import_store(db, force=args.force)
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif result["action"] == "noop":
+                print(f"本地任务库已与 {result['store_dir']} 一致，无需导入")
+            else:
+                print(
+                    f"已从 {result['store_dir']} 导入本地任务库（节点 {result['nodes']} · 边 {result['edges']} · "
+                    f"评论 {result['comments']} · 回复 {result['replies']} · 产物 {result['artifacts']}）"
+                )
+        elif args.action == "export":
+            result = db.sync.export(db, force=args.force)
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"已导出到 {result['store_dir']}（写入 {result['written']} 个，清理 {result['removed']} 个，共 {result['total']} 个文件）"
+                )
+
     def run(self, argv=None) -> None:
         args = self.parser.parse_args(argv)
         explicit_project = args.project is not None
@@ -712,9 +876,17 @@ class InkloopCLI:
             if args.command == "init":
                 db.initialize(args.title, args.goal)
                 print("已创建任务", args.title)
+                if args.sync:
+                    sync_res = db.sync.enable(db)
+                    print(f"已启用文本持久化层：{sync_res['store_dir']}")
+                    if sync_res.get("gitignore_warning"):
+                        print(f"提示：{sync_res['gitignore_warning']}")
                 if args.register:
                     entry, _ = ProjectRegistry(path=args.registry).add(project_dir, alias=args.alias or None)
                     print(f"已登记项目：{entry.id}  {entry.path}")
+                return
+            if args.command == "sync":
+                self._cmd_sync(db, args)
                 return
             if args.command == "skill":
                 self._cmd_skill(args)
@@ -729,25 +901,26 @@ class InkloopCLI:
                 if not 0 <= args.port <= 65535:
                     raise ValidationError("端口无效")
                 if args.single:
-                    if not db.exists():
-                        raise ValidationError("请先运行 inkloop init 任务名称")
+                    self._require_local_db(db)
                     InkloopServer(db.path, args.port).serve_forever()
                     return
                 registry = ProjectRegistry(path=args.registry)
                 if explicit_project:
-                    if not db.exists():
-                        raise ValidationError("请先运行 inkloop init 任务名称")
+                    self._require_local_db(db)
                     InkloopServer(db.path, args.port, registry=registry).serve_forever()
                     return
                 if db.exists():
                     InkloopServer(db.path, args.port, registry=registry).serve_forever()
                     return
                 if not registry.load():
+                    if db.sync.has_initialized_source():
+                        raise ValidationError(
+                            "检测到已配置的文本持久化层但尚未生成本地任务库，请先运行 inkloop sync（或 inkloop sync import）导入"
+                        )
                     raise ValidationError("当前目录尚未初始化任务且暂无已登记项目；请运行 inkloop init 任务名称 或 inkloop project add <目录>")
                 InkloopServer(None, args.port, registry=registry).serve_forever()
                 return
-            if not db.exists():
-                raise ValidationError("请先运行 inkloop init 任务名称")
+            self._require_local_db(db)
             service = TaskService(db)
             self._commands[args.command](service, args)
         except (ValueError, OSError, sqlite3.Error) as exc:

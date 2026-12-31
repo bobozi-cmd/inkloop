@@ -76,7 +76,7 @@ class GitTextPersistenceTests(unittest.TestCase):
 
     def _setup_synced_git_pair(self):
         remote = self.base / "remote.git"
-        _run_git(self.base, "init", "--bare", str(remote))
+        _run_git(self.base, "init", "--bare", "--initial-branch=main", str(remote))
 
         dev_a = self.base / "device-a"
         _run_git(self.base, "clone", str(remote), str(dev_a))
@@ -831,6 +831,15 @@ class GitTextPersistenceTests(unittest.TestCase):
             self.assertEqual(snapshot_dir(store), before_contents)
             self.assertEqual(json.loads(_run_cli(proj, "sync", "status", "--json"))["state"], "local_ahead")
 
+        def interrupt_after_replace(src, dst):
+            real_replace(src, dst)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(SyncManager, "_replace_file", side_effect=interrupt_after_replace):
+            with self.assertRaises(KeyboardInterrupt):
+                db.sync.export(db)
+        self.assertEqual(snapshot_dir(store), before_contents)
+
         # 2. SQLite commit() lock timeout during export also rolls back store files
         reader = sqlite3.connect(db.path, isolation_level=None)
         self.addCleanup(reader.close)
@@ -991,7 +1000,7 @@ class GitTextPersistenceTests(unittest.TestCase):
 
         # 2. Custom --dir warns when root .gitignore ignores .inkloop/; clears with whitelist and clones cleanly
         remote = self.base / "gi-remote.git"
-        _run_git(self.base, "init", "--bare", str(remote))
+        _run_git(self.base, "init", "--bare", "--initial-branch=main", str(remote))
         dev_a = self.base / "gi-dev-a"
         _run_git(self.base, "clone", str(remote), str(dev_a))
         _run_git(dev_a, "checkout", "-b", "main")
@@ -1089,6 +1098,177 @@ class GitTextPersistenceTests(unittest.TestCase):
         # Git working tree must stay clean — newly pulled N-05 MUST NOT be marked deleted!
         self.assertEqual(_run_git(dev_b, "status", "--porcelain").stdout.strip(), "")
 
+    def test_pull_after_parse_and_after_export_render_preserves_remote_files(self):
+        _, a, b = self._setup_synced_git_pair()
+        db = Database(b / ".inkloop" / "task.db")
+
+        def publish(title):
+            _run_cli(a, "add", title)
+            _run_cli(a, "sync")
+            _run_git(a, "add", ".inkloop")
+            _run_git(a, "commit", "-m", title)
+            _run_git(a, "push")
+
+        publish("拉取时新增")
+        load = db.sync.load_and_validate_store
+
+        def pull_after_parse(store_dir):
+            parsed = load(store_dir)
+            _run_git(b, "pull", "--ff-only", "origin", "main")
+            return parsed
+
+        with mock.patch.object(db.sync, "load_and_validate_store", side_effect=pull_after_parse):
+            with self.assertRaises(ConflictError) as error:
+                db.sync.sync(db)
+        self.assertEqual(error.exception.code, "sync_store_changed")
+        self.assertFalse(db.exists())
+        self.assertEqual(db.sync.sync(db)["nodes"], 4)
+
+        publish("导出时新增")
+        _run_cli(b, "update", "N-01", "--title", "本机编辑")
+        write = db.sync.write_store_files
+
+        def pull_after_render(*args, **kwargs):
+            _run_git(b, "pull", "--ff-only", "origin", "main")
+            return write(*args, **kwargs)
+
+        with mock.patch.object(db.sync, "write_store_files", side_effect=pull_after_render):
+            with self.assertRaises(ConflictError) as error:
+                db.sync.sync(db)
+        self.assertEqual(error.exception.code, "sync_store_changed")
+        self.assertEqual(_run_git(b, "status", "--porcelain").stdout, "")
+        self.assertEqual(db.sync.status(db)["state"], "diverged")
+
+    def test_export_does_not_rollback_an_external_edit_after_replace(self):
+        _run_cli(self.base, "init", "并发写入", "--sync")
+        _run_cli(self.base, "add", "原始内容")
+        _run_cli(self.base, "sync")
+        _run_cli(self.base, "update", "N-01", "--title", "本地更新")
+        db = Database(self.base / ".inkloop" / "task.db")
+        node = next((db.path.parent / "store" / "nodes").glob("*.md"))
+        external = node.read_bytes().replace("原始内容".encode(), "外部更新".encode())
+        replace = db.sync._replace_file
+
+        def edit_after_replace(src, dst):
+            replace(src, dst)
+            dst.write_bytes(external)
+
+        with mock.patch.object(db.sync, "_replace_file", side_effect=edit_after_replace):
+            with self.assertRaises(ConflictError) as error:
+                db.sync.export(db)
+        self.assertEqual(error.exception.code, "sync_store_changed")
+        self.assertEqual(node.read_bytes(), external)
+        self.assertEqual(db.sync.status(db)["state"], "diverged")
+
+    def test_local_edit_between_inspection_and_import_is_preserved(self):
+        _run_cli(self.base, "init", "本地任务", "--sync")
+        db = Database(self.base / ".inkloop" / "task.db")
+        task = db.path.parent / "store" / "task.md"
+        task.write_bytes(task.read_bytes().replace("本地任务".encode(), "远端任务".encode()))
+        rebuild = db._rebuild_from_parsed
+
+        def local_edit(*args):
+            _run_cli(self.base, "add", "网页刚保存的节点")
+            return rebuild(*args)
+
+        with mock.patch.object(db, "_rebuild_from_parsed", side_effect=local_edit):
+            with self.assertRaises(ConflictError) as error:
+                db.sync.sync(db)
+        self.assertEqual(error.exception.code, "sync_db_changed")
+        self.assertEqual(db.sync.status(db)["state"], "diverged")
+        self.assertIn("网页刚保存的节点", _run_cli(self.base, "show", "--json"))
+
+    def test_status_does_not_migrate_legacy_database(self):
+        _run_cli(self.base, "init", "旧库", "--sync")
+        path = self.base / ".inkloop" / "task.db"
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA user_version=11")
+        conn.close()
+        before = path.read_bytes()
+        status = json.loads(_run_cli(self.base, "sync", "status", "--json"))
+        self.assertIn("升级", status["reason"])
+        self.assertEqual(before, path.read_bytes())
+
+    def test_disable_preflight_and_interrupted_unlink_preserve_configuration_and_baseline(self):
+        _run_cli(self.base, "init", "保留配置", "--sync")
+        db = Database(self.base / ".inkloop" / "task.db")
+        store = db.path.parent / "store"
+        config = db.sync.repo_config_path
+        original = {p: p.read_bytes() for p in (config, store / "format.json", store / "task.md")}
+        for path in (store / "format.json", store / "task.md"):
+            path.unlink()
+        _run_cli(self.base, "sync", "disable", "--remove-store", fail=True)
+        self.assertEqual(config.read_bytes(), original[config])
+        for path in (store / "format.json", store / "task.md"):
+            path.write_bytes(original[path])
+        self.assertEqual(db.sync.status(db)["state"], "in_sync")
+
+        unlink = Path.unlink
+
+        def interrupt_after_unlink(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path == config:
+                raise KeyboardInterrupt()
+
+        with mock.patch.object(Path, "unlink", interrupt_after_unlink):
+            with self.assertRaises(KeyboardInterrupt):
+                db.sync.disable(db, remove_store=True)
+        self.assertEqual(original, {p: p.read_bytes() for p in original})
+        self.assertEqual(db.sync.status(db)["state"], "in_sync")
+
+    def test_clean_git_merge_must_preserve_requirement_invariants(self):
+        _, a, b = self._setup_synced_git_pair()
+        changes = [("delete", "N-04"), ("reject", "N-06"), ("unbind", "N-08"), ("reject", "N-11")]
+        roots = ["N-04", "N-06", "N-08", "N-10"]
+        for ref in roots:
+            _run_cli(a, "requirement", f"需求 {ref}")
+            _run_cli(a, "stage", ref, "design")
+            _run_cli(a, "bind", ref)
+        _run_cli(a, "sync")
+        _run_git(a, "add", ".inkloop")
+        _run_git(a, "commit", "-m", "bound requirements")
+        _run_git(a, "push")
+        _run_git(b, "pull", "--ff-only", "origin", "main")
+        _run_cli(b, "sync")
+        for change, ref in zip(changes, roots):
+            _run_cli(a, *change)
+            _run_cli(b, "stage", ref, "implementation", "--title", f"实现 {ref}")
+        for project in (a, b):
+            _run_cli(project, "sync")
+            self.assertEqual(json.loads(_run_cli(project, "sync", "status", "--json"))["state"], "in_sync")
+            _run_git(project, "add", ".inkloop")
+            _run_git(project, "commit", "-m", "independent changes")
+        _run_git(a, "push")
+        _run_git(b, "pull", "--no-rebase", "origin", "main")
+        db = b / ".inkloop" / "task.db"
+        before = db.read_bytes()
+        status = json.loads(_run_cli(b, "sync", "status", "--json"))
+        self.assertEqual(status["state"], "conflict")
+        self.assertEqual({c["entity_label"] for c in status["conflicts"]}, {f"节点 实现 {ref}" for ref in roots})
+        _run_cli(b, "sync", "import", "--force", fail=True)
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_git_merge_marker_example_and_literal_backslash_roundtrip(self):
+        _, a, b = self._setup_synced_git_pair()
+        middle = "\n一\n二\n三\n四\n五\n"
+        marker = "<<<<<<< A\n左\n=======\n右\n>>>>>>> B"
+        literal = r"\<<<<<<< 保留这个反斜杠"
+        _run_cli(a, "update", "N-01", "--body", "开头" + middle + "结尾")
+        _run_cli(a, "sync")
+        _run_git(a, "commit", "-am", "common body")
+        _run_git(a, "push")
+        _run_git(b, "pull", "--ff-only", "origin", "main")
+        _run_cli(b, "sync")
+        for project, body in [(a, marker + middle + "结尾"), (b, "开头" + middle + literal)]:
+            _run_cli(project, "update", "N-01", "--body", body)
+            _run_cli(project, "sync")
+            _run_git(project, "commit", "-am", "edit paragraph")
+        _run_git(a, "push")
+        _run_git(b, "pull", "--no-rebase", "origin", "main")
+        _run_cli(b, "sync")
+        snap = json.loads(_run_cli(b, "show", "--json"))
+        self.assertEqual(snap["nodes"][0]["body"], marker + middle + literal)
+
     def test_external_git_worktree_subdir_and_switching_sync_dir_after_pull(self):
         # 1. Worktree root with .git refused; dedicated subdirectory succeeds
         sync_repo = self.base / "sync-branch-repo"
@@ -1181,7 +1361,7 @@ class GitTextPersistenceTests(unittest.TestCase):
 
         # Part 2: Literal Git conflict example in body round-trips losslessly AND real conflict still detected
         remote2 = self.base / "conflict-doc-remote.git"
-        _run_git(self.base, "init", "--bare", str(remote2))
+        _run_git(self.base, "init", "--bare", "--initial-branch=main", str(remote2))
         da = self.base / "conflict-doc-a"
         _run_git(self.base, "clone", str(remote2), str(da))
         _run_git(da, "checkout", "-b", "main")

@@ -84,72 +84,114 @@ inkloop serve
 - 服务运行期间执行 `inkloop project add` 登记新项目后，无需重启 `inkloop serve`，切换列表会自动加载。
 - 解除登记运行 `inkloop project remove <项目编号或路径>`（不会删除磁盘上的目录和任务库），清理已移动或删除的失效条目运行 `inkloop project prune`。
 - 如果只想锁定服务当前单个项目、不加载其他已登记项目，可加 `--single`：`inkloop --project /path/to/project serve --single`。
-- 默认纯本地模式下，建议把 `.inkloop/` 加到项目的 `.gitignore`。如果需要把任务和讨论通过 Git 跨设备同步或多人协作合并，请看下一节「用 Git 跨设备同步与多人合并」。服务只供本机可信用户使用。编程助手能看到你让它读取的任务和讨论，请勿把密码或密钥写进去。
+- 默认纯本地模式下，建议把 `.inkloop/` 加到项目的 `.gitignore`。如果需要把任务和讨论通过 Git 跨设备同步或多人协作合并，请看下一节「手动备份和恢复」。服务只供本机可信用户使用。编程助手能看到你让它读取的任务和讨论，请勿把密码或密钥写进去。
 
-## 用 Git 跨设备同步与多人合并
+## 手动备份和恢复
 
-默认情况下，Inkloop 只在本地写二进制文件 `.inkloop/task.db`，不要求把内部讨论提交到公开仓库。当需要在多台设备之间同步，或由多名成员通过 Git 分支并行编辑节点和评论时，可以按项目启用可合并文本持久化层：
+命令行和网页日常只读写项目的 `.inkloop/task.db`。启用后也要手动导出，**上次导出之后的编辑只在本地库里**。Git 拉取或切换分支不会刷新这个库。下面的命令都在项目根目录运行。
+
+### 备份到自己保管的目录
+
+已有任务第一次运行 `inkloop sync enable`，在默认目录为空时会直接导出。新项目可以用 `inkloop init "发布检查" --sync` 一步完成初始化和首次导出。
 
 ```sh
-# 已有任务的项目启用文本持久化层（或新建时直接运行 inkloop init "任务名" --sync）
-inkloop sync enable
+# 以后每次备份
+inkloop sync export
+inkloop sync status
 ```
 
-启用后，Inkloop 会在项目里维护以下文件：
+看到「已同步」表示本地库和当前文本目录一致。把 `.inkloop/sync.json`、`.inkloop/store/` 和 `.inkloop/.gitignore` 一起复制到独立的备份位置，保留目录结构。每次使用新的备份目录，避免残留上次的文件。也可以按下文用 Git 保存版本。
 
-- `.inkloop/sync.json`：同步配置（纳入 Git，默认指向 `.inkloop/store`）；
-- `.inkloop/store/`：按实体拆分的确定性文本目录（纳入 Git）。含多行正文的 `task`、`node`、`comment`、`reply` 使用 JSON Frontmatter + 原始多行 Markdown 正文（`.md`），`edge`、`artifact`、`artifact_revision` 使用规范缩进 JSON（`.json`），并以全局唯一 UID 作为文件名和外键；
-- `.inkloop/.gitignore`：以托管块方式自动忽略本地索引缓存 `.inkloop/task.db`、SQLite 临时文件、`.sync.lock` 与本机独享配置 `sync.local.json`，同时保留你在该文件中手写的自定义规则。
+文本包括节点、评论、回复、删除记录、依赖关系和产物路径。检查其中的私密内容，限制备份的访问权限。**产物指向的图片、文档等文件需另行备份**，恢复时保留它们相对项目根目录的路径。
 
-如果你的项目根目录 `.gitignore` 之前写过整目录忽略 `.inkloop/`，**无论使用默认 `.inkloop/store` 还是自定义 `--dir .inkloop-sync`**，都必须确保 `.inkloop/sync.json` 能提交到 Git（否则新克隆仓库后无法自动识别同步配置）。建议做法二选一：
+已有文本备份仍可导入。为避免两个分支合并正文时丢失反斜杠，新导出的 Markdown 文件会在开头的 JSON 中统一写入 `body_encoding`。第一次重新导出旧备份时，Git 可能显示多份文件的头部或换行符发生变化。检查差异后再提交，后续没有编辑时重复导出应显示「写入 0 个」。
 
-1. 直接从项目根 `.gitignore` 中删除 `.inkloop/`，交由 `.inkloop/.gitignore` 精细忽略 `task.db*`；
-2. 若想在根 `.gitignore` 显式控制白名单，将 `.inkloop/` 改为：
+### 在新目录验证和恢复
+
+把备份的 `.inkloop/` 放在新项目根目录，或克隆存有备份的仓库。确认当前分支和文本版本正确，再运行以下命令。无需执行 `init`。
+
+```sh
+inkloop sync status --json   # 首次恢复应看到 cold_clone
+inkloop sync import
+inkloop show --brief --json
+inkloop sync status          # 应显示「已同步」
+```
+
+核对任务标题、节点和待回复评论，再打开网页。合并后如有节点编号重新分配，刷新旧标签页并按标题核对节点。如果目录里已有本地库，先检查同步状态，遇到分歧按下文保留两份副本。
+
+### 用 Git 保存和合并备份
+
+如果根目录的 `.gitignore` 忽略了 `.inkloop/`，把该条规则改成下面的白名单。首次提交时也要提交这项规则。Inkloop 会在 `.inkloop/.gitignore` 中维护本地库、临时文件和本机配置的忽略规则。
 
 ```gitignore
 .inkloop/*
 !.inkloop/.gitignore
 !.inkloop/sync.json
-# 若使用默认的 .inkloop/store，再额外加上这一行：
 !.inkloop/store/
 ```
 
-### 日常手动同步与独立目录模式
+如果过去提交过本地库，忽略规则不会让 Git 停止跟踪它。用 `git ls-files '.inkloop/task.db*' .inkloop/sync.local.json` 检查，正常应没有输出。若仍有结果，先保存独立备份，再与协作者确认如何停止跟踪这些文件。已提交的内容仍会留在 Git 历史中。
 
-- **日常纯本地读写，显式执行 `inkloop sync` 同步**：启用后，日常的 CLI 与网页端操作仍只读写本地 `.inkloop/task.db`，不会悄悄改写 Git 工作区，切到其他业务分支时也不会把你的本地任务回滚。需要同步到仓库或接收远端更新时，手动运行一次 `inkloop sync`：
-  - 克隆新仓库或执行 `git pull` / `git merge` 后运行 `inkloop sync`，会自动校验文本层并把远端变更导入本地 `.inkloop/task.db`；
-  - 准备 `git commit` 前运行 `inkloop sync`，会把本地修改确定性地导出到 `.inkloop/store/`；
-  - 如果自上次同步后本地库和文本层双方都改过，或目录里原本存在未同步过的独立 `task.db`，`inkloop sync` 会停下来保留现场，由你显式选择 `inkloop sync import --force`（以文本层为准）或 `inkloop sync export --force`（以本地库为准）。
-- **并发无冲突合并**：两端同时修改不同节点、在不同节点下各自新增评论或回复、各自新建独立需求，甚至修改同一节点的不同字段（例如一端改状态、另一端改正文）时，Git 可以直接自动合并。导入本地索引时会为并发新建的实体确定性地分配不冲突的 `N-xx` / `C-xx` 编号，两端看到的结果一致；若合并导致既有编号重排，会自动轮换本地库实例标识以拦截旧网页标签页的误写。
-- **独立分支 / 外部工作树同步**：如果不想让文本层放在当前业务分支里，可以把它指向项目外的专用子目录（例如指向单独同步分支的 `git worktree` 下的 `store` 目录，避免直接指向含 `.git` 的工作树根目录）：
+先导出再拉取，便于 Git 在两端各有修改时合并文本。Inkloop 不会替你执行 Git 操作。
 
 ```sh
-inkloop sync enable --external-dir /path/to/inkloop-sync-worktree/store
-```
-
-该路径只写入被忽略的 `.inkloop/sync.local.json`，不会随业务代码提交。
-
-### 合并冲突识别与恢复
-
-当两端同时修改了同一节点正文的同一行、同一条评论内容，出现 Git `modify/delete` 等未合并索引条目，或并发连边形成了 DAG 循环依赖时，`inkloop sync` 和 `inkloop sync import` 会拒绝覆盖本地 `.inkloop/task.db`，并列出具体的冲突文件和行号。排查和恢复步骤：
-
-```sh
-# 查看当前双向同步状态、全部冲突文件、实体编号、行号和原因
+inkloop sync export
+git add .inkloop/.gitignore .inkloop/sync.json .inkloop/store
+git diff --cached
+# 确认暂存区没有 task.db、sync.local.json 或不应共享的讨论，再提交
+git commit -m "更新发布检查任务和讨论"
+git pull --no-rebase
 inkloop sync status
-# 手动编辑冲突文件，解决 <<<<<<< / ======= / >>>>>>> 或 Git 未合并状态（git add/rm）后导入本地索引
-inkloop sync
+inkloop sync import
+inkloop show
+# 核对合并结果后再推送
+git push
 ```
 
-其他常用同步命令：
+如果备份只放在某个分支，先切回该分支再同步。在旧分支执行导入可能把本地库恢复成旧版本。想让备份独立于业务分支，可以用 `inkloop sync enable --external-dir /path/to/backup-worktree/store` 指向另一工作树的专用子目录。路径只写入本机的 `.inkloop/sync.local.json`，Git 操作应在另一工作树执行。新设备可用相同命令指向已有备份。要改用仓库内的相对路径，使用 `inkloop sync enable --dir task-backup` 并把上述命令中的文本目录换成该路径。
 
-| 命令 | 作用 |
+### 根据同步状态选择操作
+
+`inkloop sync status --json` 只检查状态。只想备份时用 `sync export`，只想恢复时用 `sync import`。普通导出遇到未导入的更新会停止，普通导入也会保护未导出的本地修改。允许两个方向时可以直接运行 `inkloop sync`。
+
+| 状态 | `inkloop sync` 的行为 |
 | --- | --- |
-| `inkloop sync [--json]` | 按同步基线自动判断方向：仅本地有改动时导出，仅文本层有更新（或刚克隆）时导入，双边修改或有冲突时停下提示 |
-| `inkloop sync status [--json]` | 只读查看同步模式、双向状态（已同步 / 本地待导出 / 文本层待导入 / 已分歧 / 冲突）、实体计数与冲突明细 |
-| `inkloop sync export [--force] [--json]` | 显式将本地 `.inkloop/task.db` 导出到文本层；默认阻止覆盖未导入的远端更新，`--force` 可覆盖分歧或缺失文本层（仍拦截未解决的 Git 冲突） |
-| `inkloop sync import [--force] [--json]` | 显式校验文本层并导入本地 `.inkloop/task.db`；默认阻止覆盖本地未导出修改，`--force` 可放弃本地修改并以文本层为准 |
-| `inkloop sync enable [--dir PATH \| --external-dir PATH] [--source store\|db]` | 启用文本持久化层；本地库与已有文本层分歧时用 `--source` 显式选边 |
-| `inkloop sync disable [--remove-store]` | 先将未导入的有效文本层落盘到本地 `task.db` 再切回纯本地模式；`--remove-store` 仅清理 Inkloop 托管文件并保留目录中非托管文件 |
+| `disabled` | 尚未启用。已有任务可用 `sync enable` 首次导出 |
+| `in_sync` | 两边一致，无需传输 |
+| `local_ahead` | 仅本地库变了，导出文本 |
+| `cold_clone` / `store_ahead` | 没有本地库或仅文本变了，校验后导入 |
+| `diverged` | 两边都变了、任务标识不同或缺少共同基线，停止并保留双方 |
+| `store_missing` | 已配置但缺少任务文件，停止。先核对分支和目录，再恢复文件 |
+| `conflict` | 停止。按提示检查 Git 未合并文件、冲突标记和数据关系 |
+
+### 两边都改过，如何保留修改？
+
+先暂停编辑和 Git 操作。以下示例适用于默认目录且两边都存在的情况，需要系统的 `sqlite3` 命令。在仓库外新建私有目录，分别保存本地库和当前文本。
+
+```sh
+backup=$(mktemp -d "$HOME/inkloop-backup.XXXXXXXX") &&
+  sqlite3 -readonly .inkloop/task.db ".backup '$backup/task.db'" &&
+  cp -R .inkloop/store .inkloop/sync.json "$backup/" &&
+  sqlite3 -readonly "$backup/task.db" 'PRAGMA integrity_check;' &&
+  echo "$backup"
+```
+
+确认输出为 `ok`，并检查备份路径和文件。要保留双方内容，可以在两个空目录里各建一个 `.inkloop/`。把备份的 `task.db` 放到第一份，把 `sync.json` 和 `store/` 放到第二份。在第二个目录运行 `inkloop sync import`，分别用 `inkloop show --all` 对照。把需要的修改补回选定的一方，核对后再覆盖另一方。
+
+| 确认要保留的版本 | 命令 | 会被覆盖的内容 |
+| --- | --- | --- |
+| 文本备份 | `inkloop sync import --force` | 本地库中尚未导出的修改 |
+| 本地任务库 | `inkloop sync export --force` | 文本目录中尚未导入的更新 |
+
+首次启用时遇到内容不同，`sync enable --source store` 和 `sync enable --source db` 分别选择文本和本地库，同样应先备份。不要连续执行两个覆盖命令。
+
+如果 Git 报冲突，用 `git status` 和 `inkloop sync status` 定位文件。合并正文并移除冲突标记，按保留或删除的决定用 `git add` 或 `git rm` 标记已解决。即使 Git 合并成功，也可能出现循环依赖，或一端否决设计、另一端新增实现。根据提示同时核对关联节点，保留有效设计和绑定关系，或撤回不再适用的实现。重新检查状态后再导入。`import --force` 也会拒绝无效数据。
+
+同步期间请勿同时切换分支、拉取或修改备份文件。中断后先检查 `git status` 和 `inkloop sync status`。如果进程被强制终止或机器断电，可能需要从保留的副本恢复部分文件。
+
+### 停用备份
+
+`inkloop sync disable` 会删除同步配置并保留文本文件。仅文本有更新或本地库不存在时，会先导入有效备份。双方分歧时会保留两份数据。确认已另存副本且确实要清理文本时，才用 `inkloop sync disable --remove-store`。它只删除通过校验的托管文件和空目录，遇到分歧或冲突会停止。提交配置或文本的删除也会影响其他人拉取后的工作区。
 
 ## 怎样让编程助手接手？
 

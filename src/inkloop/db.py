@@ -9,7 +9,7 @@ import tempfile
 from typing import Optional
 
 from .domain import ConflictError, ValidationError, clean_text
-from .sync import SyncManager, backfill_missing_uids
+from .sync import SyncManager, backfill_missing_uids, compute_db_content_digest
 
 _EXPECTED_INSTANCE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "inkloop_expected_instance_id", default=None
@@ -297,35 +297,32 @@ class Database:
             ).rowcount:
                 raise ValidationError("当前目录已有任务，请运行 inkloop show")
 
-    def _rebuild_from_parsed(self, parsed: dict, fingerprint: str) -> dict:
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not self.exists():
-            fd, tmp_name = tempfile.mkstemp(prefix=".task-rebuild-", suffix=".db", dir=str(self.path.parent))
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            try:
-                tmp_db = Database(tmp_path, connect_timeout=self.connect_timeout)
-                with closing(tmp_db.connect()) as conn, conn:
-                    conn.executescript(SCHEMA)
-                    tmp_db.migrate(conn)
-                    conn.execute("BEGIN IMMEDIATE")
-                    stats = self.sync.import_into_connection(conn, parsed, fingerprint)
-                os.replace(tmp_path, self.path)
-                return stats
-            except BaseException:
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-                raise
+    def _rebuild_from_parsed(self, parsed: dict, expected_db_digest: Optional[str]) -> dict:
+        """Publish a cold import without replacing a concurrent init, or verify under the write lock."""
+        if expected_db_digest is not None:
+            with self.transaction() as conn:
+                if compute_db_content_digest(conn) != expected_db_digest:
+                    raise ConflictError("同步期间本地任务库已修改，请检查状态后重试", code="sync_db_changed")
+                return self.sync.import_into_connection(conn, parsed)
 
-        conn = self.connect()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".task-rebuild-", suffix=".db", dir=str(self.path.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         try:
-            with conn:
+            tmp_db = Database(tmp_path, connect_timeout=self.connect_timeout)
+            with closing(tmp_db.connect()) as conn, conn:
+                conn.executescript(SCHEMA)
+                tmp_db.migrate(conn)
                 conn.execute("BEGIN IMMEDIATE")
-                return self.sync.import_into_connection(conn, parsed, fingerprint)
+                stats = self.sync.import_into_connection(conn, parsed)
+            try:
+                os.link(tmp_path, self.path)
+            except FileExistsError as exc:
+                raise ConflictError("同步期间本地任务库已创建，请检查状态后重试", code="sync_db_changed") from exc
+            return stats
         finally:
-            conn.close()
+            tmp_path.unlink(missing_ok=True)
 
     @contextmanager
     def expect_instance(self, expected_instance_id: Optional[str]):
@@ -363,8 +360,12 @@ class Database:
             conn.close()
 
     @contextmanager
-    def read_only(self):
-        conn = self.connect()
+    def read_only(self, *, migrate: bool = True):
+        if migrate:
+            conn = self.connect()
+        else:
+            conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=self.connect_timeout)
+            conn.row_factory = sqlite3.Row
         try:
             conn.execute("BEGIN")
             yield conn

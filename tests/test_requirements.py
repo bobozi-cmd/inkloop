@@ -126,6 +126,20 @@ class RequirementTests(InkloopTestCase):
         self.assertEqual(self.cli("reopen", "N-03"), "N-03")
         self.assertEqual(self.cli("stage", "N-03", "design", "--title", "设计 C"), "N-06")
 
+    def test_last_design_cannot_leave_shared_implementation_or_revive_under_rejected_root(self):
+        self.cli("requirement", "共享实现")
+        self.cli("stage", "N-03", "design")
+        self.cli("bind", "N-03")
+        self.cli("stage", "N-03", "implementation", "--parent", "N-04", "--parent", "N-01")
+        for action in ("delete", "reject"):
+            self.assertIn("最后一个有效设计", self.cli(action, "N-04", fail=True))
+        self.cli("delete", "N-05")
+        self.cli("delete", "N-04")
+        self.cli("reject", "N-03")
+        self.assertIn("已否决", self.cli("restore", "N-04", fail=True))
+        self.cli("reopen", "N-03")
+        self.assertEqual(self.cli("restore", "N-04"), "N-04")
+
     def test_delete_and_restore_nodes(self):
         self.cli("requirement", "待删除需求")
         self.cli("stage", "N-03", "design")

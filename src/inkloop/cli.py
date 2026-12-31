@@ -279,7 +279,7 @@ class InkloopCLI:
         init = sub.add_parser("init", help="初始化当前任务")
         init.add_argument("title")
         init.add_argument("--goal", default="")
-        init.add_argument("--sync", action="store_true", help="同时启用面向 Git 协作的可合并文本持久化层")
+        init.add_argument("--sync", action="store_true", help="同时启用手动文本备份并首次导出")
         init.add_argument("--register", action="store_true", help="初始化后顺带登记到用户级项目列表")
         init.add_argument("--alias", default="", help="配合 --register 设置项目别名")
         init.add_argument("--registry", type=Path, default=None, help="自定义项目登记册路径（默认 ~/.inkloop/projects.json）")
@@ -466,12 +466,12 @@ class InkloopCLI:
 
         sync_parser = sub.add_parser(
             "sync",
-            help="手动同步本地任务库与面向 Git 协作的可合并文本持久化层（无子命令时自动按方向同步）",
+            help="手动备份或恢复任务（无子命令时根据双方改动选择方向）",
         )
         sync_parser.add_argument("--json", action="store_true", help="以 JSON 格式输出同步结果")
         sync_cmd = sync_parser.add_subparsers(dest="action", required=False)
 
-        sy_en = sync_cmd.add_parser("enable", help="启用文本持久化层（默认写入 .inkloop/store 并配置 .inkloop/.gitignore）")
+        sy_en = sync_cmd.add_parser("enable", help="启用手动备份（默认目录 .inkloop/store）")
         sy_en.add_argument("--dir", dest="store_dir", default=None, help="仓库内文本持久化相对路径（默认 .inkloop/store）")
         sy_en.add_argument(
             "--external-dir",
@@ -495,11 +495,11 @@ class InkloopCLI:
         sy_st = sync_cmd.add_parser("status", help="查看文本持久化配置、双向同步状态与冲突列表")
         sy_st.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
-        sy_im = sync_cmd.add_parser("import", help="校验文本持久化层并将远端变更导入本地 .inkloop/task.db")
+        sy_im = sync_cmd.add_parser("import", help="校验文本备份并导入本地 .inkloop/task.db")
         sy_im.add_argument("--force", action="store_true", help="显式以文本层覆盖本地未导出修改或分歧状态（仍校验文本层完整性）")
         sy_im.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
-        sy_ex = sync_cmd.add_parser("export", help="将当前本地 .inkloop/task.db 导出到文本持久化层")
+        sy_ex = sync_cmd.add_parser("export", help="将本地 .inkloop/task.db 导出为文本备份")
         sy_ex.add_argument("--force", action="store_true", help="显式以本地库覆盖已分歧或缺失的文本层（仍拦截未解决的 Git 冲突）")
         sy_ex.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return p
@@ -763,7 +763,7 @@ class InkloopCLI:
                 print(f"已是最新，无需同步（{result['store_dir']}）")
             elif result["action"] == "imported":
                 print(
-                    f"已从 {result['store_dir']} 导入本地索引（节点 {result['nodes']} · 边 {result['edges']} · "
+                    f"已从 {result['store_dir']} 导入本地任务库（节点 {result['nodes']} · 边 {result['edges']} · "
                     f"评论 {result['comments']} · 回复 {result['replies']} · 产物 {result['artifacts']}）"
                 )
             else:
@@ -784,7 +784,7 @@ class InkloopCLI:
                 mode_label = "外部独立目录" if result["mode"] == "external" else "仓库文本层"
                 action_label = {
                     "exported": "已导出文本持久化层",
-                    "imported": "已从文本层导入本地索引",
+                    "imported": "已从文本层导入本地任务库",
                     "unchanged": "已启用且与文本层一致",
                 }.get(result["action"], result["action"])
                 print(f"{action_label}（{mode_label}：{result['store_dir']}）")
@@ -819,8 +819,8 @@ class InkloopCLI:
                     "in_sync": "已同步",
                     "local_ahead": "本地有未导出修改（可运行 inkloop sync 或 inkloop sync export）",
                     "store_ahead": "文本层有未导入更新（可运行 inkloop sync 或 inkloop sync import）",
-                    "cold_clone": "尚未生成本地索引（可运行 inkloop sync 或 inkloop sync import）",
-                    "diverged": "本地与文本层已分歧（请显式运行 inkloop sync import --force 或 inkloop sync export --force）",
+                    "cold_clone": "尚未生成本地任务库（可运行 inkloop sync 或 inkloop sync import）",
+                    "diverged": "本地与文本已分歧，请先分别备份",
                     "store_missing": "同步目录缺少有效文本文件",
                     "conflict": "文本层存在冲突或校验错误（请解决后运行 inkloop sync）",
                 }
@@ -852,10 +852,10 @@ class InkloopCLI:
             if as_json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             elif result["action"] == "noop":
-                print(f"本地索引已与 {result['store_dir']} 一致，无需导入")
+                print(f"本地任务库已与 {result['store_dir']} 一致，无需导入")
             else:
                 print(
-                    f"已从 {result['store_dir']} 导入本地索引（节点 {result['nodes']} · 边 {result['edges']} · "
+                    f"已从 {result['store_dir']} 导入本地任务库（节点 {result['nodes']} · 边 {result['edges']} · "
                     f"评论 {result['comments']} · 回复 {result['replies']} · 产物 {result['artifacts']}）"
                 )
         elif args.action == "export":

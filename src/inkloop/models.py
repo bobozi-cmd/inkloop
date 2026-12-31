@@ -37,6 +37,21 @@ def _active_stage_rows(conn, req_id: int) -> dict:
     return by_kind
 
 
+def _after_design_removed(conn, req_id: int) -> None:
+    """A shared implementation may survive even when its last design disappears."""
+    stages = _active_stage_rows(conn, req_id)
+    if stages.get(NodeKind.DESIGN.value):
+        return
+    if stages.get(NodeKind.IMPLEMENTATION.value):
+        raise ValidationError("仍有有效实现，不能移除最后一个有效设计，请先处理实现或补充设计")
+    root = conn.execute("SELECT kind, bound FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
+    if root and root["kind"] == NodeKind.REQUEST.value and root["bound"]:
+        conn.execute(
+            "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
+            (req_id, req_id),
+        )
+
+
 def _has_dag_path(conn, start_id: int, target_id: int) -> bool:
     if start_id == target_id:
         return True
@@ -330,19 +345,7 @@ class RequirementWorkflow:
                     (new_body, row["id"]),
                 )
                 if row["kind"] == NodeKind.DESIGN.value and req_id is not None:
-                    active_after = _active_stage_rows(conn, req_id)
-                    root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
-                    if (
-                        root
-                        and root["kind"] == NodeKind.REQUEST.value
-                        and root["bound"]
-                        and not active_after.get(NodeKind.DESIGN.value)
-                        and not active_after.get(NodeKind.IMPLEMENTATION.value)
-                    ):
-                        conn.execute(
-                            "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
-                            (req_id, req_id),
-                        )
+                    _after_design_removed(conn, req_id)
                 return [EntityRef("N", row["id"]).format()]
             chain_rows = conn.execute(
                 "SELECT * FROM node WHERE (id=? OR requirement_id=?) AND deleted=0 AND status <> 'rejected' ORDER BY id",
@@ -934,19 +937,7 @@ class TaskService:
             for item in ids:
                 conn.execute("UPDATE node SET deleted=1, revision=revision+1 WHERE id=?", (item,))
             if req_id is not None and row["id"] != req_id and row["kind"] == NodeKind.DESIGN.value:
-                root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
-                active_after = _active_stage_rows(conn, req_id)
-                if (
-                    root
-                    and root["kind"] == NodeKind.REQUEST.value
-                    and root["bound"]
-                    and not active_after.get(NodeKind.DESIGN.value)
-                    and not active_after.get(NodeKind.IMPLEMENTATION.value)
-                ):
-                    conn.execute(
-                        "UPDATE node SET bound=0, revision=revision+1 WHERE (id=? OR requirement_id=?) AND deleted=0",
-                        (req_id, req_id),
-                    )
+                _after_design_removed(conn, req_id)
         return actual_refs
 
     def restore_node(self, ref: str) -> str:
@@ -964,6 +955,8 @@ class TaskService:
                 root = conn.execute("SELECT * FROM node WHERE id=? AND deleted=0", (req_id,)).fetchone()
                 if not root:
                     raise ValidationError("请先恢复所属的需求或任务节点")
+                if row["status"] != NodeStatus.REJECTED.value and root["status"] == NodeStatus.REJECTED.value:
+                    raise ValidationError("所属需求已否决，请先重新打开需求节点")
                 new_bound = root["bound"]
                 active_by_kind = _active_stage_rows(conn, req_id)
                 if row["status"] != NodeStatus.REJECTED.value and row["kind"] == NodeKind.IMPLEMENTATION.value:
